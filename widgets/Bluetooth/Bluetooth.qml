@@ -53,7 +53,7 @@ Item {
         // The bar icon while Bluetooth is off, on, and connected to a device
         property color offColor: textColor
         property color onColor: textColor
-        property color connectedColor: accentColor
+        property color connectedColor: textColor
         // The popup: the theme's, unless set here
         property color popupColor: theme.popup.background
         property color popupBorderColor: theme.popup.border
