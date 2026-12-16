@@ -28,6 +28,7 @@ PopupWindow {
     required property string pendingKey
     // The look, from the taskbar's properties
     required property color tint
+    required property color borderColor
     required property color textColor
     required property color secondaryTextColor
     required property color hoverColor
@@ -396,6 +397,8 @@ PopupWindow {
         clip: true
         radius: previewWindow.radius
         color: previewWindow.tint
+        border.width: 1
+        border.color: previewWindow.borderColor
         opacity: previewWindow.reveal
         scale: 0.85 + previewWindow.reveal * 0.15
         transformOrigin: previewWindow.edge === "bottom" ? Item.Bottom : previewWindow.edge === "left" ? Item.Left
@@ -527,12 +530,25 @@ PopupWindow {
                         height: previewWindow.thumbHeight
 
                         WindowThumbnail {
-                            readonly property real aspect: sourceWidth > 0 && sourceHeight > 0
-                                ? sourceWidth / sourceHeight : parent.width / parent.height
+                            id: thumb
+
+                            property real thumbAspect: parent.width / Math.max(1, parent.height)
+
+                            function syncAspect() {
+                                if (sourceWidth > 0 && sourceHeight > 0) {
+                                    const next = sourceWidth / sourceHeight
+                                    if (Math.abs(next - thumbAspect) > 0.001)
+                                        thumbAspect = next
+                                }
+                            }
+
+                            onSourceWidthChanged: Qt.callLater(syncAspect)
+                            onSourceHeightChanged: Qt.callLater(syncAspect)
+                            Component.onCompleted: syncAspect()
 
                             anchors.centerIn: parent
-                            width: Math.min(parent.width, parent.height * aspect)
-                            height: width / aspect
+                            width: Math.round(Math.min(parent.width, parent.height * thumbAspect))
+                            height: Math.round(width / Math.max(0.01, thumbAspect))
                             hwnd: card.hwnd
                         }
                     }

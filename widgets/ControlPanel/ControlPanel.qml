@@ -7,26 +7,28 @@ import Yasb.Bar
 import Yasb.Common
 import Yasb.Themes
 
-// One panel for the controls that live in separate widgets and Windows settings:
-// brightness and volume sliders, Bluetooth, Wi-Fi and Do Not Disturb switches,
-// the power mode, and a shortcut to Night light settings (Windows has no toggle for it).
+// Control Center popup: display brightness, persistent gamma dimmer, Night Light
+// toggle & strength, audio output/input sliders with device pickers and per-app
+// volume mixer, plus power mode selector and battery status.
 Item {
     id: panel
 
     component Settings: QtObject {
         required property Theme theme
 
-        property int popupWidth: 360
+        property int popupWidth: 364
         // Fraction of brightness the gamma dimmer removes at slider 100 (0.85 leaves 15%)
         property real dimmerMax: 0.85
-        property string barIcon: "\ue29a"
-        property int barIconSize: 18
+        property string barIcon: theme.icons.controlCenter
+        property int barIconSize: theme.bar.iconFont.pixelSize + theme.iconSizeAdjust
 
         property color textColor: theme.colors.text
         property color secondaryTextColor: theme.colors.textSecondary
         property color tertiaryTextColor: theme.colors.textTertiary
         property color accentColor: theme.colors.accent
         property color textOnAccentColor: theme.colors.textOnAccent
+        property color criticalColor: theme.colors.critical
+        property color successColor: theme.colors.success
         property color cardColor: theme.colors.card
         property color cardBorderColor: theme.colors.cardBorder
         property color dividerColor: theme.colors.divider
@@ -34,11 +36,15 @@ Item {
         property color selectedColor: theme.colors.selected
 
         property font iconFont
-        iconFont.family: "lucide"
-        iconFont.pixelSize: 18
-        property font cardIconFont
-        cardIconFont.family: "lucide"
-        cardIconFont.pixelSize: 22
+        iconFont.family: theme.iconFontFamily
+        iconFont.pixelSize: 17 + theme.iconSizeAdjust
+        iconFont.weight: theme.popup.iconFont.weight
+        iconFont.variableAxes: theme.popup.iconFont.variableAxes
+        property font iconFillFont
+        iconFillFont.family: theme.iconFillFontFamily
+        iconFillFont.pixelSize: 17 + theme.iconSizeAdjust
+        iconFillFont.weight: theme.popup.iconFont.weight
+        iconFillFont.variableAxes: theme.popup.iconFont.variableAxes
 
         property color popupColor: theme.popup.background
         property color popupBorderColor: theme.popup.border
@@ -49,28 +55,121 @@ Item {
         property font popupFont
         popupFont.family: theme.popup.font.family
         popupFont.pixelSize: 13
+        popupFont.weight: theme.popup.font.weight
+        popupFont.variableAxes: theme.popup.font.variableAxes
         property font popupSmallFont
         popupSmallFont.family: theme.popup.font.family
         popupSmallFont.pixelSize: 12
+        popupSmallFont.weight: theme.popup.font.weight
+        popupSmallFont.variableAxes: theme.popup.font.variableAxes
+        property font popupMicroFont
+        popupMicroFont.family: theme.popup.font.family
+        popupMicroFont.pixelSize: 11
+        popupMicroFont.weight: 600
+        popupMicroFont.variableAxes: theme.popup.font.variableAxes
     }
 
-    // A slider with a thin accent-filled track and a round handle
+    // Subtle frosted card container for each logical group inside the Control Center
+    component PanelCard: Rectangle {
+        default property alias content: inner.data
+
+        width: parent.width
+        implicitHeight: inner.implicitHeight + 20
+        radius: 12
+        color: panel.settings.cardColor
+        border.width: 1
+        border.color: panel.settings.cardBorderColor
+
+        Column {
+            id: inner
+
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.leftMargin: 12
+            anchors.rightMargin: 12
+            anchors.topMargin: 10
+            spacing: 8
+        }
+    }
+
+    // Tactile icon button sitting on the left column of every slider row
+    component SliderIconButton: Rectangle {
+        id: iconBtn
+
+        property string glyph: ""
+        property bool active: false
+        property bool filled: false
+        property bool danger: false
+        property bool interactive: true
+        signal tapped
+
+        width: 28
+        height: 28
+        radius: 8
+        color: iconBtn.danger ? Qt.alpha(panel.settings.criticalColor, iconHover.containsMouse ? 0.24 : 0.16)
+            : iconBtn.active ? Qt.alpha(panel.settings.accentColor, iconHover.containsMouse ? 0.24 : 0.16)
+            : iconBtn.interactive && iconHover.containsMouse ? panel.settings.hoverColor : "transparent"
+
+        Behavior on color {
+            ColorAnimation { duration: 140; easing.type: Easing.OutCubic }
+        }
+
+        Label {
+            anchors.centerIn: parent
+            text: iconBtn.glyph
+            color: iconBtn.danger ? panel.settings.criticalColor
+                : iconBtn.active ? panel.settings.accentColor
+                : iconBtn.interactive && iconHover.containsMouse ? panel.settings.textColor
+                : panel.settings.secondaryTextColor
+            font: iconBtn.filled ? panel.settings.iconFillFont : panel.settings.iconFont
+
+            Behavior on color {
+                ColorAnimation { duration: 140; easing.type: Easing.OutCubic }
+            }
+        }
+
+        MouseArea {
+            id: iconHover
+
+            anchors.fill: parent
+            enabled: iconBtn.interactive
+            hoverEnabled: iconBtn.interactive
+            cursorShape: iconBtn.interactive ? Qt.PointingHandCursor : Qt.ArrowCursor
+            onClicked: iconBtn.tapped()
+        }
+    }
+
+    // Pill-track slider with smooth hover/press thumb feedback, muted visual state,
+    // and optional scroll-wheel stepping
     component PanelSlider: Slider {
         id: slider
+
+        property bool dimmed: false
+        property bool wheelStepping: true
+        property int wheelStep: 2
+        signal stepped(int newValue)
+
+        hoverEnabled: true
+        implicitHeight: 24
 
         background: Rectangle {
             x: slider.leftPadding
             y: slider.topPadding + slider.availableHeight / 2 - height / 2
             width: slider.availableWidth
-            height: 4
-            radius: 2
-            color: panel.settings.dividerColor
+            height: 5
+            radius: 2.5
+            color: Qt.alpha(panel.settings.textColor, 0.13)
 
             Rectangle {
-                width: slider.visualPosition * parent.width
+                width: Math.max(0, slider.visualPosition * parent.width)
                 height: parent.height
-                radius: 2
-                color: panel.settings.accentColor
+                radius: 2.5
+                color: slider.dimmed ? Qt.alpha(panel.settings.textColor, 0.34) : panel.settings.accentColor
+
+                Behavior on color {
+                    ColorAnimation { duration: 180; easing.type: Easing.OutCubic }
+                }
             }
         }
 
@@ -80,65 +179,32 @@ Item {
             width: 14
             height: 14
             radius: 7
-            color: slider.pressed ? panel.settings.accentColor : "#FFFFFF"
-            border.width: 1
-            border.color: Qt.alpha("#000000", 0.18)
-        }
-    }
+            scale: slider.pressed ? 1.16 : slider.hovered ? 1.08 : 1.0
+            color: "#FFFFFF"
+            border.width: slider.pressed ? 2 : 1
+            border.color: slider.pressed ? panel.settings.accentColor : Qt.alpha("#000000", 0.24)
+            opacity: slider.enabled ? (slider.dimmed ? 0.78 : 1.0) : 0.45
 
-    // One switch card: filled with the accent colour while its setting is on
-    component ToggleCard: Rectangle {
-        id: card
-
-        property string icon: ""
-        property string label: ""
-        property string subtitle: ""
-        property bool active: false
-        property bool usable: true
-        signal tapped
-
-        width: (panel.settings.popupWidth - 38) / 2
-        height: 68
-        radius: 14
-        color: active ? panel.settings.accentColor : panel.settings.cardColor
-        border.width: 1
-        border.color: panel.settings.cardBorderColor
-        opacity: usable ? 1 : 0.4
-
-        Behavior on color {
-            ColorAnimation { duration: 150; easing.type: Easing.OutCubic }
-        }
-
-        Column {
-            anchors.centerIn: parent
-            spacing: 3
-
-            Label {
-                anchors.horizontalCenter: parent.horizontalCenter
-                text: card.icon
-                color: card.active ? panel.settings.textOnAccentColor : panel.settings.textColor
-                font: panel.settings.cardIconFont
+            Behavior on scale {
+                NumberAnimation { duration: 120; easing.type: Easing.OutCubic }
             }
-
-            Label {
-                anchors.horizontalCenter: parent.horizontalCenter
-                text: card.label
-                color: card.active ? panel.settings.textOnAccentColor : panel.settings.textColor
-                font.weight: 600
-            }
-
-            Label {
-                anchors.horizontalCenter: parent.horizontalCenter
-                text: card.subtitle
-                color: card.active ? panel.settings.textOnAccentColor : panel.settings.secondaryTextColor
-                font: panel.settings.popupSmallFont
+            Behavior on border.color {
+                ColorAnimation { duration: 120; easing.type: Easing.OutCubic }
             }
         }
 
-        TapHandler {
-            enabled: card.usable
-            cursorShape: Qt.PointingHandCursor
-            onTapped: card.tapped()
+        WheelHandler {
+            enabled: slider.enabled && slider.wheelStepping
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+            onWheel: event => {
+                const delta = event.angleDelta.y
+                if (delta === 0)
+                    return
+                const dir = delta > 0 ? 1 : -1
+                const next = Math.max(slider.from, Math.min(slider.to, Math.round(slider.value) + dir * slider.wheelStep))
+                if (next !== Math.round(slider.value))
+                    slider.stepped(next)
+            }
         }
     }
 
@@ -150,7 +216,19 @@ Item {
 
     readonly property string edge: bar.edge
     readonly property bool pluggedIn: battery.available && battery.data.pluggedIn
+    readonly property bool charging: battery.available && battery.data.charging
     readonly property string powerModeId: pluggedIn ? PowerModes.acModeId : PowerModes.dcModeId
+    readonly property int powerModeIndex: {
+        const modes = PowerModes.modes
+        for (let i = 0; i < modes.length; i++) {
+            if (modes[i].id === powerModeId)
+                return i
+        }
+        return -1
+    }
+    readonly property bool outputExpandable: audio.devices.length > 1 || audio.apps.length > 0
+    readonly property bool micExpandable: mic.devices.length > 1
+
     property bool nightOn: false
     property int nightIntensity: 40
     property var pendingNight: null
@@ -166,6 +244,12 @@ Item {
 
     function saveDimmer() {
         FileStore.write(dimmerPath, String(dimmer))
+    }
+
+    function setDimmer(level: int) {
+        const clamped = Math.max(0, Math.min(100, level))
+        dimmer = clamped
+        gammaTimer.restart()
     }
 
     function widgetFile(name: string): string {
@@ -191,8 +275,7 @@ Item {
     // Night Light has no service; nightlight.ps1 reads and writes its registry blobs
     // (query prints JSON, set prints the new state). The Process service runs it.
     function nightScript(): string {
-        const url = Qt.resolvedUrl("nightlight.ps1").toString()
-        return decodeURIComponent(url.replace(/^file:\/{2,3}/, "").replace(/\//g, "\\"))
+        return widgetFile("nightlight.ps1")
     }
 
     function runNight(enabled: int, intensity: int) {
@@ -229,6 +312,9 @@ Item {
         else {
             devicesOpen = false
             micDevicesOpen = false
+            if (typeof theme.reloadPalette === "function")
+                theme.reloadPalette()
+            audio.refreshApps()
             PowerModes.refresh()
             queryNight()
             placePopup()
@@ -313,7 +399,7 @@ Item {
     Timer {
         id: gammaTimer
 
-        interval: 250
+        interval: 220
         onTriggered: {
             panel.saveDimmer()
             panel.applyGamma(panel.dimmer)
@@ -332,28 +418,32 @@ Item {
         function onYChanged() { if (popup.visible) panel.placePopup() }
     }
 
+    Connections {
+        target: popup
+
+        function onHeightChanged() {
+            if (popup.visible)
+                panel.placePopup()
+        }
+    }
+
     MouseArea {
         anchors.fill: parent
         cursorShape: Qt.PointingHandCursor
         onClicked: panel.togglePopup()
     }
 
-    HoverHandler {
-        id: barHover
-    }
-
+    // Bar icon stays plain white in all states (at rest, hovered, and while open)
     Label {
         id: barIcon
 
         anchors.centerIn: parent
         text: panel.settings.barIcon
-        color: popup.visible || barHover.hovered ? panel.settings.accentColor : panel.settings.textColor
+        color: panel.settings.textColor
         font.family: panel.settings.iconFont.family
         font.pixelSize: panel.settings.barIconSize
-
-        Behavior on color {
-            ColorAnimation { duration: 150; easing.type: Easing.OutCubic }
-        }
+        font.weight: panel.theme.bar.iconFont.weight
+        font.variableAxes: panel.theme.bar.iconFont.variableAxes
     }
 
     BackdropPopup {
@@ -369,11 +459,13 @@ Item {
         }
 
         width: panel.settings.popupWidth
-        height: panelColumn.implicitHeight + 28
+        height: panelColumn.implicitHeight + 24
         anchor: panel
         theme: panel.theme
         font.family: panel.settings.popupFont.family
         font.pixelSize: panel.settings.popupFont.pixelSize
+        font.weight: panel.settings.popupFont.weight
+        font.variableAxes: panel.settings.popupFont.variableAxes
         backdropItem: surface
         title: "Control Center"
 
@@ -386,599 +478,826 @@ Item {
             border.width: 1
             border.color: panel.settings.popupBorderColor
             opacity: popup.reveal
+            scale: 0.96 + popup.reveal * 0.04
+            transformOrigin: panel.edge === "bottom" ? Item.BottomRight : Item.TopRight
             clip: true
 
             Column {
                 id: panelColumn
 
-                anchors.fill: parent
-                anchors.margins: 14
-                spacing: 14
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.margins: 12
+                spacing: 10
 
-                Column {
-                    width: parent.width
-                    spacing: 6
-                    visible: bright.available
-
-                    Row {
+                // ── Display card: Brightness, Dimmer, Night Light ────────────
+                PanelCard {
+                    // Brightness
+                    Column {
                         width: parent.width
-                        spacing: 10
+                        spacing: 2
+                        visible: bright.available
 
                         Label {
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: "\ue178"
-                            color: panel.settings.secondaryTextColor
-                            font: panel.settings.iconFont
+                            text: "Display"
+                            color: panel.settings.tertiaryTextColor
+                            font: panel.settings.popupMicroFont
                         }
 
-                        PanelSlider {
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: parent.width - 80
-                            from: 0
-                            to: 100
-                            value: bright.brightness < 0 ? 0 : bright.brightness
-                            onMoved: bright.setBrightness(Math.round(value))
-                        }
+                        Row {
+                            width: parent.width
+                            spacing: 8
 
-                        Label {
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: 38
-                            horizontalAlignment: Text.AlignRight
-                            text: `${bright.brightness < 0 ? 0 : bright.brightness}%`
-                            color: panel.settings.secondaryTextColor
-                            font: panel.settings.popupSmallFont
-                        }
-                    }
-                }
-
-                Label {
-                    width: parent.width
-                    visible: !bright.available
-                    text: "Brightness is not available on this screen"
-                    color: panel.settings.tertiaryTextColor
-                    font: panel.settings.popupSmallFont
-                }
-
-                Column {
-                    width: parent.width
-                    spacing: 6
-
-                    Row {
-                        width: parent.width
-                        spacing: 10
-
-                        Label {
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: "\ue299"
-                            color: panel.settings.secondaryTextColor
-                            font: panel.settings.iconFont
-                        }
-
-                        PanelSlider {
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: parent.width - 80
-                            from: 0
-                            to: 100
-                            value: panel.dimmer
-                            onMoved: {
-                                panel.dimmer = Math.round(value)
-                                gammaTimer.restart()
+                            SliderIconButton {
+                                anchors.verticalCenter: parent.verticalCenter
+                                glyph: panel.theme.icons.sun
+                                interactive: false
                             }
-                            onPressedChanged: {
-                                if (!pressed) {
-                                    gammaTimer.stop()
-                                    panel.saveDimmer()
-                                    panel.applyGamma(Math.round(value))
-                                }
-                            }
-                        }
 
-                        Label {
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: 38
-                            horizontalAlignment: Text.AlignRight
-                            text: `${panel.dimmer}%`
-                            color: panel.settings.secondaryTextColor
-                            font: panel.settings.popupSmallFont
+                            PanelSlider {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: parent.width - 84
+                                from: 0
+                                to: 100
+                                wheelStep: 5
+                                value: bright.brightness < 0 ? 0 : bright.brightness
+                                onMoved: bright.setBrightness(Math.round(value))
+                                onStepped: v => bright.setBrightness(v)
+                            }
+
+                            Label {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: 40
+                                horizontalAlignment: Text.AlignRight
+                                text: `${bright.brightness < 0 ? 0 : bright.brightness}%`
+                                color: panel.settings.secondaryTextColor
+                                font: panel.settings.popupSmallFont
+                            }
                         }
                     }
 
                     Label {
                         width: parent.width
-                        text: "Dimmer"
+                        visible: !bright.available
+                        text: "Display brightness unavailable on this screen"
                         color: panel.settings.tertiaryTextColor
                         font: panel.settings.popupSmallFont
                     }
-                }
 
-                Column {
-                    width: parent.width
-                    spacing: 6
-
-                    Row {
-                        width: parent.width
-                        spacing: 10
-
-                        Label {
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: audio.muted ? "\ue1ac" : audio.volume > 60 ? "\ue1ab" : audio.volume > 0 ? "\ue1aa" : "\ue1a9"
-                            color: panel.settings.secondaryTextColor
-                            font: panel.settings.iconFont
-
-                            TapHandler {
-                                cursorShape: Qt.PointingHandCursor
-                                onTapped: audio.toggleMute()
-                            }
-                        }
-
-                        PanelSlider {
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: parent.width - 80
-                            from: 0
-                            to: 100
-                            value: audio.volume
-                            onMoved: audio.setVolume(Math.round(value))
-                        }
-
-                        Label {
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: 38
-                            horizontalAlignment: Text.AlignRight
-                            text: audio.muted ? "Muted" : `${audio.volume}%`
-                            color: panel.settings.secondaryTextColor
-                            font: panel.settings.popupSmallFont
-                        }
-                    }
-
-                    Row {
-                        width: parent.width
-                        spacing: 6
-
-                        TapHandler {
-                            cursorShape: Qt.PointingHandCursor
-                            onTapped: {
-                                if (audio.devices.length > 1) {
-                                    panel.devicesOpen = !panel.devicesOpen
-                                    if (panel.devicesOpen)
-                                        audio.refreshApps()
-                                }
-                            }
-                        }
-
-                        Label {
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: parent.width - (deviceChevron.visible ? 44 : 0)
-                            text: audio.deviceName || "No output device"
-                            textFormat: Text.PlainText
-                            elide: Text.ElideRight
-                            color: panel.settings.tertiaryTextColor
-                            font: panel.settings.popupSmallFont
-                        }
-
-                        Label {
-                            id: deviceChevron
-
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: 38
-                            horizontalAlignment: Text.AlignHCenter
-                            visible: audio.devices.length > 1
-                            text: panel.devicesOpen ? "\ue070" : "\ue06d"
-                            color: panel.devicesOpen ? panel.settings.accentColor : panel.settings.secondaryTextColor
-                            font.family: "lucide"
-                            font.pixelSize: 14
-                        }
-                    }
-
+                    // Gamma Dimmer
                     Column {
                         width: parent.width
                         spacing: 2
-                        visible: panel.devicesOpen && audio.devices.length > 1
 
                         Label {
-                            width: parent.width
-                            text: "Devices"
+                            text: "Dimmer"
                             color: panel.settings.tertiaryTextColor
-                            font: panel.settings.popupSmallFont
+                            font: panel.settings.popupMicroFont
                         }
 
-                        Repeater {
-                            model: audio.devices
+                        Row {
+                            width: parent.width
+                            spacing: 8
 
-                            delegate: Rectangle {
-                                id: deviceRow
-
-                                required property var modelData
-
-                                width: parent.width
-                                height: 32
-                                radius: 9
-                                color: modelData.current ? panel.settings.selectedColor : deviceHover.containsMouse ? panel.settings.hoverColor : "transparent"
-
-                                Label {
-                                    x: 10
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    text: "\ue166"
-                                    color: modelData.current ? panel.settings.textColor : panel.settings.secondaryTextColor
-                                    font.family: "lucide"
-                                    font.pixelSize: 14
+                            SliderIconButton {
+                                anchors.verticalCenter: parent.verticalCenter
+                                glyph: panel.theme.icons.dimmer
+                                active: panel.dimmer > 0
+                                filled: panel.dimmer > 0
+                                interactive: panel.dimmer > 0
+                                onTapped: {
+                                    panel.dimmer = 0
+                                    gammaTimer.stop()
+                                    panel.saveDimmer()
+                                    panel.applyGamma(0)
                                 }
+                            }
+
+                            PanelSlider {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: parent.width - 84
+                                from: 0
+                                to: 100
+                                wheelStep: 5
+                                value: panel.dimmer
+                                dimmed: panel.dimmer === 0
+                                onMoved: {
+                                    panel.dimmer = Math.round(value)
+                                    gammaTimer.restart()
+                                }
+                                onPressedChanged: {
+                                    if (!pressed) {
+                                        gammaTimer.stop()
+                                        panel.saveDimmer()
+                                        panel.applyGamma(Math.round(value))
+                                    }
+                                }
+                                onStepped: v => panel.setDimmer(v)
+                            }
+
+                            Label {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: 40
+                                horizontalAlignment: Text.AlignRight
+                                text: panel.dimmer > 0 ? `${panel.dimmer}%` : "Off"
+                                color: panel.dimmer > 0 ? panel.settings.secondaryTextColor : panel.settings.tertiaryTextColor
+                                font: panel.settings.popupSmallFont
+                            }
+                        }
+                    }
+
+                    // Night Light
+                    Column {
+                        width: parent.width
+                        spacing: 2
+
+                        Label {
+                            text: "Night Light"
+                            color: panel.settings.tertiaryTextColor
+                            font: panel.settings.popupMicroFont
+                        }
+
+                        Row {
+                            width: parent.width
+                            spacing: 8
+
+                            SliderIconButton {
+                                anchors.verticalCenter: parent.verticalCenter
+                                glyph: panel.nightOn ? panel.theme.icons.moonActive : panel.theme.icons.moon
+                                active: panel.nightOn
+                                filled: panel.nightOn
+                                onTapped: {
+                                    const next = !panel.nightOn
+                                    panel.nightOn = next
+                                    panel.runNight(next ? 1 : 0, panel.nightIntensity)
+                                }
+                            }
+
+                            PanelSlider {
+                                id: nightSlider
+
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: parent.width - 84
+                                from: 0
+                                to: 100
+                                wheelStep: 5
+                                value: panel.nightIntensity
+                                dimmed: !panel.nightOn
+                                onMoved: panel.nightIntensity = Math.round(value)
+                                onPressedChanged: {
+                                    if (!pressed) {
+                                        const v = Math.round(value)
+                                        if (!panel.nightOn && v > 0)
+                                            panel.nightOn = true
+                                        panel.runNight(panel.nightOn ? 1 : 0, v)
+                                    }
+                                }
+                                onStepped: v => {
+                                    panel.nightIntensity = v
+                                    if (!panel.nightOn && v > 0)
+                                        panel.nightOn = true
+                                    panel.runNight(panel.nightOn ? 1 : 0, v)
+                                }
+                            }
+
+                            Label {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: 40
+                                horizontalAlignment: Text.AlignRight
+                                text: panel.nightOn ? `${Math.round(nightSlider.value)}%` : "Off"
+                                color: panel.nightOn ? panel.settings.secondaryTextColor : panel.settings.tertiaryTextColor
+                                font: panel.settings.popupSmallFont
+                            }
+                        }
+                    }
+                }
+
+                // ── Sound card: Output (+ Devices & Apps) and Input (Mic) ────
+                PanelCard {
+                    // Output
+                    Column {
+                        width: parent.width
+                        spacing: 4
+
+                        Row {
+                            width: parent.width
+                            spacing: 8
+
+                            SliderIconButton {
+                                anchors.verticalCenter: parent.verticalCenter
+                                glyph: audio.muted ? panel.theme.icons.volumeMuted : audio.volume > 60 ? panel.theme.icons.volume2 : audio.volume > 0 ? panel.theme.icons.volume1 : panel.theme.icons.volume0
+                                danger: audio.muted
+                                onTapped: audio.toggleMute()
+                            }
+
+                            PanelSlider {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: parent.width - 84
+                                from: 0
+                                to: 100
+                                wheelStep: 2
+                                value: audio.volume
+                                dimmed: audio.muted
+                                onMoved: audio.setVolume(Math.round(value))
+                                onStepped: v => audio.setVolume(v)
+                            }
+
+                            Label {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: 40
+                                horizontalAlignment: Text.AlignRight
+                                text: audio.muted ? "Muted" : `${audio.volume}%`
+                                color: audio.muted ? panel.settings.criticalColor : panel.settings.secondaryTextColor
+                                font: panel.settings.popupSmallFont
+                            }
+                        }
+
+                        // Output device & apps selector row
+                        Rectangle {
+                            width: parent.width
+                            height: 26
+                            radius: 7
+                            color: outputSelectorHover.containsMouse && panel.outputExpandable ? panel.settings.hoverColor : "transparent"
+
+                            Behavior on color {
+                                ColorAnimation { duration: 120; easing.type: Easing.OutCubic }
+                            }
+
+                            Row {
+                                anchors.fill: parent
+                                anchors.leftMargin: 6
+                                spacing: 6
 
                                 Label {
-                                    x: 34
                                     anchors.verticalCenter: parent.verticalCenter
-                                    width: parent.width - 68
-                                    text: modelData.name
+                                    width: parent.width - (deviceChevron.visible ? 46 : 6)
+                                    text: audio.deviceName || "No output device"
                                     textFormat: Text.PlainText
                                     elide: Text.ElideRight
-                                    color: modelData.current ? panel.settings.textColor : panel.settings.secondaryTextColor
+                                    color: outputSelectorHover.containsMouse && panel.outputExpandable
+                                        ? panel.settings.secondaryTextColor : panel.settings.tertiaryTextColor
                                     font: panel.settings.popupSmallFont
                                 }
 
                                 Label {
-                                    anchors.right: parent.right
-                                    anchors.rightMargin: 10
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    visible: modelData.current
-                                    text: "\ue06c"
-                                    color: panel.settings.accentColor
-                                    font.family: "lucide"
-                                    font.pixelSize: 12
-                                }
+                                    id: deviceChevron
 
-                                MouseArea {
-                                    id: deviceHover
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: {
-                                        audio.setDevice(deviceRow.modelData.id)
-                                        panel.devicesOpen = false
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: 40
+                                    horizontalAlignment: Text.AlignHCenter
+                                    visible: panel.outputExpandable
+                                    text: panel.theme.icons.chevronDown
+                                    rotation: panel.devicesOpen ? 180 : 0
+                                    color: panel.devicesOpen ? panel.settings.accentColor : panel.settings.secondaryTextColor
+                                    font.family: panel.theme.iconFontFamily
+                                    font.pixelSize: 14 + panel.theme.iconSizeAdjust
+
+                                    Behavior on rotation {
+                                        NumberAnimation { duration: 160; easing.type: Easing.OutCubic }
+                                    }
+                                    Behavior on color {
+                                        ColorAnimation { duration: 160; easing.type: Easing.OutCubic }
+                                    }
+                                }
+                            }
+
+                            MouseArea {
+                                id: outputSelectorHover
+
+                                anchors.fill: parent
+                                hoverEnabled: panel.outputExpandable
+                                cursorShape: panel.outputExpandable ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                onClicked: {
+                                    if (!panel.outputExpandable)
+                                        return
+                                    panel.devicesOpen = !panel.devicesOpen
+                                    if (panel.devicesOpen) {
+                                        panel.micDevicesOpen = false
+                                        audio.refreshApps()
                                     }
                                 }
                             }
                         }
 
-                        Rectangle {
-                            width: parent.width
-                            height: 1
-                            visible: audio.apps.length > 0
-                            color: panel.settings.dividerColor
-                        }
-
-                        Label {
-                            width: parent.width
-                            visible: audio.apps.length > 0
-                            text: "Apps"
-                            color: panel.settings.tertiaryTextColor
-                            font: panel.settings.popupSmallFont
-                        }
-
+                        // Output dropdown: Devices + scrollable Apps mixer
                         Column {
                             width: parent.width
-                            spacing: 2
-                            visible: audio.apps.length > 0
+                            spacing: 4
+                            topPadding: 2
+                            visible: panel.devicesOpen && panel.outputExpandable
 
-                            Repeater {
-                                model: audio.apps
+                            Label {
+                                width: parent.width
+                                visible: audio.devices.length > 1
+                                leftPadding: 6
+                                text: "DEVICES"
+                                color: panel.settings.tertiaryTextColor
+                                font.family: panel.settings.popupMicroFont.family
+                                font.pixelSize: 10
+                                font.weight: 600
+                                font.letterSpacing: 0.8
+                            }
 
-                                delegate: Row {
-                                    id: appRow
+                            Column {
+                                width: parent.width
+                                spacing: 2
+                                visible: audio.devices.length > 1
 
-                                    required property var modelData
-                                    width: parent.width
-                                    height: 36
-                                    spacing: 8
+                                Repeater {
+                                    model: audio.devices
 
-                                    Rectangle {
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        width: 30
-                                        height: 30
-                                        radius: 7
-                                        color: appIconArea.containsMouse ? panel.settings.hoverColor : "transparent"
+                                    delegate: Rectangle {
+                                        id: deviceRow
 
-                                        Image {
-                                            anchors.centerIn: parent
-                                            width: 18
-                                            height: 18
-                                            source: appRow.modelData.icon
-                                            sourceSize: Qt.size(36, 36)
-                                            opacity: appRow.modelData.muted ? 0.5 : 1
+                                        required property var modelData
+
+                                        width: parent.width
+                                        height: 32
+                                        radius: 8
+                                        color: modelData.current ? Qt.alpha(panel.settings.accentColor, 0.16)
+                                            : deviceHover.containsMouse ? panel.settings.hoverColor : "transparent"
+                                        border.width: modelData.current ? 1 : 0
+                                        border.color: Qt.alpha(panel.settings.accentColor, 0.28)
+
+                                        Behavior on color {
+                                            ColorAnimation { duration: 120; easing.type: Easing.OutCubic }
+                                        }
+
+                                        Label {
+                                            x: 10
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: panel.theme.icons.speaker
+                                            color: modelData.current ? panel.settings.accentColor : panel.settings.secondaryTextColor
+                                            font.family: panel.theme.iconFontFamily
+                                            font.pixelSize: 14 + panel.theme.iconSizeAdjust
+                                        }
+
+                                        Label {
+                                            x: 32
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            width: parent.width - 62
+                                            text: modelData.name
+                                            textFormat: Text.PlainText
+                                            elide: Text.ElideRight
+                                            color: modelData.current ? panel.settings.textColor : panel.settings.secondaryTextColor
+                                            font.family: panel.settings.popupSmallFont.family
+                                            font.pixelSize: panel.settings.popupSmallFont.pixelSize
+                                            font.weight: modelData.current ? 700 : panel.settings.popupSmallFont.weight
+                                            font.variableAxes: panel.settings.popupSmallFont.variableAxes
+                                        }
+
+                                        Label {
+                                            anchors.right: parent.right
+                                            anchors.rightMargin: 10
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            visible: modelData.current
+                                            text: panel.theme.icons.check
+                                            color: panel.settings.accentColor
+                                            font.family: panel.theme.iconFontFamily
+                                            font.pixelSize: 13 + panel.theme.iconSizeAdjust
                                         }
 
                                         MouseArea {
-                                            id: appIconArea
+                                            id: deviceHover
 
                                             anchors.fill: parent
                                             hoverEnabled: true
                                             cursorShape: Qt.PointingHandCursor
-                                            onClicked: audio.setAppMuted(appRow.modelData.key, !appRow.modelData.muted)
+                                            onClicked: {
+                                                audio.setDevice(deviceRow.modelData.id)
+                                                panel.devicesOpen = false
+                                            }
                                         }
                                     }
-
-                                    Label {
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        width: 92
-                                        text: appRow.modelData.name
-                                        textFormat: Text.PlainText
-                                        elide: Text.ElideRight
-                                        color: appRow.modelData.muted ? panel.settings.tertiaryTextColor : panel.settings.secondaryTextColor
-                                        font: panel.settings.popupSmallFont
-                                    }
-
-                                    PanelSlider {
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        width: parent.width - 184
-                                        from: 0
-                                        to: 100
-                                        value: appRow.modelData.volume
-                                        opacity: appRow.modelData.muted ? 0.5 : 1
-                                        onMoved: audio.setAppVolume(appRow.modelData.key, Math.round(value))
-                                    }
-
-                                    Label {
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        width: 38
-                                        horizontalAlignment: Text.AlignRight
-                                        text: appRow.modelData.muted ? "Muted" : `${Math.round(appRow.modelData.volume)}%`
-                                        color: panel.settings.tertiaryTextColor
-                                        font: panel.settings.popupSmallFont
-                                    }
                                 }
                             }
-                        }
-                    }
-                }
 
-                Column {
-                    width: parent.width
-                    spacing: 6
-
-                    Row {
-                        width: parent.width
-                        spacing: 10
-
-                        Label {
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: mic.muted ? "\ue119" : "\ue118"
-                            color: panel.settings.secondaryTextColor
-                            font: panel.settings.iconFont
-
-                            TapHandler {
-                                cursorShape: Qt.PointingHandCursor
-                                onTapped: mic.toggleMute()
+                            Rectangle {
+                                width: parent.width
+                                height: 1
+                                visible: audio.devices.length > 1 && audio.apps.length > 0
+                                color: panel.settings.dividerColor
                             }
-                        }
 
-                        PanelSlider {
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: parent.width - 80
-                            from: 0
-                            to: 100
-                            value: mic.volume
-                            enabled: mic.available
-                            onMoved: mic.setVolume(Math.round(value))
-                        }
-
-                        Label {
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: 38
-                            horizontalAlignment: Text.AlignRight
-                            text: !mic.available ? "—" : mic.muted ? "Muted" : `${mic.volume}%`
-                            color: panel.settings.secondaryTextColor
-                            font: panel.settings.popupSmallFont
-                        }
-                    }
-
-                    Row {
-                        width: parent.width
-                        spacing: 6
-
-                        TapHandler {
-                            cursorShape: Qt.PointingHandCursor
-                            onTapped: {
-                                if (mic.devices.length > 1)
-                                    panel.micDevicesOpen = !panel.micDevicesOpen
+                            Label {
+                                width: parent.width
+                                visible: audio.apps.length > 0
+                                leftPadding: 6
+                                topPadding: audio.devices.length > 1 ? 2 : 0
+                                text: "APPS"
+                                color: panel.settings.tertiaryTextColor
+                                font.family: panel.settings.popupMicroFont.family
+                                font.pixelSize: 10
+                                font.weight: 600
+                                font.letterSpacing: 0.8
                             }
-                        }
 
-                        Label {
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: parent.width - (micDeviceChevron.visible ? 44 : 0)
-                            text: mic.deviceName || "No input device"
-                            textFormat: Text.PlainText
-                            elide: Text.ElideRight
-                            color: panel.settings.tertiaryTextColor
-                            font: panel.settings.popupSmallFont
-                        }
-
-                        Label {
-                            id: micDeviceChevron
-
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: 38
-                            horizontalAlignment: Text.AlignHCenter
-                            visible: mic.devices.length > 1
-                            text: panel.micDevicesOpen ? "\ue070" : "\ue06d"
-                            color: panel.micDevicesOpen ? panel.settings.accentColor : panel.settings.secondaryTextColor
-                            font.family: "lucide"
-                            font.pixelSize: 14
-                        }
-                    }
-
-                    Column {
-                        width: parent.width
-                        spacing: 2
-                        visible: panel.micDevicesOpen && mic.devices.length > 1
-
-                        Repeater {
-                            model: mic.devices
-
-                            delegate: Rectangle {
-                                id: micDeviceRow
-
-                                required property var modelData
+                            Flickable {
+                                id: appsFlick
 
                                 width: parent.width
-                                height: 32
-                                radius: 9
-                                color: modelData.current ? panel.settings.selectedColor : micDeviceHover.containsMouse ? panel.settings.hoverColor : "transparent"
+                                height: Math.min(appsCol.implicitHeight, 176)
+                                contentHeight: appsCol.implicitHeight
+                                clip: true
+                                visible: audio.apps.length > 0
+                                boundsBehavior: Flickable.StopAtBounds
+                                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
-                                Label {
-                                    x: 10
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    text: "\ue118"
-                                    color: modelData.current ? panel.settings.textColor : panel.settings.secondaryTextColor
-                                    font.family: "lucide"
-                                    font.pixelSize: 14
-                                }
+                                Column {
+                                    id: appsCol
 
-                                Label {
-                                    x: 34
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    width: parent.width - 68
-                                    text: modelData.name
-                                    textFormat: Text.PlainText
-                                    elide: Text.ElideRight
-                                    color: modelData.current ? panel.settings.textColor : panel.settings.secondaryTextColor
-                                    font: panel.settings.popupSmallFont
-                                }
+                                    width: appsFlick.width
+                                    spacing: 2
 
-                                Label {
-                                    anchors.right: parent.right
-                                    anchors.rightMargin: 10
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    visible: modelData.current
-                                    text: "\ue06c"
-                                    color: panel.settings.accentColor
-                                    font.family: "lucide"
-                                    font.pixelSize: 12
-                                }
+                                    Repeater {
+                                        model: audio.apps
 
-                                MouseArea {
-                                    id: micDeviceHover
+                                        delegate: Row {
+                                            id: appRow
 
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: {
-                                        mic.setDevice(micDeviceRow.modelData.id)
-                                        panel.micDevicesOpen = false
+                                            required property var modelData
+                                            width: parent.width
+                                            height: 34
+                                            spacing: 8
+
+                                            Rectangle {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                width: 28
+                                                height: 28
+                                                radius: 7
+                                                color: appRow.modelData.muted ? Qt.alpha(panel.settings.criticalColor, 0.16)
+                                                    : appIconArea.containsMouse ? panel.settings.hoverColor : "transparent"
+
+                                                Image {
+                                                    anchors.centerIn: parent
+                                                    width: 17
+                                                    height: 17
+                                                    source: appRow.modelData.icon
+                                                    sourceSize: Qt.size(34, 34)
+                                                    opacity: appRow.modelData.muted ? 0.45 : 1
+                                                }
+
+                                                MouseArea {
+                                                    id: appIconArea
+
+                                                    anchors.fill: parent
+                                                    hoverEnabled: true
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: audio.setAppMuted(appRow.modelData.key, !appRow.modelData.muted)
+                                                }
+                                            }
+
+                                            Label {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                width: 90
+                                                text: appRow.modelData.name
+                                                textFormat: Text.PlainText
+                                                elide: Text.ElideRight
+                                                color: appRow.modelData.muted ? panel.settings.tertiaryTextColor : panel.settings.secondaryTextColor
+                                                font: panel.settings.popupSmallFont
+                                            }
+
+                                            PanelSlider {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                width: parent.width - 182
+                                                from: 0
+                                                to: 100
+                                                wheelStepping: false
+                                                value: appRow.modelData.volume
+                                                dimmed: appRow.modelData.muted
+                                                onMoved: audio.setAppVolume(appRow.modelData.key, Math.round(value))
+                                            }
+
+                                            Label {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                width: 40
+                                                horizontalAlignment: Text.AlignRight
+                                                text: appRow.modelData.muted ? "Muted" : `${Math.round(appRow.modelData.volume)}%`
+                                                color: appRow.modelData.muted ? panel.settings.criticalColor : panel.settings.tertiaryTextColor
+                                                font: panel.settings.popupSmallFont
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                }
-
-                Row {
-                    width: parent.width
-                    spacing: 10
-
-                    Label {
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: panel.nightOn ? "\ue410" : "\ue11e"
-                        color: panel.nightOn ? panel.settings.accentColor : panel.settings.secondaryTextColor
-                        font: panel.settings.iconFont
-
-                        TapHandler {
-                            cursorShape: Qt.PointingHandCursor
-                            onTapped: panel.runNight(panel.nightOn ? 0 : 1, panel.nightIntensity)
-                        }
-                    }
-
-                    PanelSlider {
-                        id: nightSlider
-
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: parent.width - 80
-                        from: 0
-                        to: 100
-                        value: panel.nightIntensity
-                        onMoved: panel.nightIntensity = Math.round(value)
-                        onPressedChanged: {
-                            if (!pressed)
-                                panel.runNight(panel.nightOn ? 1 : 0, Math.round(value))
-                        }
-                    }
-
-                    Label {
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: 38
-                        horizontalAlignment: Text.AlignRight
-                        text: `${Math.round(nightSlider.value)}%`
-                        color: panel.settings.secondaryTextColor
-                        font: panel.settings.popupSmallFont
-                    }
-                }
-
-                Column {
-                    width: parent.width
-                    spacing: 6
-                    visible: PowerModes.supported
-
-                    Label {
-                        text: "Power mode"
-                        color: panel.settings.secondaryTextColor
-                        font: panel.settings.popupSmallFont
                     }
 
                     Rectangle {
                         width: parent.width
+                        height: 1
+                        color: panel.settings.dividerColor
+                    }
+
+                    // Input (Mic)
+                    Column {
+                        width: parent.width
+                        spacing: 4
+
+                        Row {
+                            width: parent.width
+                            spacing: 8
+
+                            SliderIconButton {
+                                anchors.verticalCenter: parent.verticalCenter
+                                glyph: mic.muted ? panel.theme.icons.micOff : panel.theme.icons.mic
+                                danger: mic.available && mic.muted
+                                interactive: mic.available
+                                onTapped: mic.toggleMute()
+                            }
+
+                            PanelSlider {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: parent.width - 84
+                                from: 0
+                                to: 100
+                                wheelStep: 2
+                                value: mic.volume
+                                enabled: mic.available
+                                dimmed: !mic.available || mic.muted
+                                onMoved: mic.setVolume(Math.round(value))
+                                onStepped: v => mic.setVolume(v)
+                            }
+
+                            Label {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: 40
+                                horizontalAlignment: Text.AlignRight
+                                text: !mic.available ? "—" : mic.muted ? "Muted" : `${mic.volume}%`
+                                color: mic.available && mic.muted ? panel.settings.criticalColor : panel.settings.secondaryTextColor
+                                font: panel.settings.popupSmallFont
+                            }
+                        }
+
+                        // Input device selector row
+                        Rectangle {
+                            width: parent.width
+                            height: 26
+                            radius: 7
+                            color: micSelectorHover.containsMouse && panel.micExpandable ? panel.settings.hoverColor : "transparent"
+
+                            Behavior on color {
+                                ColorAnimation { duration: 120; easing.type: Easing.OutCubic }
+                            }
+
+                            Row {
+                                anchors.fill: parent
+                                anchors.leftMargin: 6
+                                spacing: 6
+
+                                Label {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: parent.width - (micDeviceChevron.visible ? 46 : 6)
+                                    text: mic.deviceName || "No input device"
+                                    textFormat: Text.PlainText
+                                    elide: Text.ElideRight
+                                    color: micSelectorHover.containsMouse && panel.micExpandable
+                                        ? panel.settings.secondaryTextColor : panel.settings.tertiaryTextColor
+                                    font: panel.settings.popupSmallFont
+                                }
+
+                                Label {
+                                    id: micDeviceChevron
+
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: 40
+                                    horizontalAlignment: Text.AlignHCenter
+                                    visible: panel.micExpandable
+                                    text: panel.theme.icons.chevronDown
+                                    rotation: panel.micDevicesOpen ? 180 : 0
+                                    color: panel.micDevicesOpen ? panel.settings.accentColor : panel.settings.secondaryTextColor
+                                    font.family: panel.theme.iconFontFamily
+                                    font.pixelSize: 14 + panel.theme.iconSizeAdjust
+
+                                    Behavior on rotation {
+                                        NumberAnimation { duration: 160; easing.type: Easing.OutCubic }
+                                    }
+                                    Behavior on color {
+                                        ColorAnimation { duration: 160; easing.type: Easing.OutCubic }
+                                    }
+                                }
+                            }
+
+                            MouseArea {
+                                id: micSelectorHover
+
+                                anchors.fill: parent
+                                hoverEnabled: panel.micExpandable
+                                cursorShape: panel.micExpandable ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                onClicked: {
+                                    if (!panel.micExpandable)
+                                        return
+                                    panel.micDevicesOpen = !panel.micDevicesOpen
+                                    if (panel.micDevicesOpen)
+                                        panel.devicesOpen = false
+                                }
+                            }
+                        }
+
+                        // Input devices dropdown
+                        Column {
+                            width: parent.width
+                            spacing: 2
+                            topPadding: 2
+                            visible: panel.micDevicesOpen && panel.micExpandable
+
+                            Repeater {
+                                model: mic.devices
+
+                                delegate: Rectangle {
+                                    id: micDeviceRow
+
+                                    required property var modelData
+
+                                    width: parent.width
+                                    height: 32
+                                    radius: 8
+                                    color: modelData.current ? Qt.alpha(panel.settings.accentColor, 0.16)
+                                        : micDeviceHover.containsMouse ? panel.settings.hoverColor : "transparent"
+                                    border.width: modelData.current ? 1 : 0
+                                    border.color: Qt.alpha(panel.settings.accentColor, 0.28)
+
+                                    Behavior on color {
+                                        ColorAnimation { duration: 120; easing.type: Easing.OutCubic }
+                                    }
+
+                                    Label {
+                                        x: 10
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: panel.theme.icons.mic
+                                        color: modelData.current ? panel.settings.accentColor : panel.settings.secondaryTextColor
+                                        font.family: panel.theme.iconFontFamily
+                                        font.pixelSize: 14 + panel.theme.iconSizeAdjust
+                                    }
+
+                                    Label {
+                                        x: 32
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: parent.width - 62
+                                        text: modelData.name
+                                        textFormat: Text.PlainText
+                                        elide: Text.ElideRight
+                                        color: modelData.current ? panel.settings.textColor : panel.settings.secondaryTextColor
+                                        font.family: panel.settings.popupSmallFont.family
+                                        font.pixelSize: panel.settings.popupSmallFont.pixelSize
+                                        font.weight: modelData.current ? 700 : panel.settings.popupSmallFont.weight
+                                        font.variableAxes: panel.settings.popupSmallFont.variableAxes
+                                    }
+
+                                    Label {
+                                        anchors.right: parent.right
+                                        anchors.rightMargin: 10
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        visible: modelData.current
+                                        text: panel.theme.icons.check
+                                        color: panel.settings.accentColor
+                                        font.family: panel.theme.iconFontFamily
+                                        font.pixelSize: 13 + panel.theme.iconSizeAdjust
+                                    }
+
+                                    MouseArea {
+                                        id: micDeviceHover
+
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            mic.setDevice(micDeviceRow.modelData.id)
+                                            panel.micDevicesOpen = false
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ── Power card: Power mode sliding control + battery status ──
+                PanelCard {
+                    visible: PowerModes.supported || battery.available
+
+                    Item {
+                        width: parent.width
+                        height: 16
+
+                        Label {
+                            anchors.left: parent.left
+                            anchors.verticalCenter: parent.verticalCenter
+                            visible: PowerModes.supported
+                            text: "Power mode"
+                            color: panel.settings.tertiaryTextColor
+                            font: panel.settings.popupMicroFont
+                        }
+
+                        Row {
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            visible: battery.available
+                            spacing: 4
+
+                            Label {
+                                anchors.verticalCenter: parent.verticalCenter
+                                visible: panel.charging
+                                text: panel.theme.icons.bolt
+                                color: panel.settings.successColor
+                                font.family: panel.theme.iconFillFontFamily
+                                font.pixelSize: 12 + panel.theme.iconSizeAdjust
+                            }
+
+                            Label {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: `${battery.data.percent}% · ${battery.data.pluggedIn ? "Plugged in" : battery.data.timeNatural !== "" ? battery.data.timeNatural + " left" : "Discharging"}`
+                                color: panel.settings.tertiaryTextColor
+                                font: panel.settings.popupMicroFont
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        id: modeTrack
+
+                        readonly property int count: Math.max(1, PowerModes.modes.length)
+                        readonly property real slotWidth: (width - 6) / count
+
+                        width: parent.width
                         height: 34
                         radius: 10
-                        color: panel.settings.cardColor
+                        visible: PowerModes.supported
+                        color: panel.theme.dark ? Qt.alpha("#000000", 0.24) : Qt.alpha("#000000", 0.05)
                         border.width: 1
                         border.color: panel.settings.cardBorderColor
 
+                        // Smoothly sliding active pill thumb
+                        Rectangle {
+                            y: 3
+                            x: 3 + Math.max(0, panel.powerModeIndex) * modeTrack.slotWidth
+                            width: modeTrack.slotWidth
+                            height: parent.height - 6
+                            radius: 7
+                            visible: panel.powerModeIndex >= 0
+                            color: panel.settings.accentColor
+
+                            Behavior on x {
+                                NumberAnimation { duration: 190; easing.type: Easing.OutCubic }
+                            }
+                            Behavior on color {
+                                ColorAnimation { duration: 200; easing.type: Easing.OutCubic }
+                            }
+                        }
+
                         Row {
                             anchors.fill: parent
+                            anchors.margins: 3
 
                             Repeater {
                                 model: PowerModes.modes
 
                                 delegate: Item {
-                                    required property var modelData
+                                    id: modeSegment
 
+                                    required property var modelData
                                     readonly property bool selected: modelData.id === panel.powerModeId
 
-                                    width: parent.width / 3
+                                    width: modeTrack.slotWidth
                                     height: parent.height
 
                                     Rectangle {
                                         anchors.fill: parent
-                                        anchors.margins: 3
-                                        radius: 8
-                                        color: selected ? panel.settings.accentColor : "transparent"
+                                        radius: 7
+                                        color: !modeSegment.selected && modeHover.containsMouse ? panel.settings.hoverColor : "transparent"
 
                                         Behavior on color {
-                                            ColorAnimation { duration: 150; easing.type: Easing.OutCubic }
+                                            ColorAnimation { duration: 120; easing.type: Easing.OutCubic }
                                         }
                                     }
 
                                     Label {
                                         anchors.centerIn: parent
-                                        text: panel.shortMode(modelData.id)
-                                        color: selected ? panel.settings.textOnAccentColor : panel.settings.secondaryTextColor
+                                        text: panel.shortMode(modeSegment.modelData.id)
+                                        color: modeSegment.selected ? panel.settings.textOnAccentColor
+                                            : modeHover.containsMouse ? panel.settings.textColor : panel.settings.secondaryTextColor
                                         font.pixelSize: 12
-                                        font.weight: selected ? 600 : 400
+                                        font.weight: modeSegment.selected ? 750 : panel.settings.popupSmallFont.weight
+                                        font.variableAxes: panel.settings.popupSmallFont.variableAxes
+
+                                        Behavior on color {
+                                            ColorAnimation { duration: 160; easing.type: Easing.OutCubic }
+                                        }
                                     }
 
-                                    TapHandler {
+                                    MouseArea {
+                                        id: modeHover
+
+                                        anchors.fill: parent
+                                        hoverEnabled: true
                                         cursorShape: Qt.PointingHandCursor
-                                        onTapped: PowerModes.setMode(modelData.id, panel.pluggedIn ? "ac" : "dc")
+                                        onClicked: PowerModes.setMode(modeSegment.modelData.id, panel.pluggedIn ? "ac" : "dc")
                                     }
                                 }
                             }
                         }
                     }
-                }
-
-                Label {
-                    width: parent.width
-                    visible: battery.available
-                    text: `${battery.data.percent}% · ${battery.data.pluggedIn ? "Plugged in" : battery.data.timeNatural !== "" ? battery.data.timeNatural + " left" : "Discharging"}`
-                    color: panel.settings.tertiaryTextColor
-                    font: panel.settings.popupSmallFont
                 }
             }
         }

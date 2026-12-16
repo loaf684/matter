@@ -34,25 +34,35 @@ Label {
         property font popupFont
         popupFont.family: theme.popup.font.family
         popupFont.pixelSize: 13
+        popupFont.weight: theme.popup.font.weight
+        popupFont.variableAxes: theme.popup.font.variableAxes
         property font popupSmallFont
         popupSmallFont.family: theme.popup.font.family
         popupSmallFont.pixelSize: 12
+        popupSmallFont.weight: theme.popup.font.weight
+        popupSmallFont.variableAxes: theme.popup.font.variableAxes
         property int popupOpenDuration: theme.popup.openDuration
         property int popupCloseDuration: theme.popup.closeDuration
         property font popupTitleFont
         popupTitleFont.family: theme.popup.font.family
         popupTitleFont.pixelSize: 16
-        popupTitleFont.weight: 600
+        popupTitleFont.weight: 750
+        popupTitleFont.variableAxes: theme.popup.font.variableAxes
         // The arrows that change the month, the weekday names and the week numbers
         property font arrowFont
-        arrowFont.family: "Segoe Fluent Icons"
-        arrowFont.pixelSize: 18
+        arrowFont.family: theme.iconFontFamily
+        arrowFont.pixelSize: 16 + theme.iconSizeAdjust
+        property color hoverColor: theme.colors.hover
         property font weekdayFont
         weekdayFont.family: theme.popup.font.family
         weekdayFont.pixelSize: 11
+        weekdayFont.weight: 650
+        weekdayFont.variableAxes: theme.popup.font.variableAxes
         property font weekNumberFont
         weekNumberFont.family: theme.popup.font.family
         weekNumberFont.pixelSize: 11
+        weekNumberFont.weight: theme.popup.font.weight
+        weekNumberFont.variableAxes: theme.popup.font.variableAxes
         property color popupDividerColor: theme.colors.divider
     }
 
@@ -451,6 +461,7 @@ Label {
 
     MouseArea {
         anchors.fill: parent
+        cursorShape: Qt.PointingHandCursor
         acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
         onClicked: mouse => {
             if (mouse.button === Qt.LeftButton)
@@ -536,20 +547,36 @@ Label {
                     }
 
                     Repeater {
-                        model: [{ label: "<", offset: -1 }, { label: ">", offset: 1 }]
+                        model: [{ label: clock.theme.icons.chevronLeft, offset: -1 }, { label: clock.theme.icons.chevronRight, offset: 1 }]
 
-                        delegate: Text {
+                        delegate: Rectangle {
+                            id: monthBtn
+
                             required property var modelData
 
-                            text: modelData.label
-                            color: clock.settings.popupTextColor
-                            font: clock.settings.arrowFont
-                            leftPadding: 8
-                            rightPadding: 8
+                            Layout.preferredWidth: 26
+                            Layout.preferredHeight: 26
+                            radius: 8
+                            color: monthArrowHover.containsMouse ? clock.settings.hoverColor : "transparent"
+
+                            Behavior on color {
+                                ColorAnimation { duration: 120; easing.type: Easing.OutCubic }
+                            }
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: monthBtn.modelData.label
+                                color: monthArrowHover.containsMouse ? clock.settings.popupTextColor : Qt.alpha(clock.settings.popupTextColor, 0.78)
+                                font: clock.settings.arrowFont
+                            }
 
                             MouseArea {
+                                id: monthArrowHover
+
                                 anchors.fill: parent
-                                onClicked: calendar.showMonth(parent.modelData.offset)
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: calendar.showMonth(monthBtn.modelData.offset)
                             }
                         }
                     }
@@ -630,7 +657,8 @@ Label {
                             opacity: model.month === grid.month ? 1 : 0.35
                             font.family: clock.settings.popupSmallFont.family
                             font.pixelSize: clock.settings.popupSmallFont.pixelSize
-                            font.weight: holiday ? 700 : 400
+                            font.weight: today || holiday ? 800 : clock.settings.popupSmallFont.weight
+                            font.variableAxes: clock.settings.popupSmallFont.variableAxes
                             horizontalAlignment: Text.AlignHCenter
                             verticalAlignment: Text.AlignVCenter
 
@@ -672,6 +700,7 @@ Label {
                             MouseArea {
                                 anchors.fill: parent
                                 hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
                                 onClicked: clock.selectedDate = model.date
                                 onEntered: clock.hoverDate = model.date
                                 onExited: clock.hoverDate = null
@@ -789,11 +818,11 @@ Label {
 
                             Text {
                                 anchors.centerIn: parent
-                                text: "\ue070"
+                                text: clock.theme.icons.chevronUp
                                 color: clock.settings.popupTextColor
                                 opacity: 0.85
-                                font.family: "lucide"
-                                font.pixelSize: 15
+                                font.family: clock.theme.iconFontFamily
+                                font.pixelSize: 15 + clock.theme.iconSizeAdjust
                             }
 
                             MouseArea {
@@ -813,11 +842,11 @@ Label {
 
                             Text {
                                 anchors.centerIn: parent
-                                text: "\ue06d"
+                                text: clock.theme.icons.chevronDown
                                 color: clock.settings.popupTextColor
                                 opacity: 0.85
-                                font.family: "lucide"
-                                font.pixelSize: 15
+                                font.family: clock.theme.iconFontFamily
+                                font.pixelSize: 15 + clock.theme.iconSizeAdjust
                             }
 
                             MouseArea {
@@ -896,26 +925,37 @@ Label {
                         model: [60, 300, 600, 900, 1500, 1800, 2700, 3600]
 
                         delegate: Rectangle {
+                            id: presetPill
+
                             required property var modelData
                             readonly property bool chosen: clock.timerPresetSec === modelData
 
                             Layout.fillWidth: true
                             implicitHeight: 28
                             radius: 8
-                            color: chosen ? clock.settings.accentColor : Qt.alpha(clock.settings.popupTextColor, 0.08)
+                            color: chosen ? clock.settings.accentColor : Qt.alpha(clock.settings.popupTextColor, presetHover.containsMouse ? 0.14 : 0.08)
+
+                            Behavior on color {
+                                ColorAnimation { duration: 130; easing.type: Easing.OutCubic }
+                            }
 
                             Text {
                                 anchors.centerIn: parent
-                                text: modelData >= 3600 ? "1h" : `${modelData / 60}m`
-                                color: parent.chosen ? clock.settings.todayTextColor : clock.settings.popupTextColor
+                                text: presetPill.modelData >= 3600 ? "1h" : `${presetPill.modelData / 60}m`
+                                color: presetPill.chosen ? clock.settings.todayTextColor : clock.settings.popupTextColor
                                 font.family: clock.settings.popupSmallFont.family
                                 font.pixelSize: clock.settings.popupSmallFont.pixelSize
-                                font.weight: parent.chosen ? 600 : 400
+                                font.weight: presetPill.chosen ? 750 : clock.settings.popupSmallFont.weight
+                                font.variableAxes: clock.settings.popupSmallFont.variableAxes
                             }
 
                             MouseArea {
+                                id: presetHover
+
                                 anchors.fill: parent
-                                onClicked: clock.setTimerPreset(parent.modelData)
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: clock.setTimerPreset(presetPill.modelData)
                             }
                         }
                     }
@@ -929,7 +969,11 @@ Label {
                         Layout.fillWidth: true
                         implicitHeight: 34
                         radius: 10
-                        color: clock.settings.accentColor
+                        color: startHover.containsMouse ? Qt.lighter(clock.settings.accentColor, 1.08) : clock.settings.accentColor
+
+                        Behavior on color {
+                            ColorAnimation { duration: 120; easing.type: Easing.OutCubic }
+                        }
 
                         Text {
                             anchors.centerIn: parent
@@ -940,25 +984,33 @@ Label {
                             font.weight: 600
                         }
 
-                            MouseArea {
-                                anchors.fill: parent
-                                onClicked: {
-                                    if (clock.timerEditDirty && !clock.timerRunning)
-                                        clock.applyTimerEdit()
-                                    else if (clock.timerEditDirty) {
-                                        clock.timerEditDirty = false
-                                        clock.timerEditing = false
-                                    }
-                                    clock.toggleTimerRunning()
+                        MouseArea {
+                            id: startHover
+
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                if (clock.timerEditDirty && !clock.timerRunning)
+                                    clock.applyTimerEdit()
+                                else if (clock.timerEditDirty) {
+                                    clock.timerEditDirty = false
+                                    clock.timerEditing = false
                                 }
+                                clock.toggleTimerRunning()
                             }
+                        }
                     }
 
                     Rectangle {
                         Layout.preferredWidth: 84
                         implicitHeight: 34
                         radius: 10
-                        color: Qt.alpha(clock.settings.popupTextColor, 0.08)
+                        color: Qt.alpha(clock.settings.popupTextColor, resetHover.containsMouse ? 0.14 : 0.08)
+
+                        Behavior on color {
+                            ColorAnimation { duration: 120; easing.type: Easing.OutCubic }
+                        }
 
                         Text {
                             anchors.centerIn: parent
@@ -969,7 +1021,11 @@ Label {
                         }
 
                         MouseArea {
+                            id: resetHover
+
                             anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
                             onClicked: clock.resetTimer()
                         }
                     }

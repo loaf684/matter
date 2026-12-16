@@ -12,16 +12,16 @@ Network {
         signalInterval: 1000
         // Hide the widget while the internet goes through a cable
         hideIfEthernet: false
-        iconSize: theme.bar.iconFont.pixelSize
+        iconSize: theme.bar.iconFont.pixelSize + theme.iconSizeAdjust
         // Wi-Fi and mobile signal glyphs, weakest first; the strongest forms a faint background.
-        wifiIcons: ["\ue5f9", "\ue5f8", "\ue5f7", "\ue1ae"]
-        mobileIcons: ["\ue263", "\ue261", "\ue262", "\ue260", "\ue25f"]
-        ethernetIcon: "\ue125"
+        wifiIcons: [theme.icons.wifi0, theme.icons.wifi1, theme.icons.wifi2, theme.icons.wifi3]
+        mobileIcons: [theme.icons.mobile0, theme.icons.mobile1, theme.icons.mobile2, theme.icons.mobile3, theme.icons.mobile4]
+        ethernetIcon: theme.icons.ethernet
         // Other connections, such as a VPN adapter
-        otherIcon: "\ue0e8"
-        disconnectedIcon: "\ue1af"
+        otherIcon: theme.icons.globe
+        disconnectedIcon: theme.icons.wifiOff
         // Shown small over the icon while the connection has no internet
-        noInternetIcon: "\ue08d"
+        noInternetIcon: theme.icons.alert
         // Windows' caution colors, so the badge stands out from the icon
         noInternetColor: theme.colors.warning
         popupWidth: 344
@@ -45,7 +45,7 @@ Network {
         // Text on the bar takes the theme's colour, and labels the bar's font; parts set in font replace the bar's
         textColor: theme.colors.text
         // Glyphs take the theme's icon font, each part unless the widget file sets it
-        iconFont.family: "lucide"
+        iconFont.family: theme.iconFontFamily
         iconFont.weight: theme.bar.iconFont.weight
         iconFont.variableAxes: theme.bar.iconFont.variableAxes
         // The popup: the theme's, unless set here
@@ -57,28 +57,34 @@ Network {
         // Text in the popup: the theme's font family, in this widget's sizes
         popupFont.family: theme.popup.font.family
         popupFont.pixelSize: 13
+        popupFont.weight: theme.popup.font.weight
+        popupFont.variableAxes: theme.popup.font.variableAxes
         popupSmallFont.family: theme.popup.font.family
         popupSmallFont.pixelSize: 12
+        popupSmallFont.weight: theme.popup.font.weight
+        popupSmallFont.variableAxes: theme.popup.font.variableAxes
         popupTitleFont.family: theme.popup.font.family
         popupTitleFont.pixelSize: 16
-        popupTitleFont.weight: 600
+        popupTitleFont.weight: 750
+        popupTitleFont.variableAxes: theme.popup.font.variableAxes
         // The Wi-Fi heading
         popupStrongFont.family: theme.popup.font.family
         popupStrongFont.pixelSize: 13
-        popupStrongFont.weight: 600
+        popupStrongFont.weight: 750
+        popupStrongFont.variableAxes: theme.popup.font.variableAxes
         popupIcons {
-            refresh: "\ue145"
-            wifi: "\ue1ae"
+            refresh: theme.icons.refresh
+            wifi: theme.icons.wifi3
             // Wi-Fi networks in the list, with and without a password, weakest signal first
-            secured: ["\ue10b", "\ue10b", "\ue10b", "\ue10b"]
-            unsecured: ["\ue5f9", "\ue5f8", "\ue5f7", "\ue1ae"]
+            secured: [theme.icons.lock, theme.icons.lock, theme.icons.lock, theme.icons.lock]
+            unsecured: [theme.icons.wifi0, theme.icons.wifi1, theme.icons.wifi2, theme.icons.wifi3]
         }
-        popupIconFont.family: "lucide"
+        popupIconFont.family: theme.iconFontFamily
         popupIconFont.weight: theme.popup.iconFont.weight
         popupIconFont.variableAxes: theme.popup.iconFont.variableAxes
         // The Wi-Fi glyph beside it, and the refresh glyph
-        wifiIconSize: 20
-        popupIconSize: 14
+        wifiIconSize: 20 + theme.iconSizeAdjust
+        popupIconSize: 14 + theme.iconSizeAdjust
         popupOpenDuration: theme.popup.openDuration
         popupCloseDuration: theme.popup.closeDuration
         // The right-click menu on a network: the theme's, unless set here

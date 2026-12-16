@@ -2,6 +2,8 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Layouts
+import QtQuick.Shapes
 import Yasb
 import Yasb.Bar
 import Yasb.Common
@@ -18,8 +20,8 @@ Item {
 
         // The widest the lyric line gets on the bar before it elides
         property int barMaxWidth: 380
-        property int popupWidth: 460
-        property int popupHeight: 440
+        property int popupWidth: 432
+        property int popupHeight: 500
         // LRCLIB asks every client to say who it is
         property string userAgent: "YASB-Lyrics/1.0 (YASB widget)"
         // Genius pages refuse non-browser clients, so its requests go out as a browser
@@ -32,11 +34,18 @@ Item {
 
         property color textColor: theme.colors.text
         property color secondaryTextColor: theme.colors.textSecondary
+        property color tertiaryTextColor: theme.colors.textTertiary
         property color accentColor: theme.colors.accent
         property color textOnAccentColor: theme.colors.textOnAccent
+        property color cardColor: theme.colors.card
+        property color cardBorderColor: theme.colors.cardBorder
+        property color dividerColor: theme.colors.divider
+        property color hoverColor: theme.colors.hover
         property font iconFont
-        iconFont.family: "lucide"
-        iconFont.pixelSize: theme.bar.iconFont.pixelSize
+        iconFont.family: theme.iconFontFamily
+        iconFont.pixelSize: theme.bar.iconFont.pixelSize + theme.iconSizeAdjust
+        iconFont.weight: theme.bar.iconFont.weight
+        iconFont.variableAxes: theme.bar.iconFont.variableAxes
 
         property color popupColor: theme.popup.background
         property color popupBorderColor: theme.popup.border
@@ -47,13 +56,18 @@ Item {
         property font popupFont
         popupFont.family: theme.popup.font.family
         popupFont.pixelSize: 13
+        popupFont.weight: theme.popup.font.weight
+        popupFont.variableAxes: theme.popup.font.variableAxes
         property font popupTitleFont
         popupTitleFont.family: theme.popup.font.family
         popupTitleFont.pixelSize: 15
-        popupTitleFont.weight: 600
+        popupTitleFont.weight: 750
+        popupTitleFont.variableAxes: theme.popup.font.variableAxes
         property font popupSmallFont
         popupSmallFont.family: theme.popup.font.family
         popupSmallFont.pixelSize: 12
+        popupSmallFont.weight: theme.popup.font.weight
+        popupSmallFont.variableAxes: theme.popup.font.variableAxes
     }
 
     required property BarBase bar
@@ -63,7 +77,7 @@ Item {
     }
 
     readonly property string edge: bar.edge
-    readonly property bool shown: player.available && player.playing && player.title !== ""
+    readonly property bool shown: player.available && (player.playing || popup.visible) && player.title !== ""
 
     // Synced lines as [{time, text}], or plain lines as [text] when no sync exists
     property var synced: []
@@ -72,7 +86,10 @@ Item {
     property string fetchState: "idle"
     property string requestedKey: ""
     property int requestId: 0
-    // When the user last scrolled the popup by hand, so following the song does not fight them
+    // Whether the user manually scrolled away from the active line
+    property bool manualScroll: false
+    property bool programmaticScroll: false
+    property real openedAt: 0
     property real lastScrollAt: 0
     // Playback time on our own clock. Some players report no duration, or a position that never
     // moves, which would freeze the bar line; this clock runs while playing and re-anchors
@@ -910,6 +927,26 @@ Item {
         attempt(0)
     }
 
+    readonly property int activeIndex: {
+        void displayMode
+        void elapsedSec
+        void currentIndex
+        void romSynced
+        void romPlain
+        void transSynced
+        void transPlain
+        return effectiveIndex()
+    }
+
+    readonly property int modeIndex: displayMode === "romanized" ? 1 : displayMode === "translated" ? 2 : 0
+
+    function formatTime(sec: real): string {
+        const s = Math.max(0, Math.floor(sec))
+        const m = Math.floor(s / 60)
+        const r = s % 60
+        return `${m}:${r < 10 ? "0" : ""}${r}`
+    }
+
     function placePopup() {
         popup.place(lyrics, edge, settings.popupGap, "center")
     }
@@ -918,24 +955,60 @@ Item {
         if (popup.visible)
             popup.close()
         else {
+            manualScroll = false
+            resumeFollowTimer.stop()
             placePopup()
             popup.open()
         }
     }
 
-    function follow() {
-        const index = effectiveIndex()
-        if (index < 0 || !lineList.contentItem)
+    function follow(instant: bool) {
+        const index = activeIndex
+        if (index < 0 || lineList.count === 0)
             return
+        if (instant) {
+            followAnim.stop()
+            programmaticScroll = true
+            lineList.positionViewAtIndex(index, ListView.Center)
+            programmaticScroll = false
+            return
+        }
         const item = lineList.itemAtIndex(index)
-        if (!item)
+        if (!item) {
+            followAnim.stop()
+            programmaticScroll = true
+            lineList.positionViewAtIndex(index, ListView.Center)
+            programmaticScroll = false
             return
+        }
         const at = item.mapToItem(lineList.contentItem, 0, 0).y
-        let target = at - (lineList.height - item.height) / 2
-        target = Math.max(0, Math.min(Math.max(0, lineList.contentHeight - lineList.height), target))
+        const maxY = Math.max(0, lineList.contentHeight - lineList.height)
+        const target = Math.max(0, Math.min(maxY, at - (lineList.height - item.height) / 2))
         followAnim.stop()
+        followAnim.from = lineList.contentY
         followAnim.to = target
         followAnim.start()
+    }
+
+    Timer {
+        id: resumeFollowTimer
+
+        interval: 8000
+        onTriggered: {
+            lyrics.manualScroll = false
+            if (popup.visible)
+                lyrics.follow(false)
+        }
+    }
+
+    Timer {
+        id: openCenterTimer
+
+        interval: 50
+        onTriggered: {
+            if (popup.visible && !lyrics.manualScroll)
+                lyrics.follow(true)
+        }
     }
 
     NumberAnimation {
@@ -943,7 +1016,7 @@ Item {
 
         target: lineList
         property: "contentY"
-        duration: 350
+        duration: 340
         easing.type: Easing.OutCubic
     }
 
@@ -960,12 +1033,22 @@ Item {
     Component.onCompleted: load()
     Component.onDestruction: popup.hide()
 
-    onTrackKeyChanged: load()
+    onTrackKeyChanged: {
+        manualScroll = false
+        resumeFollowTimer.stop()
+        load()
+    }
     onShownChanged: if (!shown)
         popup.hide()
-    onCurrentIndexChanged: {
-        if (popup.visible && Date.now() - lastScrollAt > 4000)
-            follow()
+    onActiveIndexChanged: {
+        if (popup.visible && !manualScroll)
+            follow(false)
+    }
+    onDisplayModeChanged: {
+        manualScroll = false
+        resumeFollowTimer.stop()
+        if (popup.visible)
+            openCenterTimer.restart()
     }
     // Lines can arrive after the user already picked Romanized or Translated
     function whenLinesArrived() {
@@ -973,6 +1056,8 @@ Item {
             fetchRomanized()
         else if (displayMode === "translated" && fetchState === "ok")
             fetchTranslations()
+        if (popup.visible && !manualScroll)
+            openCenterTimer.restart()
     }
 
     onSyncedChanged: whenLinesArrived()
@@ -1024,7 +1109,7 @@ Item {
 
         Label {
             anchors.verticalCenter: parent.verticalCenter
-            text: "\ue122"
+            text: lyrics.theme.icons.music
             color: lyrics.settings.secondaryTextColor
             font: lyrics.settings.iconFont
         }
@@ -1045,6 +1130,51 @@ Item {
 
     }
 
+    // Compact transport button inside the popup header
+    component TransportButton: Rectangle {
+        id: tBtn
+
+        property string glyph: ""
+        property bool primary: false
+        property bool filled: true
+        property int glyphSize: 18
+        signal tapped
+
+        width: primary ? 32 : 28
+        height: primary ? 32 : 28
+        radius: primary ? 10 : 8
+        color: primary
+            ? (tHover.containsMouse ? Qt.lighter(lyrics.settings.accentColor, 1.07) : lyrics.settings.accentColor)
+            : (tHover.containsMouse ? lyrics.settings.hoverColor : "transparent")
+        scale: tHover.pressed ? 0.92 : 1
+
+        Behavior on color {
+            ColorAnimation { duration: 120; easing.type: Easing.OutCubic }
+        }
+        Behavior on scale {
+            NumberAnimation { duration: 90; easing.type: Easing.OutCubic }
+        }
+
+        Label {
+            anchors.centerIn: parent
+            text: tBtn.glyph
+            color: tBtn.primary ? lyrics.settings.textOnAccentColor
+                : tHover.containsMouse ? lyrics.settings.textColor : lyrics.settings.secondaryTextColor
+            font.family: tBtn.filled ? lyrics.theme.iconFillFontFamily : lyrics.theme.iconFontFamily
+            font.pixelSize: tBtn.glyphSize + lyrics.theme.iconSizeAdjust
+            font.weight: lyrics.theme.popup.iconFont.weight
+        }
+
+        MouseArea {
+            id: tHover
+
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: tBtn.tapped()
+        }
+    }
+
     BackdropPopup {
         id: popup
 
@@ -1053,10 +1183,16 @@ Item {
         enter: NumberAnimation { target: popup; property: "reveal"; to: 1; duration: lyrics.settings.popupOpenDuration; easing.type: Easing.OutCubic }
         exit: NumberAnimation { target: popup; property: "reveal"; to: 0; duration: lyrics.settings.popupCloseDuration; easing.type: Easing.InCubic }
         onVisibleChanged: {
-            if (!visible)
+            if (!visible) {
                 reveal = 0
-            else
-                lyrics.follow()
+                openCenterTimer.stop()
+                resumeFollowTimer.stop()
+            } else {
+                lyrics.openedAt = Date.now()
+                lyrics.manualScroll = false
+                Qt.callLater(() => lyrics.follow(true))
+                openCenterTimer.restart()
+            }
         }
 
         width: lyrics.settings.popupWidth
@@ -1065,6 +1201,8 @@ Item {
         theme: lyrics.theme
         font.family: lyrics.settings.popupFont.family
         font.pixelSize: lyrics.settings.popupFont.pixelSize
+        font.weight: lyrics.settings.popupFont.weight
+        font.variableAxes: lyrics.settings.popupFont.variableAxes
         backdropItem: surface
         title: "Lyrics"
 
@@ -1077,241 +1215,633 @@ Item {
             border.width: 1
             border.color: lyrics.settings.popupBorderColor
             opacity: popup.reveal
+            scale: 0.96 + popup.reveal * 0.04
+            transformOrigin: lyrics.edge === "bottom" ? Item.Bottom : Item.Top
             clip: true
 
+            ColumnLayout {
+                anchors.fill: parent
+                anchors.margins: 12
+                spacing: 10
 
-            Item {
-                id: headerRow
-
-                anchors.top: parent.top
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.margins: 14
-                height: 54
-
+                // ── Now Playing Header Card ──
                 Rectangle {
-                    id: artBox
+                    id: headerCard
 
-                    width: 54
-                    height: 54
-                    radius: 10
-                    clip: true
-                    color: lyrics.settings.secondaryTextColor
-                    opacity: player.thumbnail !== "" ? 1 : 0
-                    visible: opacity > 0
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 72
+                    radius: 12
+                    color: lyrics.settings.cardColor
+                    border.width: 1
+                    border.color: lyrics.settings.cardBorderColor
 
-                    Image {
+                    RowLayout {
                         anchors.fill: parent
-                        source: player.thumbnail
-                        fillMode: Image.PreserveAspectCrop
-                    }
-                }
+                        anchors.leftMargin: 10
+                        anchors.rightMargin: 10
+                        spacing: 12
 
-                Column {
-                    anchors.verticalCenter: parent.verticalCenter
-                    x: player.thumbnail !== "" ? 68 : 0
-                    width: parent.width - x
-                    spacing: 2
+                        // True hardware-antialiased rounded album artwork (aspect-cropped)
+                        Item {
+                            id: artWrap
 
-                    Label {
-                        width: parent.width
-                        text: player.title
-                        textFormat: Text.PlainText
-                        elide: Text.ElideRight
-                        color: lyrics.settings.textColor
-                        font: lyrics.settings.popupTitleFont
-                    }
+                            readonly property real dpr: Screen.devicePixelRatio || 1
 
-                    Label {
-                        width: parent.width
-                        text: [player.artist, player.albumTitle].filter(text => text !== "").join(" — ")
-                        textFormat: Text.PlainText
-                        elide: Text.ElideRight
-                        color: lyrics.settings.secondaryTextColor
-                        font: lyrics.settings.popupSmallFont
-                    }
-                }
-            }
-
-            Rectangle {
-                id: modeRow
-
-                anchors.top: headerRow.bottom
-                anchors.topMargin: 12
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.leftMargin: 14
-                anchors.rightMargin: 14
-                height: 30
-                radius: 9
-                color: Qt.alpha(lyrics.settings.textColor, 0.08)
-
-                Row {
-                    anchors.fill: parent
-
-                    Repeater {
-                        model: [{ "id": "original", "label": "Original" }, { "id": "romanized", "label": "Romanized" }, { "id": "translated", "label": "Translated" }]
-
-                        delegate: Item {
-                            required property var modelData
-
-                            readonly property bool selected: modelData.id === lyrics.displayMode
-
-                            width: parent.width / 3
-                            height: parent.height
+                            Layout.preferredWidth: 52
+                            Layout.preferredHeight: 52
 
                             Rectangle {
                                 anchors.fill: parent
-                                anchors.margins: 2
-                                radius: 7
-                                color: selected ? lyrics.settings.accentColor : "transparent"
+                                radius: 9
+                                color: Qt.alpha(lyrics.settings.accentColor, 0.16)
+                                visible: artImg.status !== Image.Ready
 
-                                Behavior on color {
-                                    ColorAnimation { duration: 150; easing.type: Easing.OutCubic }
+                                Label {
+                                    anchors.centerIn: parent
+                                    text: lyrics.theme.icons.music
+                                    color: lyrics.settings.accentColor
+                                    font.family: lyrics.theme.iconFontFamily
+                                    font.pixelSize: 22 + lyrics.theme.iconSizeAdjust
                                 }
+                            }
+
+                            Item {
+                                id: artSource
+
+                                anchors.fill: parent
+                                visible: false
+                                layer.enabled: artImg.status === Image.Ready
+                                layer.smooth: true
+                                layer.textureSize: Qt.size(Math.round(52 * artWrap.dpr), Math.round(52 * artWrap.dpr))
+
+                                Image {
+                                    id: artImg
+
+                                    anchors.fill: parent
+                                    source: player.thumbnail
+                                    fillMode: Image.PreserveAspectCrop
+                                    smooth: true
+                                    asynchronous: true
+                                }
+                            }
+
+                            Shape {
+                                anchors.fill: parent
+                                visible: artImg.status === Image.Ready
+                                preferredRendererType: Shape.CurveRenderer
+
+                                ShapePath {
+                                    strokeColor: "transparent"
+                                    fillItem: artSource
+
+                                    PathRectangle {
+                                        width: artWrap.width
+                                        height: artWrap.height
+                                        radius: 9
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                anchors.fill: parent
+                                radius: 9
+                                color: "transparent"
+                                border.width: 1
+                                border.color: Qt.alpha("#FFFFFF", 0.16)
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: player.openApp()
+                            }
+                        }
+
+                        // Track title + artist
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            Layout.alignment: Qt.AlignVCenter
+                            spacing: 2
+
+                            Label {
+                                Layout.fillWidth: true
+                                text: player.title
+                                textFormat: Text.PlainText
+                                elide: Text.ElideRight
+                                color: lyrics.settings.textColor
+                                font: lyrics.settings.popupTitleFont
                             }
 
                             Label {
-                                anchors.centerIn: parent
-                                text: modelData.label
-                                color: selected ? lyrics.settings.textOnAccentColor : lyrics.settings.secondaryTextColor
-                                font.pixelSize: 12
-                                font.weight: selected ? 600 : 400
+                                Layout.fillWidth: true
+                                text: {
+                                    const artist = lyrics.cleanArtist(player.artist) || player.artist
+                                    return [artist, player.albumTitle].filter(t => t !== "").join(" · ")
+                                }
+                                textFormat: Text.PlainText
+                                elide: Text.ElideRight
+                                color: lyrics.settings.secondaryTextColor
+                                font: lyrics.settings.popupSmallFont
+                            }
+                        }
+
+                        // Compact media controls
+                        Row {
+                            Layout.alignment: Qt.AlignVCenter
+                            spacing: 4
+                            visible: player.canPrevious || player.canPlayPause || player.canNext
+
+                            TransportButton {
+                                anchors.verticalCenter: parent.verticalCenter
+                                visible: player.canPrevious
+                                glyph: lyrics.theme.icons.skipPrevious
+                                glyphSize: 18
+                                onTapped: player.previous()
                             }
 
-                            TapHandler {
-                                cursorShape: Qt.PointingHandCursor
-                                onTapped: {
-                                    lyrics.displayMode = modelData.id
-                                    if (modelData.id === "translated")
-                                        lyrics.fetchTranslations()
-                                    else if (modelData.id === "romanized")
-                                        lyrics.fetchRomanized()
+                            TransportButton {
+                                anchors.verticalCenter: parent.verticalCenter
+                                visible: player.canPlayPause
+                                primary: true
+                                glyph: player.playing ? lyrics.theme.icons.pause : lyrics.theme.icons.play
+                                glyphSize: 19
+                                onTapped: player.playPause()
+                            }
+
+                            TransportButton {
+                                anchors.verticalCenter: parent.verticalCenter
+                                visible: player.canNext
+                                glyph: lyrics.theme.icons.skipNext
+                                glyphSize: 18
+                                onTapped: player.next()
+                            }
+                        }
+                    }
+                }
+
+                // ── Smooth Sliding Segmented Mode Control ──
+                Rectangle {
+                    id: modeTrack
+
+                    readonly property real slotWidth: (width - 6) / 3
+
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 34
+                    radius: 10
+                    color: lyrics.theme.dark ? Qt.alpha("#000000", 0.24) : Qt.alpha("#000000", 0.05)
+                    border.width: 1
+                    border.color: lyrics.settings.cardBorderColor
+
+                    Rectangle {
+                        y: 3
+                        x: 3 + lyrics.modeIndex * modeTrack.slotWidth
+                        width: modeTrack.slotWidth
+                        height: parent.height - 6
+                        radius: 7
+                        color: lyrics.settings.accentColor
+
+                        Behavior on x {
+                            NumberAnimation { duration: 190; easing.type: Easing.OutCubic }
+                        }
+                        Behavior on color {
+                            ColorAnimation { duration: 180; easing.type: Easing.OutCubic }
+                        }
+                    }
+
+                    Row {
+                        anchors.fill: parent
+                        anchors.margins: 3
+
+                        Repeater {
+                            model: [
+                                { "id": "original", "label": "Original" },
+                                { "id": "romanized", "label": "Romanized" },
+                                { "id": "translated", "label": "Translated" }
+                            ]
+
+                            delegate: Item {
+                                id: modeSeg
+
+                                required property var modelData
+                                readonly property bool selected: modelData.id === lyrics.displayMode
+
+                                width: modeTrack.slotWidth
+                                height: parent.height
+
+                                Rectangle {
+                                    anchors.fill: parent
+                                    radius: 7
+                                    color: !modeSeg.selected && segHover.containsMouse ? lyrics.settings.hoverColor : "transparent"
+
+                                    Behavior on color {
+                                        ColorAnimation { duration: 120; easing.type: Easing.OutCubic }
+                                    }
+                                }
+
+                                Label {
+                                    anchors.centerIn: parent
+                                    text: modeSeg.modelData.label
+                                    color: modeSeg.selected ? lyrics.settings.textOnAccentColor
+                                        : segHover.containsMouse ? lyrics.settings.textColor : lyrics.settings.secondaryTextColor
+                                    font.family: lyrics.settings.popupSmallFont.family
+                                    font.pixelSize: 12
+                                    font.weight: modeSeg.selected ? 750 : lyrics.settings.popupSmallFont.weight
+                                    font.variableAxes: lyrics.settings.popupSmallFont.variableAxes
+
+                                    Behavior on color {
+                                        ColorAnimation { duration: 150; easing.type: Easing.OutCubic }
+                                    }
+                                }
+
+                                MouseArea {
+                                    id: segHover
+
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        lyrics.displayMode = modeSeg.modelData.id
+                                        if (modeSeg.modelData.id === "translated")
+                                            lyrics.fetchTranslations()
+                                        else if (modeSeg.modelData.id === "romanized")
+                                            lyrics.fetchRomanized()
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            Label {
-                id: popupStatus
+                // ── Lyrics Card Container ──
+                Rectangle {
+                    id: lyricsCard
 
-                anchors.bottom: parent.bottom
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.margins: 14
-                visible: lyrics.fetchState === "loading" || lyrics.fetchState === "none" || lyrics.translating
-                text: lyrics.translating ? "Translating…" : lyrics.fetchState === "loading" ? "Fetching lyrics…" : "No lyrics found for this track."
-                color: lyrics.settings.secondaryTextColor
-                font: lyrics.settings.popupSmallFont
-            }
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    radius: 12
+                    color: lyrics.settings.cardColor
+                    border.width: 1
+                    border.color: lyrics.settings.cardBorderColor
+                    clip: true
 
-            ListView {
-                id: lineList
+                    ListView {
+                        id: lineList
 
-                anchors.top: modeRow.bottom
-                anchors.topMargin: 8
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.bottom: popupStatus.visible ? popupStatus.top : parent.bottom
-                anchors.bottomMargin: popupStatus.visible ? 8 : 14
-                anchors.leftMargin: 14
-                anchors.rightMargin: 14
-                clip: true
-                boundsBehavior: Flickable.StopAtBounds
-                model: lyrics.displayMode === "romanized" && lyrics.romPlain.length > 0 ? lyrics.romPlain
-                    : lyrics.displayMode === "romanized" && lyrics.romSynced.length > 0 ? lyrics.romSynced
-                    : lyrics.displayMode === "translated" && lyrics.transPlain.length > 0 ? lyrics.transPlain
-                    : lyrics.displayMode === "translated" && lyrics.transSynced.length > 0 ? lyrics.transSynced
-                    : lyrics.synced.length > 0 ? lyrics.synced : lyrics.plain
-                onMovementStarted: {
-                    followAnim.stop()
-                    lyrics.lastScrollAt = Date.now()
+                        anchors.fill: parent
+                        anchors.leftMargin: 8
+                        anchors.rightMargin: 6
+                        topMargin: 10
+                        bottomMargin: 10
+                        spacing: 3
+                        clip: true
+                        boundsBehavior: Flickable.StopAtBounds
+                        model: lyrics.displayMode === "romanized" && lyrics.romPlain.length > 0 ? lyrics.romPlain
+                            : lyrics.displayMode === "romanized" && lyrics.romSynced.length > 0 ? lyrics.romSynced
+                            : lyrics.displayMode === "translated" && lyrics.transPlain.length > 0 ? lyrics.transPlain
+                            : lyrics.displayMode === "translated" && lyrics.transSynced.length > 0 ? lyrics.transSynced
+                            : lyrics.synced.length > 0 ? lyrics.synced : lyrics.plain
+
+                        ScrollBar.vertical: ScrollBar {
+                            id: lyricsScroll
+
+                            policy: ScrollBar.AsNeeded
+                            width: 6
+                            contentItem: Rectangle {
+                                implicitWidth: 4
+                                radius: 2
+                                color: Qt.alpha(lyrics.settings.textColor, lyricsScroll.pressed ? 0.45 : lyricsScroll.hovered ? 0.32 : 0.16)
+                            }
+                        }
+
+                        onMovementStarted: {
+                            followAnim.stop()
+                            lyrics.lastScrollAt = Date.now()
+                            lyrics.manualScroll = true
+                            resumeFollowTimer.restart()
+                        }
+
+                        onContentYChanged: {
+                            if (!lyrics.programmaticScroll && !followAnim.running && popup.visible && lineList.count > 0 && Date.now() - lyrics.openedAt > 300) {
+                                lyrics.lastScrollAt = Date.now()
+                                lyrics.manualScroll = true
+                                resumeFollowTimer.restart()
+                            }
+                        }
+
+                        delegate: Rectangle {
+                            id: lyricRow
+
+                            required property int index
+                            required property var modelData
+
+                            readonly property bool current: index === lyrics.activeIndex
+                            readonly property bool past: lyrics.activeIndex >= 0 && index < lyrics.activeIndex
+                            readonly property int dist: lyrics.activeIndex >= 0 ? Math.abs(index - lyrics.activeIndex) : 0
+                            readonly property bool seekable: typeof modelData === "object" && modelData !== null && typeof modelData.time === "number" && modelData.time === modelData.time
+                            readonly property string line: typeof modelData === "string" ? modelData : modelData.text
+                            readonly property real edgeFade: {
+                                const topEdge = y - lineList.contentY
+                                const botEdge = lineList.height - (topEdge + height)
+                                let fade = 1
+                                if (lineList.contentY > 2 && topEdge < 28)
+                                    fade = Math.min(fade, Math.max(0, (topEdge + 4) / 32))
+                                if (lineList.contentY < lineList.contentHeight - lineList.height - 2 && botEdge < 28)
+                                    fade = Math.min(fade, Math.max(0, (botEdge + 4) / 32))
+                                return fade
+                            }
+
+                            width: lineList.width - (lyricsScroll.visible ? 10 : 2)
+                            height: lineLabel.implicitHeight + 14
+                            radius: 9
+                            opacity: edgeFade
+                            color: rowHover.containsMouse && seekable && !current ? lyrics.settings.hoverColor : "transparent"
+
+                            Behavior on color {
+                                ColorAnimation { duration: 180; easing.type: Easing.OutCubic }
+                            }
+
+                            Label {
+                                id: lineLabel
+
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.leftMargin: 14
+                                anchors.rightMargin: 12
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: lyrics.displayMode === "romanized" && lyrics.romPlain.length === 0 && lyrics.romSynced.length === 0 ? lyrics.romanizeLine(lyricRow.line)
+                                    : lyrics.displayMode === "translated" && lyrics.transPlain.length === 0 && lyrics.transSynced.length === 0 ? lyrics.displayLine(lyricRow.line, lyricRow.index)
+                                    : lyricRow.line
+                                textFormat: Text.PlainText
+                                wrapMode: Text.Wrap
+                                lineHeight: 1.25
+                                color: lyricRow.current ? lyrics.settings.textColor
+                                    : rowHover.containsMouse && lyricRow.seekable ? lyrics.settings.textColor
+                                    : lyrics.settings.secondaryTextColor
+                                font.family: lyrics.settings.popupFont.family
+                                font.pixelSize: lyricRow.current ? 14.5 : 13.5
+                                font.weight: lyricRow.current ? 750 : lyrics.settings.popupFont.weight
+                                font.variableAxes: lyrics.settings.popupFont.variableAxes
+                                opacity: lyricRow.current ? 1
+                                    : rowHover.containsMouse && lyricRow.seekable ? 0.92
+                                    : lyricRow.dist === 1 ? 0.72
+                                    : lyricRow.dist === 2 ? 0.52
+                                    : lyricRow.past ? 0.34 : 0.40
+
+                                Behavior on opacity {
+                                    NumberAnimation { duration: 220; easing.type: Easing.OutCubic }
+                                }
+                                Behavior on color {
+                                    ColorAnimation { duration: 180; easing.type: Easing.OutCubic }
+                                }
+                            }
+
+                            MouseArea {
+                                id: rowHover
+
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: lyricRow.seekable ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                onClicked: {
+                                    if (lyricRow.seekable) {
+                                        lyrics.manualScroll = false
+                                        resumeFollowTimer.stop()
+                                        lyrics.elapsedSec = lyricRow.modelData.time
+                                        player.seek(lyricRow.modelData.time)
+                                        lyrics.follow(false)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Translating inline status chip (keeps existing lines readable)
+                    Rectangle {
+                        visible: lyrics.translating
+                        anchors.top: parent.top
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        anchors.topMargin: 8
+                        width: transRow.implicitWidth + 18
+                        height: 24
+                        radius: 12
+                        color: Qt.alpha(lyrics.settings.accentColor, 0.22)
+                        border.width: 1
+                        border.color: Qt.alpha(lyrics.settings.accentColor, 0.35)
+
+                        Row {
+                            id: transRow
+
+                            anchors.centerIn: parent
+                            spacing: 6
+
+                            Label {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: "Translating…"
+                                color: lyrics.settings.textColor
+                                font.family: lyrics.settings.popupSmallFont.family
+                                font.pixelSize: 11
+                                font.weight: 650
+                                font.variableAxes: lyrics.settings.popupSmallFont.variableAxes
+                            }
+                        }
+                    }
+
+                    // Floating "Sync" pill when user scrolled away from the active line
+                    Rectangle {
+                        visible: lyrics.manualScroll && lyrics.activeIndex >= 0 && lineList.count > 0
+                        anchors.right: parent.right
+                        anchors.bottom: parent.bottom
+                        anchors.margins: 10
+                        width: syncRow.implicitWidth + 18
+                        height: 28
+                        radius: 14
+                        color: syncHover.containsMouse
+                            ? Qt.lighter(lyrics.settings.accentColor, 1.07)
+                            : lyrics.settings.accentColor
+
+                        Behavior on color {
+                            ColorAnimation { duration: 120; easing.type: Easing.OutCubic }
+                        }
+
+                        Row {
+                            id: syncRow
+
+                            anchors.centerIn: parent
+                            spacing: 5
+
+                            Label {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: lyrics.theme.icons.syncNow
+                                color: lyrics.settings.textOnAccentColor
+                                font.family: lyrics.theme.iconFontFamily
+                                font.pixelSize: 13 + lyrics.theme.iconSizeAdjust
+                                font.weight: 600
+                            }
+
+                            Label {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: "Sync"
+                                color: lyrics.settings.textOnAccentColor
+                                font.family: lyrics.settings.popupSmallFont.family
+                                font.pixelSize: 11
+                                font.weight: 750
+                                font.variableAxes: lyrics.settings.popupSmallFont.variableAxes
+                            }
+                        }
+
+                        MouseArea {
+                            id: syncHover
+
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                lyrics.manualScroll = false
+                                resumeFollowTimer.stop()
+                                lyrics.follow(false)
+                            }
+                        }
+                    }
+
+                    // Centered empty / loading state
+                    Column {
+                        anchors.centerIn: parent
+                        visible: lineList.count === 0
+                        spacing: 8
+
+                        Label {
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            text: lyrics.theme.icons.music
+                            color: lyrics.settings.tertiaryTextColor
+                            font.family: lyrics.theme.iconFontFamily
+                            font.pixelSize: 28 + lyrics.theme.iconSizeAdjust
+                        }
+
+                        Label {
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            text: lyrics.fetchState === "loading" ? "Fetching lyrics…" : "No lyrics found for this track"
+                            color: lyrics.settings.secondaryTextColor
+                            font: lyrics.settings.popupSmallFont
+                        }
+                    }
                 }
 
-                delegate: Item {
-                    required property int index
-                    required property var modelData
+                // ── Interactive Progress & Timestamps Footer (cleanly inset inside rounded popup) ──
+                RowLayout {
+                    id: progressFooter
 
-                    readonly property bool current: index === lyrics.effectiveIndex()
-                    readonly property string line: typeof modelData === "string" ? modelData : modelData.text
-                    readonly property int dist: Math.abs(index - lyrics.effectiveIndex())
-                    // Fade a line out as its centre approaches a list edge that
-                    // still has lines beyond it (the opacity Behavior smooths it)
-                    readonly property real edgeFade: {
-                        let fade = 1
-                        const centre = y - lineList.contentY + height / 2
-                        if (lineList.contentY > 4)
-                            fade = Math.min(fade, Math.max(0, Math.min(1, centre / 36)))
-                        if (lineList.contentY < lineList.contentHeight - lineList.height - 4)
-                            fade = Math.min(fade, Math.max(0, Math.min(1, (lineList.height - centre) / 36)))
-                        return fade
+                    property bool scrubbing: false
+                    property real scrubSec: 0
+                    readonly property real shownSec: scrubbing ? scrubSec : lyrics.elapsedSec
+                    readonly property real progress: player.duration > 0 ? Math.max(0, Math.min(1, shownSec / player.duration)) : 0
+
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 20
+                    Layout.leftMargin: 2
+                    Layout.rightMargin: 2
+                    spacing: 10
+                    visible: player.duration > 0
+
+                    Label {
+                        Layout.preferredWidth: 34
+                        text: lyrics.formatTime(progressFooter.shownSec)
+                        color: lyrics.settings.tertiaryTextColor
+                        font.family: lyrics.settings.popupSmallFont.family
+                        font.pixelSize: 11
+                        font.weight: 600
+                        font.variableAxes: lyrics.settings.popupSmallFont.variableAxes
                     }
-                    property real fontSize: current ? 15 : 13
 
-                    width: lineList.width
-                    height: lineLabel.implicitHeight + 10
+                    Item {
+                        id: scrubTrackWrap
 
-                    Behavior on fontSize {
-                        NumberAnimation { duration: 200; easing.type: Easing.OutCubic }
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 18
+
+                        Rectangle {
+                            id: trackBg
+
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: parent.width
+                            height: scrubArea.containsMouse || progressFooter.scrubbing ? 6 : 4
+                            radius: height / 2
+                            color: Qt.alpha(lyrics.settings.textColor, 0.14)
+
+                            Behavior on height {
+                                NumberAnimation { duration: 120; easing.type: Easing.OutCubic }
+                            }
+
+                            Rectangle {
+                                width: parent.width * progressFooter.progress
+                                height: parent.height
+                                radius: parent.radius
+                                color: lyrics.settings.accentColor
+                            }
+                        }
+
+                        Rectangle {
+                            anchors.verticalCenter: parent.verticalCenter
+                            x: Math.max(0, Math.min(parent.width - width, parent.width * progressFooter.progress - width / 2))
+                            width: progressFooter.scrubbing ? 14 : 12
+                            height: width
+                            radius: width / 2
+                            color: "#FFFFFF"
+                            border.width: 2
+                            border.color: lyrics.settings.accentColor
+                            opacity: player.canSeek && (scrubArea.containsMouse || progressFooter.scrubbing) ? 1 : 0
+                            scale: opacity > 0 ? 1 : 0.6
+
+                            Behavior on opacity {
+                                NumberAnimation { duration: 120; easing.type: Easing.OutCubic }
+                            }
+                            Behavior on scale {
+                                NumberAnimation { duration: 120; easing.type: Easing.OutCubic }
+                            }
+                        }
+
+                        MouseArea {
+                            id: scrubArea
+
+                            anchors.fill: parent
+                            enabled: player.canSeek && player.duration > 0
+                            hoverEnabled: enabled
+                            cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+
+                            function secAt(mx: real): real {
+                                const frac = Math.max(0, Math.min(1, mx / Math.max(1, width)))
+                                return frac * player.duration
+                            }
+
+                            onPressed: mouse => {
+                                progressFooter.scrubbing = true
+                                progressFooter.scrubSec = secAt(mouse.x)
+                            }
+                            onPositionChanged: mouse => {
+                                if (progressFooter.scrubbing)
+                                    progressFooter.scrubSec = secAt(mouse.x)
+                            }
+                            onReleased: mouse => {
+                                const target = secAt(mouse.x)
+                                progressFooter.scrubbing = false
+                                lyrics.manualScroll = false
+                                resumeFollowTimer.stop()
+                                lyrics.elapsedSec = target
+                                player.seek(target)
+                                lyrics.follow(false)
+                            }
+                            onCanceled: progressFooter.scrubbing = false
+                        }
                     }
 
                     Label {
-                        id: lineLabel
-
-                        anchors.left: parent.left
-                        anchors.leftMargin: current ? 2 : 8
-                        anchors.right: parent.right
-                        anchors.rightMargin: 8
-                        y: 5
-                        text: lyrics.displayMode === "romanized" && lyrics.romPlain.length === 0 && lyrics.romSynced.length === 0 ? lyrics.romanizeLine(parent.line)
-                            : lyrics.displayMode === "translated" && lyrics.transPlain.length === 0 && lyrics.transSynced.length === 0 ? lyrics.displayLine(parent.line, parent.index)
-                            : parent.line
-                        textFormat: Text.PlainText
-                        wrapMode: parent.current ? Text.Wrap : Text.NoWrap
-                        elide: parent.current ? Text.ElideNone : Text.ElideRight
-                        color: parent.current ? lyrics.settings.accentColor : lyrics.settings.secondaryTextColor
-                        font.pixelSize: parent.fontSize
-                        font.weight: parent.current ? 600 : 400
-                        opacity: (parent.dist === 0 ? 1 : parent.dist === 1 ? 0.8 : parent.dist === 2 ? 0.62 : 0.45) * parent.edgeFade
-
-                        Behavior on opacity {
-                            NumberAnimation { duration: 300; easing.type: Easing.OutCubic }
-                        }
-                        Behavior on anchors.leftMargin {
-                            NumberAnimation { duration: 200; easing.type: Easing.OutCubic }
-                        }
+                        Layout.preferredWidth: 34
+                        horizontalAlignment: Text.AlignRight
+                        text: lyrics.formatTime(player.duration)
+                        color: lyrics.settings.tertiaryTextColor
+                        font.family: lyrics.settings.popupSmallFont.family
+                        font.pixelSize: 11
+                        font.weight: 600
+                        font.variableAxes: lyrics.settings.popupSmallFont.variableAxes
                     }
-
-                    TapHandler {
-                        cursorShape: Qt.PointingHandCursor
-                        onTapped: {
-                            if (typeof modelData === "object" && modelData !== null && typeof modelData.time === "number" && modelData.time === modelData.time)
-                                player.seek(modelData.time)
-                        }
-                    }
-                }
-            }
-
-            // Where in the song the lines have got to
-            Item {
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.bottom: parent.bottom
-                height: 3
-                visible: player.duration > 0
-
-                Rectangle {
-                    anchors.fill: parent
-                    color: lyrics.settings.secondaryTextColor
-                    opacity: 0.25
-                }
-
-                Rectangle {
-                    height: parent.height
-                    width: parent.width * Math.max(0, Math.min(1, lyrics.elapsedSec / player.duration))
-                    color: lyrics.settings.accentColor
                 }
             }
         }

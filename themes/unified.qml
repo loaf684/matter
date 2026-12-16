@@ -1,16 +1,334 @@
 import QtQuick
+import Yasb
 import Yasb.Themes
 
-// One look for the whole bar: deep blue-charcoal surfaces, white text scale,
-// a single blue accent, 12px corners on popups and menus.
-// Text: Google Sans Flex. Icons: Lucide (see the widgets' settings).
+// One look for the whole bar: Apple frosted-glass surfaces, white text scale,
+// dynamic Material You accent sampled from the wallpaper via Matugen (with a
+// blue fallback when matugen-colors.json is absent), and 12px popup/menu radii.
+// Text: Google Sans Flex. Icons: switchable via `iconPack` ("phosphor", "material", "lucide").
 Theme {
+    id: root
+
+    // Active icon pack across every bar widget and popup:
+    //   "material" — Material Symbols Rounded Outline + Filled (pairs with Google Sans Flex)
+    //   "phosphor" — Phosphor Regular + Fill (macOS / SF Symbols feel)
+    //   "lucide"   — Lucide outline
+    property string iconPack: "material"
+
+    readonly property string iconFontFamily: iconPack === "material"
+        ? "Material Symbols Rounded"
+        : iconPack === "phosphor" ? "Phosphor"
+        : "lucide"
+
+    readonly property string iconFillFontFamily: iconPack === "material"
+        ? "Material Symbols Rounded Filled"
+        : iconPack === "phosphor" ? "Phosphor-Fill"
+        : "lucide"
+
+    // Optical size tuning so every pack matches the bar's visual rhythm
+    readonly property int iconSizeAdjust: iconPack === "material" ? 2 : iconPack === "phosphor" ? 1 : 0
+
+    readonly property var iconSets: ({
+        phosphor: {
+            chevronDown: "\ue136",
+            chevronUp: "\ue13c",
+            chevronLeft: "\ue138",
+            chevronRight: "\ue13a",
+            check: "\ue182",
+            close: "\ue4f6",
+            externalLink: "\ue5de",
+            refresh: "\ue094",
+            trash: "\ue4a6",
+            search: "\ue30c",
+            star: "\ue46a",
+            shuffle: "\ue422",
+            sort: "\ue098",
+            grid: "\ue464",
+            sidebar: "\uec24",
+            folder: "\ue24a",
+            folderOpen: "\ue256",
+            folderPlus: "\ue256",
+            add: "\ue3d4",
+            live: "\ue46a",
+            video: "\ue3d0",
+            scene: "\ue2ca",
+            stop: "\ue4f6",
+            wallpaper: "\ue2ca",
+            music: "\ue340",
+            controlCenter: "\ue434",
+            bell: "\ue0ce",
+            bellOff: "\ue0d4",
+            bolt: "\ue2de",
+            sun: "\ue472",
+            dimmer: "\ue474",
+            moon: "\ue330",
+            moonActive: "\ue58e",
+            volume0: "\ue44e",
+            volume1: "\ue44c",
+            volume2: "\ue44a",
+            volumeMuted: "\ue45c",
+            mic: "\ue326",
+            micOff: "\ue328",
+            speaker: "\uea08",
+            wifi0: "\ue4f0",
+            wifi1: "\ue4ec",
+            wifi2: "\ue4ee",
+            wifi3: "\ue4ea",
+            wifiOff: "\ue4f2",
+            mobile0: "\ue14a",
+            mobile1: "\ue146",
+            mobile2: "\ue148",
+            mobile3: "\ue144",
+            mobile4: "\ue142",
+            ethernet: "\uedde",
+            globe: "\ue288",
+            alert: "\ue4e2",
+            lock: "\ue308",
+            bluetooth: "\ue0da",
+            bluetoothOff: "\ue0de",
+            bluetoothConnected: "\ue0dc",
+            headphones: "\ue2a6",
+            headset: "\ue584",
+            phone: "\ue1e0",
+            tablet: "\ue1e6",
+            laptop: "\ue586",
+            computer: "\ue560",
+            keyboard: "\ue2d8",
+            mouse: "\ue644",
+            controller: "\ue26e",
+            watch: "\ue4e6",
+            camera: "\ue10e",
+            batteryLow: "\ue0c4",
+            batteryMed: "\ue0c6",
+            batteryHigh: "\ue0c2",
+            batteryFull: "\ue0c0",
+            pin: "\ue3e2",
+            unpin: "\ue3e4",
+            endTask: "\ue3de",
+            newWindow: "\ue0f4",
+            privateWindow: "\ue83e",
+            profile: "\ue4c2",
+            play: "\ue3d0",
+            pause: "\ue39e",
+            skipPrevious: "\ue5a4",
+            skipNext: "\ue5a6",
+            syncNow: "\ue1d6"
+        },
+        material: {
+            chevronDown: "\ue313",
+            chevronUp: "\ue316",
+            chevronLeft: "\ue408",
+            chevronRight: "\ue409",
+            check: "\ue5ca",
+            close: "\ue14c",
+            externalLink: "\ue895",
+            refresh: "\ue5d5",
+            trash: "\ue872",
+            search: "\ue8b6",
+            star: "\ue838",
+            shuffle: "\ue043",
+            sort: "\ue0c3",
+            grid: "\ue9b0",
+            sidebar: "\uf114",
+            folder: "\ue2c7",
+            folderOpen: "\ue2c8",
+            folderPlus: "\ue2cc",
+            add: "\ue145",
+            live: "\ue65f",
+            video: "\ue02c",
+            scene: "\ue53b",
+            stop: "\uef71",
+            wallpaper: "\ue1bc",
+            music: "\ue3a1",
+            controlCenter: "\ue429",
+            bell: "\ue7f4",
+            bellOff: "\ue7f6",
+            bolt: "\uea0b",
+            sun: "\ue518",
+            dimmer: "\ueb37",
+            moon: "\ue51c",
+            moonActive: "\ue51c",
+            volume0: "\ue04e",
+            volume1: "\ue04d",
+            volume2: "\ue050",
+            volumeMuted: "\ue04f",
+            mic: "\ue029",
+            micOff: "\ue02b",
+            speaker: "\ue32d",
+            wifi0: "\ue4ca",
+            wifi1: "\ue4ca",
+            wifi2: "\ue4d9",
+            wifi3: "\ue63e",
+            wifiOff: "\ue648",
+            mobile0: "\uf0a8",
+            mobile1: "\uf0a9",
+            mobile2: "\uf0aa",
+            mobile3: "\uf0ab",
+            mobile4: "\ue1c8",
+            ethernet: "\ue8be",
+            globe: "\ue80b",
+            alert: "\ue000",
+            lock: "\ue88d",
+            bluetooth: "\ue1a7",
+            bluetoothOff: "\ue1a9",
+            bluetoothConnected: "\ue1a8",
+            headphones: "\ue310",
+            headset: "\ue311",
+            phone: "\ue0d4",
+            tablet: "\ue331",
+            laptop: "\ue320",
+            computer: "\ue30c",
+            keyboard: "\ue312",
+            mouse: "\ue323",
+            controller: "\uea28",
+            watch: "\ue334",
+            camera: "\ue3b0",
+            batteryLow: "\uebd9",
+            batteryMed: "\uebdd",
+            batteryHigh: "\uebd4",
+            batteryFull: "\ue1a4",
+            pin: "\ue6aa",
+            unpin: "\ue017",
+            endTask: "\ue5c9",
+            newWindow: "\ue89d",
+            privateWindow: "\ue8f5",
+            profile: "\ue7fd",
+            play: "\ue037",
+            pause: "\ue034",
+            skipPrevious: "\ue045",
+            skipNext: "\ue044",
+            syncNow: "\ue1b3"
+        },
+        lucide: {
+            chevronDown: "\ue06d",
+            chevronUp: "\ue070",
+            chevronLeft: "\ue06e",
+            chevronRight: "\ue06f",
+            check: "\ue06c",
+            close: "\ue1b2",
+            externalLink: "\ue5a4",
+            refresh: "\ue145",
+            trash: "\ue18e",
+            search: "\ue151",
+            star: "\ue176",
+            shuffle: "\ue15e",
+            sort: "\ue37d",
+            grid: "\ue0ff",
+            sidebar: "\ue4ce",
+            folder: "\ue0d7",
+            folderOpen: "\ue247",
+            folderPlus: "\ue247",
+            add: "\ue13f",
+            live: "\ue176",
+            video: "\ue13c",
+            scene: "\ue5c4",
+            stop: "\ue1b2",
+            wallpaper: "\ue5c4",
+            music: "\ue122",
+            controlCenter: "\ue29a",
+            bell: "\ue059",
+            bellOff: "\ue05a",
+            bolt: "\ue1b4",
+            sun: "\ue178",
+            dimmer: "\ue299",
+            moon: "\ue11e",
+            moonActive: "\ue410",
+            volume0: "\ue1a9",
+            volume1: "\ue1aa",
+            volume2: "\ue1ab",
+            volumeMuted: "\ue1ac",
+            mic: "\ue118",
+            micOff: "\ue119",
+            speaker: "\ue166",
+            wifi0: "\ue5f9",
+            wifi1: "\ue5f8",
+            wifi2: "\ue5f7",
+            wifi3: "\ue1ae",
+            wifiOff: "\ue1af",
+            mobile0: "\ue263",
+            mobile1: "\ue261",
+            mobile2: "\ue262",
+            mobile3: "\ue260",
+            mobile4: "\ue25f",
+            ethernet: "\ue125",
+            globe: "\ue0e8",
+            alert: "\ue08d",
+            lock: "\ue10b",
+            bluetooth: "\ue05c",
+            bluetoothOff: "\ue1b9",
+            bluetoothConnected: "\ue1b8",
+            headphones: "\ue0f1",
+            headset: "\ue5bd",
+            phone: "\ue163",
+            tablet: "\ue17e",
+            laptop: "\ue1cd",
+            computer: "\ue11d",
+            keyboard: "\ue284",
+            mouse: "\ue28e",
+            controller: "\ue0df",
+            watch: "\ue1ad",
+            camera: "\ue064",
+            batteryLow: "\ue056",
+            batteryMed: "\ue057",
+            batteryHigh: "\ue055",
+            batteryFull: "\ue055",
+            pin: "\ue259",
+            unpin: "\ue2b6",
+            endTask: "\ue051",
+            newWindow: "\ue426",
+            privateWindow: "\ue0bb",
+            profile: "\ue19f",
+            play: "\ue13c",
+            pause: "\ue12e",
+            skipPrevious: "\ue15f",
+            skipNext: "\ue160",
+            syncNow: "\ue1db"
+        }
+    })
+
+    readonly property var icons: iconSets[iconPack] ?? iconSets.phosphor
+
+    // Dynamic palette populated from themes/matugen-colors.json (generated by
+    // themes/matugen.ps1 on wallpaper change and startup sync). Empty strings
+    // fall back to the default blue accent and white text-on-accent.
+    property string dynamicAccent: ""
+    property string dynamicOnAccent: ""
+    property string dynamicAccentContainer: ""
+    property string dynamicOnAccentContainer: ""
+
+    readonly property string palettePath: decodeURIComponent(
+        Qt.resolvedUrl("matugen-colors.json").toString().replace(/^file:\/{2,3}/, "").replace(/\//g, "\\")
+    )
+
+    function reloadPalette() {
+        try {
+            const raw = FileStore.read(palettePath)
+            if (!raw)
+                return
+            const parsed = JSON.parse(raw)
+            const mode = root.dark ? "dark" : "light"
+            const primary = parsed?.colors?.primary?.[mode]?.color || ""
+            const onPrimary = parsed?.colors?.on_primary?.[mode]?.color || ""
+            const container = parsed?.colors?.primary_container?.[mode]?.color || ""
+            const onContainer = parsed?.colors?.on_primary_container?.[mode]?.color || ""
+            if (primary !== "") {
+                dynamicAccent = primary
+                dynamicOnAccent = onPrimary
+                dynamicAccentContainer = container
+                dynamicOnAccentContainer = onContainer
+            }
+        } catch (e) {}
+    }
+
+    Component.onCompleted: reloadPalette()
+    onDarkChanged: reloadPalette()
+
     colors {
         text: dark ? "#FFFFFF" : Qt.alpha("#000000", 0.894)
         textSecondary: dark ? Qt.alpha("#FFFFFF", 0.77) : Qt.alpha("#000000", 0.62)
         textTertiary: dark ? Qt.alpha("#FFFFFF", 0.53) : Qt.alpha("#000000", 0.447)
         textDisabled: dark ? Qt.alpha("#FFFFFF", 0.36) : Qt.alpha("#000000", 0.36)
-        textOnAccent: "#FFFFFF"
+        textOnAccent: root.dynamicOnAccent !== "" ? root.dynamicOnAccent : "#FFFFFF"
         background: dark ? "#171923" : "#F3F3F3"
         backgroundSecondary: dark ? Qt.alpha("#FFFFFF", 0.05) : Qt.alpha("#000000", 0.024)
         card: dark ? Qt.alpha("#FFFFFF", 0.06) : Qt.alpha("#FFFFFF", 0.7)
@@ -25,7 +343,7 @@ Theme {
         controlPressed: dark ? Qt.alpha("#FFFFFF", 0.15) : Qt.alpha("#F9F9F9", 0.3)
         controlBorder: dark ? Qt.alpha("#FFFFFF", 0.09) : Qt.alpha("#000000", 0.06)
         smoke: Qt.alpha("#000000", 0.3)
-        accent: "#5EA0FF"
+        accent: root.dynamicAccent !== "" ? root.dynamicAccent : "#5EA0FF"
         success: dark ? "#6CCB5F" : "#0F7B0F"
         warning: dark ? "#FCE100" : "#9D5D00"
         critical: dark ? "#FF6464" : "#C42B1C"
@@ -35,9 +353,12 @@ Theme {
         background: Qt.alpha(colors.background, 0.78)
         border: colors.border
         font.family: "Google Sans Flex"
-        font.pixelSize: 13
+        font.pixelSize: 14
+        font.weight: 650
+        font.variableAxes: ({ "ROND": 60 })
         iconFont.family: "Segoe Fluent Icons"
-        iconFont.pixelSize: 16
+        iconFont.pixelSize: 18
+        iconFont.weight: 600
     }
 
     popup {
@@ -48,7 +369,10 @@ Theme {
         openDuration: 180
         closeDuration: 140
         font.family: "Google Sans Flex"
+        font.weight: 600
+        font.variableAxes: ({ "ROND": 60 })
         iconFont.family: "Segoe Fluent Icons"
+        iconFont.weight: 500
     }
 
     menu {
@@ -57,6 +381,8 @@ Theme {
         radius: 12
         font.family: "Google Sans Flex"
         font.pixelSize: 13
+        font.weight: 600
+        font.variableAxes: ({ "ROND": 60 })
         openDuration: 150
     }
 }

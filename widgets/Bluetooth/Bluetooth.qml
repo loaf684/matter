@@ -31,10 +31,10 @@ Item {
         property var deviceAliases: ({})
         // The connected devices when the pointer rests on the widget
         property bool tooltip: true
-        property int iconSize: theme.bar.iconFont.pixelSize
-        property string offIcon: "\ue1b9"
-        property string onIcon: "\ue05c"
-        property string connectedIcon: "\ue1b8"
+        property int iconSize: theme.bar.iconFont.pixelSize + theme.iconSizeAdjust
+        property string offIcon: theme.icons.bluetoothOff
+        property string onIcon: theme.icons.bluetooth
+        property string connectedIcon: theme.icons.bluetoothConnected
         property int popupWidth: 344
         // Where the popup lines up with the widget: left, center or right; top, center or bottom on a vertical bar
         property string popupAlignment: "center"
@@ -46,7 +46,7 @@ Item {
         property font font
         // Glyphs take the theme's icon font, each part unless the widget file sets it
         property font iconFont
-        iconFont.family: "lucide"
+        iconFont.family: theme.iconFontFamily
         iconFont.weight: theme.bar.iconFont.weight
         iconFont.variableAxes: theme.bar.iconFont.variableAxes
         property color accentColor: theme.colors.accent
@@ -64,9 +64,13 @@ Item {
         property font popupFont
         popupFont.family: theme.popup.font.family
         popupFont.pixelSize: 13
+        popupFont.weight: theme.popup.font.weight
+        popupFont.variableAxes: theme.popup.font.variableAxes
         property font popupSmallFont
         popupSmallFont.family: theme.popup.font.family
         popupSmallFont.pixelSize: 12
+        popupSmallFont.weight: theme.popup.font.weight
+        popupSmallFont.variableAxes: theme.popup.font.variableAxes
         property int popupOpenDuration: theme.popup.openDuration
         property int popupCloseDuration: theme.popup.closeDuration
         property color popupSecondaryBackgroundColor: theme.colors.backgroundSecondary
@@ -79,36 +83,37 @@ Item {
         property font popupTitleFont
         popupTitleFont.family: theme.popup.font.family
         popupTitleFont.pixelSize: 16
-        popupTitleFont.weight: 600
+        popupTitleFont.weight: 750
+        popupTitleFont.variableAxes: theme.popup.font.variableAxes
         readonly property PopupIcons popupIcons: PopupIcons {
             // Each kind of device
             devices: ({
-                headphones: "\ue0f1",
-                headset: "\ue5bd",
-                speaker: "\ue166",
-                phone: "\ue163",
-                tablet: "\ue17e",
-                laptop: "\ue1cd",
-                computer: "\ue11d",
-                keyboard: "\ue284",
-                mouse: "\ue28e",
-                controller: "\ue0df",
-                watch: "\ue1ad",
-                camera: "\ue064",
-                generic: "\ue05c"
+                headphones: theme.icons.headphones,
+                headset: theme.icons.headset,
+                speaker: theme.icons.speaker,
+                phone: theme.icons.phone,
+                tablet: theme.icons.tablet,
+                laptop: theme.icons.laptop,
+                computer: theme.icons.computer,
+                keyboard: theme.icons.keyboard,
+                mouse: theme.icons.mouse,
+                controller: theme.icons.controller,
+                watch: theme.icons.watch,
+                camera: theme.icons.camera,
+                generic: theme.icons.bluetooth
             })
             // For up to 10, 30, 60, 90 and 100 percent
-            battery: ["\ue056", "\ue057", "\ue057", "\ue055", "\ue055"]
-            refresh: "\ue145"
+            battery: [theme.icons.batteryLow, theme.icons.batteryMed, theme.icons.batteryMed, theme.icons.batteryHigh, theme.icons.batteryFull]
+            refresh: theme.icons.refresh
         }
         property font popupIconFont
-        popupIconFont.family: "lucide"
+        popupIconFont.family: theme.iconFontFamily
         popupIconFont.weight: theme.popup.iconFont.weight
         popupIconFont.variableAxes: theme.popup.iconFont.variableAxes
         // Each device's icon, its battery glyph, and the glyph that looks for devices
-        property int deviceIconSize: 20
-        property int batteryIconSize: 16
-        property int popupIconSize: 14
+        property int deviceIconSize: 20 + theme.iconSizeAdjust
+        property int batteryIconSize: 16 + theme.iconSizeAdjust
+        property int popupIconSize: 14 + theme.iconSizeAdjust
     }
 
     required property BarBase bar

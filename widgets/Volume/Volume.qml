@@ -16,9 +16,9 @@ Volume {
         popupWidth: 324
         // The speaker on the bar: the first of icons at 0%, the rest spread over 1 to 100% from quietest to loudest, the
         // last also drawn faint behind; mutedIcon while muted
-        icons: ["\ue1a9", "\ue1aa", "\ue1ab"]
-        mutedIcon: "\ue1ac"
-        iconSize: theme.bar.iconFont.pixelSize
+        icons: [theme.icons.volume0, theme.icons.volume1, theme.icons.volume2]
+        mutedIcon: theme.icons.volumeMuted
+        iconSize: theme.bar.iconFont.pixelSize + theme.iconSizeAdjust
         // Volumes of the apps playing, under the master slider; appsExpanded opens them with the popup
         showApps: true
         appsExpanded: false
@@ -27,7 +27,7 @@ Volume {
         // The faint full-volume waves behind the speaker's lit ones
         iconTrackColor: theme.colors.textDisabled
         // Glyphs take the theme's icon font, each part unless the widget file sets it
-        iconFont.family: "lucide"
+        iconFont.family: theme.iconFontFamily
         iconFont.weight: theme.bar.iconFont.weight
         iconFont.variableAxes: theme.bar.iconFont.variableAxes
         // The popup: the theme's, unless set here
@@ -38,26 +38,31 @@ Volume {
         // Text in the popup: the theme's font family, in this widget's sizes
         popupFont.family: theme.popup.font.family
         popupFont.pixelSize: 13
+        popupFont.weight: theme.popup.font.weight
+        popupFont.variableAxes: theme.popup.font.variableAxes
         popupSmallFont.family: theme.popup.font.family
         popupSmallFont.pixelSize: 12
+        popupSmallFont.weight: theme.popup.font.weight
+        popupSmallFont.variableAxes: theme.popup.font.variableAxes
         popupTitleFont.family: theme.popup.font.family
         popupTitleFont.pixelSize: 16
-        popupTitleFont.weight: 600
+        popupTitleFont.weight: 750
+        popupTitleFont.variableAxes: theme.popup.font.variableAxes
         // Popup icons; device is the speaker on each output device
         popupIcons {
-            check: "\ue06c"
-            open: "\ue5a4"
-            expand: "\ue06d"
-            collapse: "\ue070"
-            device: "\ue166"
+            check: theme.icons.check
+            open: theme.icons.externalLink
+            expand: theme.icons.chevronDown
+            collapse: theme.icons.chevronUp
+            device: theme.icons.speaker
         }
-        popupIconFont.family: "lucide"
+        popupIconFont.family: theme.iconFontFamily
         popupIconFont.weight: theme.popup.iconFont.weight
         popupIconFont.variableAxes: theme.popup.iconFont.variableAxes
         // Each device's glyph, the mark on the device in use, and the arrow of the settings link
-        deviceIconSize: 14
-        checkIconSize: 12
-        footerIconSize: 10
+        deviceIconSize: 14 + theme.iconSizeAdjust
+        checkIconSize: 12 + theme.iconSizeAdjust
+        footerIconSize: 11 + theme.iconSizeAdjust
         popupOpenDuration: theme.popup.openDuration
         popupCloseDuration: theme.popup.closeDuration
         popupTextColor: theme.colors.text

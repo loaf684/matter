@@ -36,9 +36,9 @@ Item {
         // macOS Dock magnification: icons grow as the pointer nears them, neighbours by falloff
         property bool magnification: true
         // The hovered icon's size is this many times iconSize; the next ones in less
-        property real magnificationFactor: 1.45
-        // Falloff width in pixels along the bar: about one icon width, so only near neighbours grow
-        property real magnificationRange: 34
+        property real magnificationFactor: 1.40
+        // Falloff width in pixels along the bar: smooth wave across immediate neighbours
+        property real magnificationRange: 38
         // Only windows on the bar's own screen
         property bool onlyThisScreen: false
         // Leaves out cloaked windows, such as those on other virtual desktops
@@ -63,7 +63,7 @@ Item {
         // Space between a button and the bar's top and bottom edges, or its sides on a vertical bar; the button's
         // height is the bar's less this at both edges
         property int buttonMargin: 2
-        property int buttonRadius: 5
+        property int buttonRadius: 7
 
         // The look: the theme's, unless set here
         // Titles take the bar's font; parts set in font replace the bar's
@@ -84,9 +84,9 @@ Item {
         // The right-click menu
         property int menuWidth: 260
         property font menuFont: theme.menu.font
-        // Glyphs in the right-click menu take the theme's icon font, each part unless the widget file sets it
+        // Glyphs in the right-click menu take the theme's active icon pack
         property font menuIconFont
-        menuIconFont.family: theme.bar.iconFont.family
+        menuIconFont.family: theme.iconFontFamily
         menuIconFont.weight: theme.bar.iconFont.weight
         menuIconFont.variableAxes: theme.bar.iconFont.variableAxes
         // Emoji shown in place of a menu entry's glyph
@@ -101,7 +101,8 @@ Item {
         property int menuOpenDuration: theme.menu.openDuration
         // The window previews; previewIconFont draws a preview's close glyph, which turns previewCloseTextColor on
         // previewCloseColor while pointed at
-        property color previewColor: theme.bar.background
+        property color previewColor: theme.popup.background
+        property color previewBorderColor: theme.popup.border
         property color previewTextColor: theme.colors.text
         property color previewSecondaryTextColor: theme.colors.textSecondary
         property color previewHoverColor: theme.colors.hover
@@ -110,14 +111,16 @@ Item {
         property font previewFont
         previewFont.family: theme.bar.font.family
         previewFont.pixelSize: 12
+        previewFont.weight: theme.popup.font.weight
+        previewFont.variableAxes: theme.popup.font.variableAxes
         readonly property PreviewIcons previewIcons: PreviewIcons {
-            close: "\ue8bb"
+            close: theme.icons.close
         }
         property font previewIconFont
-        previewIconFont.family: theme.popup.iconFont.family
+        previewIconFont.family: theme.iconFontFamily
         previewIconFont.weight: theme.popup.iconFont.weight
         previewIconFont.variableAxes: theme.popup.iconFont.variableAxes
-        previewIconFont.pixelSize: 10
+        previewIconFont.pixelSize: 11 + theme.iconSizeAdjust
         property color previewCloseColor: "#C42B1C"
         property color previewCloseTextColor: "#ffffff"
         property int previewOpenDuration: theme.popup.openDuration
@@ -171,6 +174,10 @@ Item {
     // The pointer's place along the bar, for magnification; far away while it is off the taskbar.
     // A HoverHandler only watches, so it never takes the buttons' taps or drags.
     property real pointerAlong: -10000
+    readonly property bool magnifying: settings.magnification && pointerAlong > -5000 && draggedKey === ""
+    // Keep icon growth, button slots and strip width locked to the same duration so neighbours
+    // glide smoothly out of the way in step with the magnified icon
+    readonly property int layoutDuration: magnifying ? 85 : Math.min(150, settings.animationDuration)
 
     HoverHandler {
         onHoveredChanged: if (!hovered)
@@ -224,7 +231,7 @@ Item {
     property real shownExtent: extent
     Behavior on shownExtent {
         enabled: taskbar.settings.animation && taskbar.ready
-        NumberAnimation { duration: taskbar.settings.animationDuration; easing.type: Easing.OutCubic }
+        NumberAnimation { duration: taskbar.layoutDuration; easing.type: Easing.OutCubic }
     }
     // The buttons of closed apps, by key, kept while they shrink and fade away, until when in milliseconds
     property var leaving: ({})
@@ -434,15 +441,16 @@ Item {
         const app = button.app
         const offered = apps.jumpList(app.id)
         const entries = []
+        const ic = taskbar.theme.icons
         const glyphs = {
-            window: "\ue78b", private: "\ue727", profile: "\ue756", folder: "\ue8b7", explorer: "\ue8b7"
+            window: ic.newWindow, private: ic.privateWindow, profile: ic.profile, folder: ic.folder, explorer: ic.folder
         }
         const bin = offered.items.find(item => item.kind === "recycleBin")
         if (bin) {
             if (bin.items > 0) {
                 entries.push({ type: "label", text: qsTr("%n item(s), %1", "", bin.items)
                     .arg(Qt.locale().formattedDataSize(bin.bytes)) })
-                entries.push({ type: "item", glyph: "\ue74d", text: qsTr("Empty Recycle Bin"), action: "emptyBin" })
+                entries.push({ type: "item", glyph: ic.trash, text: qsTr("Empty Recycle Bin"), action: "emptyBin" })
             }
         } else {
             const folders = offered.items.filter(item => item.kind === "folder")
@@ -460,15 +468,15 @@ Item {
             entries.push({ type: "item", icon: button.icon, text: offered.name || button.window?.title || app.name,
                 action: "launch", target: app.id, arguments: "" })
         if (app.pinned)
-            entries.push({ type: "item", glyph: "\ue77a", text: qsTr("Unpin from taskbar"), action: "unpin" })
+            entries.push({ type: "item", glyph: ic.unpin, text: qsTr("Unpin from taskbar"), action: "unpin" })
         else if (known)
-            entries.push({ type: "item", glyph: "\ue718", text: qsTr("Pin to taskbar"), action: "pin" })
+            entries.push({ type: "item", glyph: ic.pin, text: qsTr("Pin to taskbar"), action: "pin" })
         if (button.running) {
             entries.push({ type: "separator" })
-            entries.push({ type: "item", glyph: "\ue8bb", iconSize: 11, action: "close",
+            entries.push({ type: "item", glyph: ic.close, iconSize: 12 + taskbar.theme.iconSizeAdjust, action: "close",
                 text: button.windows.length > 1 ? qsTr("Close all %1 windows").arg(button.windows.length)
                     : qsTr("Close window") })
-            entries.push({ type: "item", glyph: "\ue15b", iconSize: 11, action: "endTask",
+            entries.push({ type: "item", glyph: ic.endTask, iconSize: 12 + taskbar.theme.iconSizeAdjust, action: "endTask",
                 text: qsTr("End task") })
         }
         return entries
@@ -714,6 +722,7 @@ Item {
         pendingRunning: (previewPopup.previewPending as AppButton)?.running ?? false
         pendingKey: (previewPopup.previewPending as AppButton)?.key ?? ""
         tint: taskbar.settings.previewColor
+        borderColor: taskbar.settings.previewBorderColor
         textColor: taskbar.settings.previewTextColor
         secondaryTextColor: taskbar.settings.previewSecondaryTextColor
         hoverColor: taskbar.settings.previewHoverColor
@@ -906,11 +915,11 @@ Item {
 
                 Behavior on along {
                     enabled: taskbar.settings.animation && button.placedOnce
-                    NumberAnimation { duration: taskbar.settings.animationDuration; easing.type: Easing.OutCubic }
+                    NumberAnimation { duration: taskbar.layoutDuration; easing.type: Easing.OutCubic }
                 }
                 Behavior on size {
                     enabled: taskbar.settings.animation && button.placedOnce
-                    NumberAnimation { duration: taskbar.settings.animationDuration; easing.type: Easing.OutCubic }
+                    NumberAnimation { duration: taskbar.layoutDuration; easing.type: Easing.OutCubic }
                 }
 
                 NumberAnimation {
@@ -979,24 +988,35 @@ Item {
                     }
                 }
 
-                // The icon keeps its place at the button's start, and the title beside it shows as the button grows
+                // Centered inside the slot when untitled; gently lifts away from the bar's screen edge
+                // during magnification (macOS Dock physics) so the edge indicator stays unobstructed
                 Image {
                     id: appIcon
 
-                    x: taskbar.vertical ? (parent.width - width) / 2 : taskbar.settings.buttonPadding
+                    readonly property real edgeLift: taskbar.settings.magnification ? (button.magnification - 1) * 4.5 : 0
+
+                    x: taskbar.vertical || !button.titled ? (parent.width - width) / 2 : taskbar.settings.buttonPadding
                     y: (parent.height - height) / 2
+                        + (taskbar.edge === "top" ? edgeLift : taskbar.edge === "bottom" ? -edgeLift : 0)
                     source: button.icon
                     width: taskbar.settings.iconSize * button.magnification
                     height: taskbar.settings.iconSize * button.magnification
+                    scale: tap.pressed ? 0.88 : 1.0
                     // Load once at the magnified size, so growing stays sharp
-                    sourceSize: Qt.size(taskbar.settings.iconSize * (taskbar.settings.magnification ? taskbar.settings.magnificationFactor : 1),
-                                        taskbar.settings.iconSize * (taskbar.settings.magnification ? taskbar.settings.magnificationFactor : 1))
+                    sourceSize: Qt.size(Math.ceil(taskbar.settings.iconSize * (taskbar.settings.magnification ? taskbar.settings.magnificationFactor : 1) * 2),
+                                        Math.ceil(taskbar.settings.iconSize * (taskbar.settings.magnification ? taskbar.settings.magnificationFactor : 1) * 2))
 
                     Behavior on width {
-                        NumberAnimation { duration: 90; easing.type: Easing.OutCubic }
+                        NumberAnimation { duration: taskbar.layoutDuration; easing.type: Easing.OutCubic }
                     }
                     Behavior on height {
-                        NumberAnimation { duration: 90; easing.type: Easing.OutCubic }
+                        NumberAnimation { duration: taskbar.layoutDuration; easing.type: Easing.OutCubic }
+                    }
+                    Behavior on y {
+                        NumberAnimation { duration: taskbar.layoutDuration; easing.type: Easing.OutCubic }
+                    }
+                    Behavior on scale {
+                        NumberAnimation { duration: 100; easing.type: Easing.OutCubic }
                     }
                 }
 
@@ -1021,32 +1041,36 @@ Item {
                     }
                 }
 
-                // The line along the button's edge: short while open, long for the window in front or one asking for
-                // attention
+                // The pill along the button's edge: short while open, wide and Matugen-accented
+                // for the active window. Anchored cleanly at the edge so magnification never squishes it.
                 Rectangle {
                     objectName: "indicator"
                     readonly property real length: button.active || button.flashing ? 16 : 6
 
                     visible: taskbar.settings.showIndicator && button.running
-                    x: taskbar.edge === "left" ? Math.max(0, (parent.width - appIcon.width) / 2 - width - 1)
-                        : taskbar.edge === "right" ? Math.min(parent.width - width, (parent.width + appIcon.width) / 2 + 1)
+                    x: taskbar.edge === "left" ? 1
+                        : taskbar.edge === "right" ? parent.width - width - 1
                         : (parent.width - width) / 2
                     y: taskbar.vertical ? (parent.height - height) / 2
-                        : taskbar.edge === "top" ? Math.max(0, (parent.height - appIcon.height) / 2 - height - 1)
-                        : Math.min(parent.height - height, (parent.height + appIcon.height) / 2 + 1)
-                    width: taskbar.vertical ? 3 : length
-                    height: taskbar.vertical ? length : 3
-                    radius: 1.5
+                        : taskbar.edge === "top" ? 1
+                        : parent.height - height - 1
+                    width: taskbar.vertical ? 2.5 : length
+                    height: taskbar.vertical ? length : 2.5
+                    radius: 1.25
                     color: button.flashing ? taskbar.settings.attentionColor : button.active ? taskbar.settings.indicatorColor
-                        : Qt.alpha(taskbar.settings.textColor, button.minimized ? 0.35 : 0.55)
+                        : Qt.alpha(taskbar.settings.textColor, button.minimized ? 0.32 : 0.52)
 
                     Behavior on width {
                         enabled: taskbar.settings.animation
-                        NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
+                        NumberAnimation { duration: 160; easing.type: Easing.OutCubic }
                     }
                     Behavior on height {
                         enabled: taskbar.settings.animation
-                        NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
+                        NumberAnimation { duration: 160; easing.type: Easing.OutCubic }
+                    }
+                    Behavior on color {
+                        enabled: taskbar.settings.animation
+                        ColorAnimation { duration: 200; easing.type: Easing.OutCubic }
                     }
                 }
 

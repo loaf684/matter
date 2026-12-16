@@ -19,6 +19,7 @@ Item {
         property color successColor: theme.colors.success
         property color dangerColor: "#FF5F57"
         property color secondaryTextColor: theme.colors.textSecondary
+        property color hoverColor: theme.colors.hover
         property color popupColor: theme.popup.background
         property color popupBorderColor: theme.popup.border
         property real popupRadius: theme.popup.radius
@@ -28,30 +29,38 @@ Item {
         property font popupFont
         popupFont.family: theme.popup.font.family
         popupFont.pixelSize: 13
+        popupFont.weight: theme.popup.font.weight
+        popupFont.variableAxes: theme.popup.font.variableAxes
         property font popupSmallFont
         popupSmallFont.family: theme.popup.font.family
         popupSmallFont.pixelSize: 12
+        popupSmallFont.weight: theme.popup.font.weight
+        popupSmallFont.variableAxes: theme.popup.font.variableAxes
         property font popupBigFont
         popupBigFont.family: theme.popup.font.family
         popupBigFont.pixelSize: 30
-        popupBigFont.weight: 700
+        popupBigFont.weight: 800
+        popupBigFont.variableAxes: theme.popup.font.variableAxes
         property font boltFont
-        boltFont.family: "lucide"
-        boltFont.pixelSize: 16
-        property string openGlyph: "\ue5a4"
-        property string chevronGlyph: "\ue06d"
-        property string checkGlyph: "\ue06c"
+        boltFont.family: theme.iconFillFontFamily
+        boltFont.pixelSize: 16 + theme.iconSizeAdjust
+        property font openFont
+        openFont.family: theme.iconFontFamily
+        openFont.pixelSize: 13 + theme.iconSizeAdjust
+        property string openGlyph: theme.icons.externalLink
+        property string chevronGlyph: theme.icons.chevronDown
+        property string checkGlyph: theme.icons.check
         property font chevronFont
-        chevronFont.family: "lucide"
-        chevronFont.pixelSize: 12
-        property color outlineColor: Qt.alpha(theme.colors.text, 0.85)
-        // The bolt shown while charging (Lucide "zap")
-        property string chargingGlyph: "\ue1b4"
+        chevronFont.family: theme.iconFontFamily
+        chevronFont.pixelSize: 12 + theme.iconSizeAdjust
+        property color outlineColor: Qt.alpha(theme.colors.text, 0.92)
+        // The bolt shown while charging (filled variant for clarity at small size)
+        property string chargingGlyph: theme.icons.bolt
         property font chargingFont
-        chargingFont.family: "lucide"
-        chargingFont.pixelSize: Math.round(bodyHeight * 0.62)
-        // Sized off the bar's icon size so the battery matches the other icons
-        property int bodyHeight: theme.bar.iconFont.pixelSize
+        chargingFont.family: theme.iconFillFontFamily
+        chargingFont.pixelSize: Math.round(bodyHeight * 0.65)
+        // Optically matched to the bar glyphs (which carry internal em-box padding)
+        property int bodyHeight: Math.max(14, theme.bar.iconFont.pixelSize - 2)
         property int bodyWidth: Math.round(bodyHeight * 1.9)
         property int lowPercent: 20
     }
@@ -144,17 +153,21 @@ Item {
             Repeater {
                 model: batteryIcon.timeoutPresets
 
-                delegate: Item {
+                delegate: Rectangle {
+                    id: presetItem
+
                     required property var modelData
 
                     width: presets.width
                     height: 26
+                    radius: 7
+                    color: presetItemHover.containsMouse ? batteryIcon.settings.hoverColor : "transparent"
 
                     Label {
                         anchors.left: parent.left
-                        anchors.leftMargin: 4
+                        anchors.leftMargin: 6
                         anchors.verticalCenter: parent.verticalCenter
-                        visible: modelData === secs
+                        visible: presetItem.modelData === secs
                         text: batteryIcon.settings.checkGlyph
                         color: batteryIcon.settings.accentColor
                         font: batteryIcon.settings.chevronFont
@@ -164,17 +177,22 @@ Item {
                         anchors.left: parent.left
                         anchors.leftMargin: 24
                         anchors.verticalCenter: parent.verticalCenter
-                        text: batteryIcon.formatSecs(modelData)
-                        color: modelData === secs ? batteryIcon.settings.textColor : batteryIcon.settings.secondaryTextColor
+                        text: batteryIcon.formatSecs(presetItem.modelData)
+                        color: presetItem.modelData === secs ? batteryIcon.settings.textColor : batteryIcon.settings.secondaryTextColor
                         font.family: batteryIcon.settings.popupSmallFont.family
                         font.pixelSize: batteryIcon.settings.popupSmallFont.pixelSize
-                        font.weight: modelData === secs ? 600 : 400
+                        font.weight: presetItem.modelData === secs ? 750 : batteryIcon.settings.popupSmallFont.weight
+                        font.variableAxes: batteryIcon.settings.popupSmallFont.variableAxes
                     }
 
-                    TapHandler {
+                    MouseArea {
+                        id: presetItemHover
+
+                        anchors.fill: parent
+                        hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
-                        onTapped: {
-                            batteryIcon.setTimeoutValue(kind, modelData)
+                        onClicked: {
+                            batteryIcon.setTimeoutValue(kind, presetItem.modelData)
                             batteryIcon.expandedKind = ""
                         }
                     }
@@ -428,11 +446,11 @@ Item {
         }
         function onXChanged() {
             if (popup.visible)
-                batteryIcon.togglePopup()
+                popup.place(batteryIcon, batteryIcon.bar.edge, batteryIcon.settings.popupGap, "center")
         }
         function onYChanged() {
             if (popup.visible)
-                batteryIcon.togglePopup()
+                popup.place(batteryIcon, batteryIcon.bar.edge, batteryIcon.settings.popupGap, "center")
         }
     }
 
@@ -457,7 +475,7 @@ Item {
             height: batteryIcon.settings.bodyHeight
             radius: 5
             color: "transparent"
-            border.width: 1
+            border.width: 1.5
             border.color: batteryIcon.settings.outlineColor
 
             // Charge fill, growing from the left
@@ -539,6 +557,8 @@ Item {
         theme: batteryIcon.theme
         font.family: batteryIcon.settings.popupFont.family
         font.pixelSize: batteryIcon.settings.popupFont.pixelSize
+        font.weight: batteryIcon.settings.popupFont.weight
+        font.variableAxes: batteryIcon.settings.popupFont.variableAxes
         backdropItem: surface
 
         property real reveal: 0
@@ -556,11 +576,13 @@ Item {
             id: surface
 
             anchors.fill: parent
-            radius: 18
+            radius: batteryIcon.settings.popupRadius
             color: batteryIcon.settings.popupColor
             border.width: 1
             border.color: batteryIcon.settings.popupBorderColor
             opacity: popup.reveal
+            scale: 0.96 + popup.reveal * 0.04
+            transformOrigin: batteryIcon.bar.edge === "bottom" ? Item.Bottom : Item.Top
 
             Column {
                 id: popupColumn
@@ -731,7 +753,7 @@ Item {
                         anchors.verticalCenter: parent.verticalCenter
                         text: batteryIcon.settings.openGlyph
                         color: batteryIcon.settings.accentColor
-                        font: batteryIcon.settings.boltFont
+                        font: batteryIcon.settings.openFont
                     }
 
                     TapHandler {

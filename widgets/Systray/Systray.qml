@@ -3,14 +3,17 @@ import Yasb.Widgets
 // YASB's Systray with its settings; change any value here
 Systray {
     settings {
-        // Chevron glyph shown when the button has no label; rotated to point away from the bar edge.
-        chevronIcon: "\ue06d"
-        // Button label; empty shows the chevron.
-        labelCollapsed: ""
-        labelExpanded: ""
+        // Use labelCollapsed/labelExpanded so the chevron stays full bar-icon size
+        // while keeping the app tray icons crisp at 16x16.
+        chevronIcon: theme.icons.chevronDown
+        labelCollapsed: theme.icons.chevronDown
+        labelExpanded: theme.icons.chevronUp
+        font.family: theme.iconFontFamily
+        font.weight: theme.bar.iconFont.weight
+        font.pixelSize: theme.bar.iconFont.pixelSize + theme.iconSizeAdjust
         // Button side relative to pinned icons: left or right (top or bottom on a vertical bar).
         labelPosition: "left"
-        iconSize: theme.bar.iconFont.pixelSize
+        iconSize: 16
         // Modifier used to pin or unpin an icon: ctrl, alt, or shift.
         pinModifier: "alt"
         iconsPerRow: 5
@@ -29,7 +32,7 @@ Systray {
         // Text on the bar takes the theme's colour, and labels the bar's font; parts set in font replace the bar's
         textColor: theme.colors.text
         // Glyphs take the theme's icon font, each part unless the widget file sets it
-        iconFont.family: "lucide"
+        iconFont.family: theme.iconFontFamily
         iconFont.weight: theme.bar.iconFont.weight
         iconFont.variableAxes: theme.bar.iconFont.variableAxes
         // The popup: the theme's, unless set here
@@ -40,8 +43,12 @@ Systray {
         // Text in the popup: the theme's font family, in this widget's sizes
         popupFont.family: theme.popup.font.family
         popupFont.pixelSize: 13
+        popupFont.weight: theme.popup.font.weight
+        popupFont.variableAxes: theme.popup.font.variableAxes
         popupSmallFont.family: theme.popup.font.family
         popupSmallFont.pixelSize: 12
+        popupSmallFont.weight: theme.popup.font.weight
+        popupSmallFont.variableAxes: theme.popup.font.variableAxes
         popupOpenDuration: theme.popup.openDuration
         popupCloseDuration: theme.popup.closeDuration
         // The right-click menu: the theme's, unless set here
