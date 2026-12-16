@@ -1,0 +1,27 @@
+update_check: false
+theme: unified
+bars:
+  main-bar:
+    layout: macbar
+    screens:
+      - primary
+    edge: top
+    thickness: 32
+    reserve_space: true
+    always_on_top: true
+    hide_on_fullscreen: true
+    backdrop: true
+    widgets:
+      left:
+        - Clock
+        - Wallpapers
+        - Lyrics
+      center:
+        - Taskbar
+      right:
+        - Systray
+        - Bluetooth
+        - Network
+        - ControlPanel
+        - BatteryIcon
+        - Notifications
