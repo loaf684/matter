@@ -49,10 +49,6 @@ Item {
         property font popupFont
         popupFont.family: theme.popup.font.family
         popupFont.pixelSize: 13
-        property font popupTitleFont
-        popupTitleFont.family: theme.popup.font.family
-        popupTitleFont.pixelSize: 15
-        popupTitleFont.weight: 600
         property font popupSmallFont
         popupSmallFont.family: theme.popup.font.family
         popupSmallFont.pixelSize: 12
@@ -164,6 +160,7 @@ Item {
     property int dimmer: 0
     property var pendingGamma: null
     property bool devicesOpen: false
+    property bool micDevicesOpen: false
     readonly property DataFolder dimmerStore: DataFolder {}
     readonly property string dimmerPath: dimmerStore.file("dimmer.txt")
 
@@ -231,6 +228,7 @@ Item {
             popup.close()
         else {
             devicesOpen = false
+            micDevicesOpen = false
             PowerModes.refresh()
             queryNight()
             placePopup()
@@ -242,7 +240,7 @@ Item {
     implicitHeight: barIcon.implicitHeight
     activeFocusOnTab: true
     Accessible.role: Accessible.Button
-    Accessible.name: "Control Panel"
+    Accessible.name: "Control Center"
     Accessible.onPressAction: togglePopup()
     Keys.onReturnPressed: togglePopup()
     Keys.onSpacePressed: togglePopup()
@@ -265,6 +263,10 @@ Item {
 
     AudioOutput {
         id: audio
+    }
+
+    AudioInput {
+        id: mic
     }
 
     BatteryMonitor {
@@ -373,7 +375,7 @@ Item {
         font.family: panel.settings.popupFont.family
         font.pixelSize: panel.settings.popupFont.pixelSize
         backdropItem: surface
-        title: "Control Panel"
+        title: "Control Center"
 
         Rectangle {
             id: surface
@@ -393,35 +395,6 @@ Item {
                 anchors.margins: 14
                 spacing: 14
 
-                Row {
-                    width: parent.width
-                    spacing: 8
-
-                    Label {
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: "Control Panel"
-                        color: panel.settings.textColor
-                        font: panel.settings.popupTitleFont
-                    }
-
-                    Item {
-                        width: parent.width - 150
-                        height: 1
-                    }
-
-                    Label {
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: "\ue1b2"
-                        color: panel.settings.secondaryTextColor
-                        font: panel.settings.iconFont
-
-                        TapHandler {
-                            cursorShape: Qt.PointingHandCursor
-                            onTapped: popup.close()
-                        }
-                    }
-                }
-
                 Column {
                     width: parent.width
                     spacing: 6
@@ -440,7 +413,7 @@ Item {
 
                         PanelSlider {
                             anchors.verticalCenter: parent.verticalCenter
-                            width: parent.width - 90
+                            width: parent.width - 80
                             from: 0
                             to: 100
                             value: bright.brightness < 0 ? 0 : bright.brightness
@@ -450,6 +423,7 @@ Item {
                         Label {
                             anchors.verticalCenter: parent.verticalCenter
                             width: 38
+                            horizontalAlignment: Text.AlignRight
                             text: `${bright.brightness < 0 ? 0 : bright.brightness}%`
                             color: panel.settings.secondaryTextColor
                             font: panel.settings.popupSmallFont
@@ -482,7 +456,7 @@ Item {
 
                         PanelSlider {
                             anchors.verticalCenter: parent.verticalCenter
-                            width: parent.width - 90
+                            width: parent.width - 80
                             from: 0
                             to: 100
                             value: panel.dimmer
@@ -502,6 +476,7 @@ Item {
                         Label {
                             anchors.verticalCenter: parent.verticalCenter
                             width: 38
+                            horizontalAlignment: Text.AlignRight
                             text: `${panel.dimmer}%`
                             color: panel.settings.secondaryTextColor
                             font: panel.settings.popupSmallFont
@@ -538,7 +513,7 @@ Item {
 
                         PanelSlider {
                             anchors.verticalCenter: parent.verticalCenter
-                            width: parent.width - 90
+                            width: parent.width - 80
                             from: 0
                             to: 100
                             value: audio.volume
@@ -548,6 +523,7 @@ Item {
                         Label {
                             anchors.verticalCenter: parent.verticalCenter
                             width: 38
+                            horizontalAlignment: Text.AlignRight
                             text: audio.muted ? "Muted" : `${audio.volume}%`
                             color: panel.settings.secondaryTextColor
                             font: panel.settings.popupSmallFont
@@ -561,14 +537,17 @@ Item {
                         TapHandler {
                             cursorShape: Qt.PointingHandCursor
                             onTapped: {
-                                if (audio.devices.length > 1)
+                                if (audio.devices.length > 1) {
                                     panel.devicesOpen = !panel.devicesOpen
+                                    if (panel.devicesOpen)
+                                        audio.refreshApps()
+                                }
                             }
                         }
 
                         Label {
                             anchors.verticalCenter: parent.verticalCenter
-                            width: parent.width - (deviceChevron.visible ? 24 : 0)
+                            width: parent.width - (deviceChevron.visible ? 44 : 0)
                             text: audio.deviceName || "No output device"
                             textFormat: Text.PlainText
                             elide: Text.ElideRight
@@ -580,6 +559,8 @@ Item {
                             id: deviceChevron
 
                             anchors.verticalCenter: parent.verticalCenter
+                            width: 38
+                            horizontalAlignment: Text.AlignHCenter
                             visible: audio.devices.length > 1
                             text: panel.devicesOpen ? "\ue070" : "\ue06d"
                             color: panel.devicesOpen ? panel.settings.accentColor : panel.settings.secondaryTextColor
@@ -592,6 +573,13 @@ Item {
                         width: parent.width
                         spacing: 2
                         visible: panel.devicesOpen && audio.devices.length > 1
+
+                        Label {
+                            width: parent.width
+                            text: "Devices"
+                            color: panel.settings.tertiaryTextColor
+                            font: panel.settings.popupSmallFont
+                        }
 
                         Repeater {
                             model: audio.devices
@@ -639,7 +627,6 @@ Item {
 
                                 MouseArea {
                                     id: deviceHover
-
                                     anchors.fill: parent
                                     hoverEnabled: true
                                     cursorShape: Qt.PointingHandCursor
@@ -650,16 +637,237 @@ Item {
                                 }
                             }
                         }
+
+                        Rectangle {
+                            width: parent.width
+                            height: 1
+                            visible: audio.apps.length > 0
+                            color: panel.settings.dividerColor
+                        }
+
+                        Label {
+                            width: parent.width
+                            visible: audio.apps.length > 0
+                            text: "Apps"
+                            color: panel.settings.tertiaryTextColor
+                            font: panel.settings.popupSmallFont
+                        }
+
+                        Column {
+                            width: parent.width
+                            spacing: 2
+                            visible: audio.apps.length > 0
+
+                            Repeater {
+                                model: audio.apps
+
+                                delegate: Row {
+                                    id: appRow
+
+                                    required property var modelData
+                                    width: parent.width
+                                    height: 36
+                                    spacing: 8
+
+                                    Rectangle {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: 30
+                                        height: 30
+                                        radius: 7
+                                        color: appIconArea.containsMouse ? panel.settings.hoverColor : "transparent"
+
+                                        Image {
+                                            anchors.centerIn: parent
+                                            width: 18
+                                            height: 18
+                                            source: appRow.modelData.icon
+                                            sourceSize: Qt.size(36, 36)
+                                            opacity: appRow.modelData.muted ? 0.5 : 1
+                                        }
+
+                                        MouseArea {
+                                            id: appIconArea
+
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: audio.setAppMuted(appRow.modelData.key, !appRow.modelData.muted)
+                                        }
+                                    }
+
+                                    Label {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: 92
+                                        text: appRow.modelData.name
+                                        textFormat: Text.PlainText
+                                        elide: Text.ElideRight
+                                        color: appRow.modelData.muted ? panel.settings.tertiaryTextColor : panel.settings.secondaryTextColor
+                                        font: panel.settings.popupSmallFont
+                                    }
+
+                                    PanelSlider {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: parent.width - 184
+                                        from: 0
+                                        to: 100
+                                        value: appRow.modelData.volume
+                                        opacity: appRow.modelData.muted ? 0.5 : 1
+                                        onMoved: audio.setAppVolume(appRow.modelData.key, Math.round(value))
+                                    }
+
+                                    Label {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: 38
+                                        horizontalAlignment: Text.AlignRight
+                                        text: appRow.modelData.muted ? "Muted" : `${Math.round(appRow.modelData.volume)}%`
+                                        color: panel.settings.tertiaryTextColor
+                                        font: panel.settings.popupSmallFont
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
-                ToggleCard {
+                Column {
                     width: parent.width
-                    icon: "\ue410"
-                    label: "Night light"
-                    subtitle: panel.nightOn ? `${panel.nightIntensity}%` : "Off"
-                    active: panel.nightOn
-                    onTapped: panel.runNight(panel.nightOn ? 0 : 1, panel.nightIntensity)
+                    spacing: 6
+
+                    Row {
+                        width: parent.width
+                        spacing: 10
+
+                        Label {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: mic.muted ? "\ue119" : "\ue118"
+                            color: panel.settings.secondaryTextColor
+                            font: panel.settings.iconFont
+
+                            TapHandler {
+                                cursorShape: Qt.PointingHandCursor
+                                onTapped: mic.toggleMute()
+                            }
+                        }
+
+                        PanelSlider {
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: parent.width - 80
+                            from: 0
+                            to: 100
+                            value: mic.volume
+                            enabled: mic.available
+                            onMoved: mic.setVolume(Math.round(value))
+                        }
+
+                        Label {
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: 38
+                            horizontalAlignment: Text.AlignRight
+                            text: !mic.available ? "—" : mic.muted ? "Muted" : `${mic.volume}%`
+                            color: panel.settings.secondaryTextColor
+                            font: panel.settings.popupSmallFont
+                        }
+                    }
+
+                    Row {
+                        width: parent.width
+                        spacing: 6
+
+                        TapHandler {
+                            cursorShape: Qt.PointingHandCursor
+                            onTapped: {
+                                if (mic.devices.length > 1)
+                                    panel.micDevicesOpen = !panel.micDevicesOpen
+                            }
+                        }
+
+                        Label {
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: parent.width - (micDeviceChevron.visible ? 44 : 0)
+                            text: mic.deviceName || "No input device"
+                            textFormat: Text.PlainText
+                            elide: Text.ElideRight
+                            color: panel.settings.tertiaryTextColor
+                            font: panel.settings.popupSmallFont
+                        }
+
+                        Label {
+                            id: micDeviceChevron
+
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: 38
+                            horizontalAlignment: Text.AlignHCenter
+                            visible: mic.devices.length > 1
+                            text: panel.micDevicesOpen ? "\ue070" : "\ue06d"
+                            color: panel.micDevicesOpen ? panel.settings.accentColor : panel.settings.secondaryTextColor
+                            font.family: "lucide"
+                            font.pixelSize: 14
+                        }
+                    }
+
+                    Column {
+                        width: parent.width
+                        spacing: 2
+                        visible: panel.micDevicesOpen && mic.devices.length > 1
+
+                        Repeater {
+                            model: mic.devices
+
+                            delegate: Rectangle {
+                                id: micDeviceRow
+
+                                required property var modelData
+
+                                width: parent.width
+                                height: 32
+                                radius: 9
+                                color: modelData.current ? panel.settings.selectedColor : micDeviceHover.containsMouse ? panel.settings.hoverColor : "transparent"
+
+                                Label {
+                                    x: 10
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "\ue118"
+                                    color: modelData.current ? panel.settings.textColor : panel.settings.secondaryTextColor
+                                    font.family: "lucide"
+                                    font.pixelSize: 14
+                                }
+
+                                Label {
+                                    x: 34
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: parent.width - 68
+                                    text: modelData.name
+                                    textFormat: Text.PlainText
+                                    elide: Text.ElideRight
+                                    color: modelData.current ? panel.settings.textColor : panel.settings.secondaryTextColor
+                                    font: panel.settings.popupSmallFont
+                                }
+
+                                Label {
+                                    anchors.right: parent.right
+                                    anchors.rightMargin: 10
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    visible: modelData.current
+                                    text: "\ue06c"
+                                    color: panel.settings.accentColor
+                                    font.family: "lucide"
+                                    font.pixelSize: 12
+                                }
+
+                                MouseArea {
+                                    id: micDeviceHover
+
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        mic.setDevice(micDeviceRow.modelData.id)
+                                        panel.micDevicesOpen = false
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 Row {
@@ -668,16 +876,21 @@ Item {
 
                     Label {
                         anchors.verticalCenter: parent.verticalCenter
-                        text: "\ue11e"
-                        color: panel.settings.secondaryTextColor
+                        text: panel.nightOn ? "\ue410" : "\ue11e"
+                        color: panel.nightOn ? panel.settings.accentColor : panel.settings.secondaryTextColor
                         font: panel.settings.iconFont
+
+                        TapHandler {
+                            cursorShape: Qt.PointingHandCursor
+                            onTapped: panel.runNight(panel.nightOn ? 0 : 1, panel.nightIntensity)
+                        }
                     }
 
                     PanelSlider {
                         id: nightSlider
 
                         anchors.verticalCenter: parent.verticalCenter
-                        width: parent.width - 90
+                        width: parent.width - 80
                         from: 0
                         to: 100
                         value: panel.nightIntensity
@@ -691,6 +904,7 @@ Item {
                     Label {
                         anchors.verticalCenter: parent.verticalCenter
                         width: 38
+                        horizontalAlignment: Text.AlignRight
                         text: `${Math.round(nightSlider.value)}%`
                         color: panel.settings.secondaryTextColor
                         font: panel.settings.popupSmallFont
