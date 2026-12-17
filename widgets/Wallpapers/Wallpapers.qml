@@ -199,6 +199,13 @@ Item {
     property int weWsStateRev: 0
     property var weWsPollingIds: []
     property string weWsAutoApplyId: ""
+    // Steam Workshop "Browse all by author (N)" state & cache
+    property string weWsAuthorId: ""
+    property string weWsAuthorName: ""
+    property var weAuthorCache: ({})
+    property int weAuthorRev: 0
+    property var weAuthorPending: null
+    property bool weAuthorAutoBrowsePending: false
 
     // Wallpaper Engine Per-Wallpaper Live Properties state
     property string wePropsProjectPath: ""
@@ -594,6 +601,8 @@ Item {
                 votesUp: item.votesUp || 0,
                 votesDown: item.votesDown || 0,
                 score: item.score || 0,
+                authorSteamId: item.authorSteamId || "",
+                authorName: item.authorName || "",
                 tags: toJsArray(item.tags),
                 folder: "Wallpaper Engine Workshop",
                 previewIsGif: false
@@ -1792,6 +1801,84 @@ Item {
             weWsPollTimer.stop()
     }
 
+    function lookupWeAuthor(item: var): var {
+        void weAuthorRev
+        if (!item)
+            return null
+        const isWs = item.kind === "we_workshop"
+        const isInstalledWs = item.kind === "we" && item.weSource === "workshop" && String(item.workshopId || "") !== ""
+        if (!isWs && !isInstalledWs)
+            return null
+        const sid = String(item.authorSteamId || "").trim()
+        const wid = String(isWs ? (item.wsId || "") : (item.workshopId || "")).trim()
+        const cache = weAuthorCache || {}
+        const bySid = sid !== "" ? cache["steam:" + sid] : null
+        const byWid = wid !== "" ? cache["ws:" + wid] : null
+        const hit = (bySid && bySid.authorCount >= 0) ? bySid : (byWid || bySid)
+        if (hit) {
+            return {
+                authorSteamId: hit.authorSteamId || sid,
+                authorName: hit.authorName || item.authorName || "",
+                authorCount: typeof hit.authorCount === "number" ? hit.authorCount : -1,
+                wsId: wid
+            }
+        }
+        return {
+            authorSteamId: sid,
+            authorName: String(item.authorName || ""),
+            authorCount: -1,
+            wsId: wid
+        }
+    }
+
+    function cacheWeAuthorEntry(sid: string, wid: string, name: string, count: int) {
+        const cleanSid = String(sid || "").trim()
+        const cleanWid = String(wid || "").trim()
+        if (cleanSid === "" && cleanWid === "")
+            return
+        const next = Object.assign({}, weAuthorCache)
+        const prev = (cleanSid !== "" ? next["steam:" + cleanSid] : null) || (cleanWid !== "" ? next["ws:" + cleanWid] : null) || {}
+        const entry = {
+            authorSteamId: cleanSid || prev.authorSteamId || "",
+            authorName: (name && name !== "") ? name : (prev.authorName || ""),
+            authorCount: count >= 0 ? count : (typeof prev.authorCount === "number" ? prev.authorCount : -1)
+        }
+        if (entry.authorSteamId !== "")
+            next["steam:" + entry.authorSteamId] = entry
+        if (cleanWid !== "")
+            next["ws:" + cleanWid] = entry
+        weAuthorCache = next
+        weAuthorRev++
+    }
+
+    function fetchWeAuthorInfo(authorSteamId: string, wsId: string, autoBrowse: bool) {
+        const sid = String(authorSteamId || "").trim()
+        const wid = String(wsId || "").trim()
+        if ((sid === "" && wid === "") || !weInstalled || weSteamBridgePath === "" || !FileStore.exists(weSteamBridgePath))
+            return
+        const cache = weAuthorCache || {}
+        const existing = (sid !== "" ? cache["steam:" + sid] : null) || (wid !== "" ? cache["ws:" + wid] : null)
+        if (existing && existing.authorSteamId !== "" && existing.authorCount >= 0) {
+            if (autoBrowse && opened)
+                opened.browseWeAuthor(existing.authorSteamId, existing.authorName)
+            return
+        }
+        if (weAuthorInfoProc.running) {
+            weAuthorPending = { sid: sid, wid: wid, autoBrowse: !!autoBrowse }
+            return
+        }
+        const args = [weSteamBridgePath, "--we-dir", weDir, "author-info"]
+        if (sid !== "")
+            args.push("--author", sid)
+        if (wid !== "")
+            args.push("--ws-id", wid)
+        weAuthorInfoProc.targetSid = sid
+        weAuthorInfoProc.targetWid = wid
+        weAuthorInfoProc.autoBrowse = !!autoBrowse
+        weAuthorInfoProc.command = args
+        weAuthorInfoProc.run()
+    }
+
     function fetchWeWorkshop(page: int, append: bool) {
         if (!weInstalled) {
             weWsError = qsTr("Wallpaper Engine is not installed.")
@@ -1815,8 +1902,17 @@ Item {
         }
 
         const qTrim = String(weWsQuery || "").trim()
+        // Direct Steam profile URL jump -> browse all by that author
+        const profileMatch = qTrim.match(/steamcommunity\.com\/profiles\/(\d{17})/i)
+        if (profileMatch) {
+            weWsAuthorId = profileMatch[1]
+            weWsAuthorName = ""
+            weWsQuery = ""
+        }
         // Direct Steam Workshop URL or numeric Workshop ID jump
-        const urlMatch = qTrim.match(/filedetails\/\?id=(\d{6,})/i) || qTrim.match(/^(\d{7,12})$/)
+        const urlMatch = weWsAuthorId === ""
+            ? (qTrim.match(/filedetails\/\?id=(\d{6,})/i) || qTrim.match(/^(\d{7,12})$/))
+            : null
 
         const args = [weSteamBridgePath, "--we-dir", weDir]
         if (urlMatch) {
@@ -1825,13 +1921,19 @@ Item {
             weWsQueryProc.targetPage = 1
         } else {
             let effSort = weWsSort || "trend"
-            if (qTrim !== "" && effSort === "trend")
-                effSort = "search"
-            args.push("query", "--sort", effSort, "--page", `${Math.max(1, page)}`)
-            if (effSort === "trend")
-                args.push("--trend-days", `${weWsTrendDays}`)
-            if (qTrim !== "")
-                args.push("--q", qTrim)
+            if (weWsAuthorId !== "") {
+                if (effSort !== "popular" && effSort !== "recent" && effSort !== "updated" && effSort !== "title")
+                    effSort = "popular"
+                args.push("query", "--author", weWsAuthorId, "--sort", effSort, "--page", `${Math.max(1, page)}`)
+            } else {
+                if (qTrim !== "" && effSort === "trend")
+                    effSort = "search"
+                args.push("query", "--sort", effSort, "--page", `${Math.max(1, page)}`)
+                if (effSort === "trend")
+                    args.push("--trend-days", `${weWsTrendDays}`)
+                if (qTrim !== "")
+                    args.push("--q", qTrim)
+            }
             if (weWsType !== "")
                 args.push("--req-tag", weWsType)
             if (weWsGenre !== "")
@@ -2401,6 +2503,8 @@ Item {
             // If user opened Workshop sub-tab before bridge finished compiling, trigger fetch now
             if (wallpapers.weSubTab === "workshop" && wallpapers.weWsItems.length === 0 && !wallpapers.weWsLoading && wallpapers.weSteamBridgePath !== "" && wallpapers.galleryVisible)
                 wallpapers.fetchWeWorkshop(1, false)
+            if (wallpapers.weSteamBridgePath !== "" && wallpapers.opened && wallpapers.galleryVisible)
+                wallpapers.opened.refreshSelectedAuthor()
         }
     }
 
@@ -2560,9 +2664,12 @@ Item {
                     created: it.created || 0,
                     updated: it.updated || 0,
                     authorSteamId: it.authorSteamId || "",
+                    authorName: it.authorName || "",
                     folder: "Wallpaper Engine Workshop",
                     previewIsGif: false
                 }
+                if (it.authorSteamId && it.authorName)
+                    wallpapers.cacheWeAuthorEntry(it.authorSteamId, wsId, it.authorName, -1)
                 mapped.push(itemObj)
                 nextStateMap[wsId] = {
                     subscribed: !!it.subscribed,
@@ -2584,6 +2691,11 @@ Item {
             wallpapers.weWsPage = d.page || targetPage
             wallpapers.weWsHasMore = !!d.hasMore
             wallpapers.weWsTotal = d.totalMatching || mapped.length
+            if (d.authorSteamId) {
+                if (d.authorName && String(d.authorName).trim() !== "")
+                    wallpapers.weWsAuthorName = String(d.authorName).trim()
+                wallpapers.cacheWeAuthorEntry(d.authorSteamId, "", d.authorName || wallpapers.weWsAuthorName, d.totalMatching || mapped.length)
+            }
             if (appendMode) {
                 const seen = {}
                 const merged = []
@@ -2601,6 +2713,35 @@ Item {
             } else {
                 wallpapers.weWsItems = mapped
             }
+        }
+    }
+
+    Process {
+        id: weAuthorInfoProc
+
+        property string targetSid: ""
+        property string targetWid: ""
+        property bool autoBrowse: false
+
+        format: "json"
+        timeout: 15000
+        onFailed: {
+            const pend = wallpapers.weAuthorPending
+            wallpapers.weAuthorPending = null
+            if (pend)
+                wallpapers.fetchWeAuthorInfo(pend.sid, pend.wid, pend.autoBrowse)
+        }
+        onFinished: {
+            const d = weAuthorInfoProc.data
+            if (d && d.ok && d.authorSteamId) {
+                wallpapers.cacheWeAuthorEntry(d.authorSteamId, d.wsId || targetWid, d.authorName || "", typeof d.authorCount === "number" ? d.authorCount : -1)
+                if (autoBrowse && wallpapers.opened)
+                    wallpapers.opened.browseWeAuthor(d.authorSteamId, d.authorName || "")
+            }
+            const pend = wallpapers.weAuthorPending
+            wallpapers.weAuthorPending = null
+            if (pend)
+                wallpapers.fetchWeAuthorInfo(pend.sid, pend.wid, pend.autoBrowse)
         }
     }
 
@@ -3532,10 +3673,17 @@ Item {
 
         readonly property var visibleWeWorkshopItems: {
             const hidden = wallpapers.hiddenMap
+            const q = wallpapers.weWsAuthorId !== "" ? wallpapers.weWsQuery.trim().toLowerCase() : ""
             const out = []
             for (const item of wallpapers.weWsItems) {
-                if (!hidden[item.norm])
-                    out.push(item)
+                if (hidden[item.norm])
+                    continue
+                if (q !== "") {
+                    const blob = ((item.title || "") + " " + (item.weType || "") + " " + (item.resolution || "") + " " + (item.tags ? item.tags.join(" ") : "")).toLowerCase()
+                    if (!blob.includes(q))
+                        continue
+                }
+                out.push(item)
             }
             return out
         }
@@ -3876,6 +4024,11 @@ Item {
             return selectedItem.norm !== "" && selectedItem.norm === currentWallpaperNorm
         }
 
+        readonly property var selectedWeAuthor: {
+            void wallpapers.weAuthorRev
+            return wallpapers.lookupWeAuthor(selectedItem)
+        }
+
         onSelectedItemChanged: {
             weColorPickerKey = ""
             if (selectedItem && selectedItem.kind === "wallhaven") {
@@ -3884,6 +4037,12 @@ Item {
             } else {
                 whDetailTimer.stop()
             }
+            if (selectedWeAuthor !== null && selectedWeAuthor.authorCount < 0
+                && (selectedWeAuthor.authorSteamId !== "" || selectedWeAuthor.wsId !== "")) {
+                weAuthorTimer.restart()
+            } else {
+                weAuthorTimer.stop()
+            }
             if (weSettingsOpen) {
                 if (selectedWeProjectPath !== "") {
                     wePropsTimer.restart()
@@ -3891,6 +4050,50 @@ Item {
                     weSettingsOpen = false
                 }
             }
+        }
+
+        function browseWeAuthor(steamId: string, authorName: string) {
+            const sid = String(steamId || "").trim()
+            if (sid === "")
+                return
+            openDropdown = ""
+            fullScreenPreview = false
+            weSettingsOpen = false
+            weColorPickerKey = ""
+            clearMultiSelect()
+            wallpapers.weWsAuthorId = sid
+            if (authorName && authorName !== "")
+                wallpapers.weWsAuthorName = authorName
+            else {
+                const cached = (wallpapers.weAuthorCache || {})["steam:" + sid]
+                wallpapers.weWsAuthorName = cached ? (cached.authorName || "") : ""
+            }
+            wallpapers.weWsQuery = ""
+            if (wallpapers.weWsSort !== "popular" && wallpapers.weWsSort !== "recent" && wallpapers.weWsSort !== "updated" && wallpapers.weWsSort !== "title")
+                wallpapers.weWsSort = "popular"
+            if (activeTab !== "we")
+                activeTab = "we"
+            if (wallpapers.weSubTab !== "workshop")
+                switchWeSubTab("workshop")
+            searchInput.text = ""
+            selectedId = ""
+            wallpapers.fetchWeWorkshop(1, false)
+            wallpapers.showToast(qsTr("Browse all by %1").arg(wallpapers.weWsAuthorName || sid))
+        }
+
+        function clearWeAuthor() {
+            if (wallpapers.weWsAuthorId === "")
+                return
+            openDropdown = ""
+            clearMultiSelect()
+            wallpapers.weWsAuthorId = ""
+            wallpapers.weWsAuthorName = ""
+            wallpapers.weWsQuery = ""
+            if (wallpapers.weWsSort === "title")
+                wallpapers.weWsSort = "trend"
+            searchInput.text = ""
+            selectedId = ""
+            wallpapers.fetchWeWorkshop(1, false)
         }
 
         property bool multiSelectMode: false
@@ -4256,6 +4459,12 @@ Item {
             })
         }
 
+        function refreshSelectedAuthor() {
+            const a = selectedWeAuthor
+            if (a && a.authorCount < 0 && (a.authorSteamId !== "" || a.wsId !== ""))
+                weAuthorTimer.restart()
+        }
+
         function present() {
             fadeOut.stop()
             closing = false
@@ -4266,6 +4475,7 @@ Item {
             keyScope.forceActiveFocus()
             fadeIn.restart()
             outsideClickTimer.restart()
+            refreshSelectedAuthor()
         }
 
         function dismiss() {
@@ -4278,6 +4488,7 @@ Item {
             clearMultiSelect()
             outsideClickTimer.stop()
             whDetailTimer.stop()
+            weAuthorTimer.stop()
             wePropsTimer.stop()
             whSearchDebounce.stop()
             weWsSearchDebounce.stop()
@@ -4349,6 +4560,17 @@ Item {
             onTriggered: {
                 if (window.selectedItem && window.selectedItem.kind === "wallhaven")
                     wallpapers.fetchWallhavenDetail(window.selectedItem.whId)
+            }
+        }
+
+        Timer {
+            id: weAuthorTimer
+
+            interval: 140
+            onTriggered: {
+                const a = window.selectedWeAuthor
+                if (a && a.authorCount < 0 && (a.authorSteamId !== "" || a.wsId !== ""))
+                    wallpapers.fetchWeAuthorInfo(a.authorSteamId, a.wsId, false)
             }
         }
 
@@ -4445,6 +4667,9 @@ Item {
             } else if (activeTab === "hidden") {
                 searchInput.text = hiddenSearch
             }
+            if (selectedWeAuthor !== null && selectedWeAuthor.authorCount < 0
+                && (selectedWeAuthor.authorSteamId !== "" || selectedWeAuthor.wsId !== ""))
+                weAuthorTimer.restart()
             keyScope.forceActiveFocus()
             outsideClickTimer.start()
         }
@@ -4582,7 +4807,8 @@ Item {
                         } else if (window.activeTab === "we") {
                             if (wallpapers.weSubTab === "workshop") {
                                 wallpapers.weWsQuery = ""
-                                wallpapers.fetchWeWorkshop(1, false)
+                                if (wallpapers.weWsAuthorId === "")
+                                    wallpapers.fetchWeWorkshop(1, false)
                             } else {
                                 window.weSearch = ""
                             }
@@ -4591,6 +4817,8 @@ Item {
                         } else if (window.activeTab === "hidden") {
                             window.hiddenSearch = ""
                         }
+                    } else if (window.activeTab === "we" && wallpapers.weSubTab === "workshop" && wallpapers.weWsAuthorId !== "") {
+                        window.clearWeAuthor()
                     } else {
                         window.dismiss()
                     }
@@ -4839,10 +5067,14 @@ Item {
                                             } else if (window.activeTab === "gallery") {
                                                 window.gallerySearch = text
                                             } else if (window.activeTab === "we") {
-                                                if (wallpapers.weSubTab === "workshop")
-                                                    weWsSearchDebounce.restart()
-                                                else
+                                                if (wallpapers.weSubTab === "workshop") {
+                                                    if (wallpapers.weWsAuthorId !== "")
+                                                        wallpapers.weWsQuery = text
+                                                    else
+                                                        weWsSearchDebounce.restart()
+                                                } else {
                                                     window.weSearch = text
+                                                }
                                             } else if (window.activeTab === "favorites") {
                                                 window.favSearch = text
                                             } else if (window.activeTab === "hidden") {
@@ -4858,8 +5090,10 @@ Item {
                                             } else if (window.activeTab === "we" && wallpapers.weSubTab === "workshop") {
                                                 weWsSearchDebounce.stop()
                                                 wallpapers.weWsQuery = text.trim()
-                                                window.selectedId = ""
-                                                wallpapers.fetchWeWorkshop(1, false)
+                                                if (wallpapers.weWsAuthorId === "" || /steamcommunity\.com\/profiles\/\d{17}/i.test(text)) {
+                                                    window.selectedId = ""
+                                                    wallpapers.fetchWeWorkshop(1, false)
+                                                }
                                             }
                                             keyScope.forceActiveFocus()
                                         }
@@ -4874,7 +5108,8 @@ Item {
                                                 } else if (window.activeTab === "we") {
                                                     if (wallpapers.weSubTab === "workshop") {
                                                         wallpapers.weWsQuery = ""
-                                                        wallpapers.fetchWeWorkshop(1, false)
+                                                        if (wallpapers.weWsAuthorId === "")
+                                                            wallpapers.fetchWeWorkshop(1, false)
                                                     } else {
                                                         window.weSearch = ""
                                                     }
@@ -4893,7 +5128,11 @@ Item {
                                             text: window.activeTab === "wallhaven" ? qsTr("Search wallhaven")
                                                 : window.activeTab === "gallery" ? qsTr("Search local folders…")
                                                 : window.activeTab === "we"
-                                                    ? (wallpapers.weSubTab === "workshop" ? qsTr("Search Steam Workshop or paste ID / URL…") : qsTr("Search installed Wallpaper Engine…"))
+                                                    ? (wallpapers.weSubTab === "workshop"
+                                                        ? (wallpapers.weWsAuthorId !== ""
+                                                            ? qsTr("Filter %1's wallpapers…").arg(wallpapers.weWsAuthorName || qsTr("author"))
+                                                            : qsTr("Search Steam Workshop or paste ID / profile URL…"))
+                                                        : qsTr("Search installed Wallpaper Engine…"))
                                                 : window.activeTab === "favorites" ? qsTr("Search all favorites…")
                                                 : qsTr("Search hidden…")
                                             color: wallpapers.settings.tertiaryTextColor
@@ -4925,7 +5164,8 @@ Item {
                                                 } else if (window.activeTab === "we") {
                                                     if (wallpapers.weSubTab === "workshop") {
                                                         wallpapers.weWsQuery = ""
-                                                        wallpapers.fetchWeWorkshop(1, false)
+                                                        if (wallpapers.weWsAuthorId === "")
+                                                            wallpapers.fetchWeWorkshop(1, false)
                                                     } else {
                                                         window.weSearch = ""
                                                     }
@@ -5395,6 +5635,98 @@ Item {
                                                                 : qsTr("✓ Subscribed")
                                                             color: "#86EFAC"
                                                             font: wallpapers.settings.popupMicroFont
+                                                        }
+                                                    }
+
+                                                    // Clickable "Browse all by <author> (N)" pill for Wallpaper Engine Workshop & Installed Workshop items
+                                                    Rectangle {
+                                                        id: weAuthorPill
+
+                                                        readonly property var auth: window.selectedWeAuthor
+                                                        readonly property bool ready: auth !== null && auth.authorSteamId !== ""
+                                                        readonly property bool browsingThis: ready && wallpapers.weWsAuthorId === auth.authorSteamId
+
+                                                        visible: auth !== null && (auth.authorSteamId !== "" || auth.wsId !== "")
+                                                        Layout.preferredHeight: 22
+                                                        Layout.preferredWidth: weAuthRow.implicitWidth + 14
+                                                        radius: 11
+                                                        color: browsingThis
+                                                            ? Qt.alpha(wallpapers.settings.accentColor, 0.24)
+                                                            : weAuthMouse.containsMouse
+                                                                ? Qt.alpha(wallpapers.settings.accentColor, 0.16)
+                                                                : wallpapers.settings.cardColor
+                                                        border.width: 1
+                                                        border.color: (browsingThis || weAuthMouse.containsMouse)
+                                                            ? Qt.alpha(wallpapers.settings.accentColor, 0.55)
+                                                            : wallpapers.settings.cardBorderColor
+
+                                                        Behavior on color {
+                                                            ColorAnimation { duration: 110 }
+                                                        }
+
+                                                        Row {
+                                                            id: weAuthRow
+
+                                                            anchors.centerIn: parent
+                                                            spacing: 5
+
+                                                            Text {
+                                                                anchors.verticalCenter: parent.verticalCenter
+                                                                text: wallpapers.theme.icons.profile
+                                                                color: (weAuthorPill.browsingThis || weAuthMouse.containsMouse)
+                                                                    ? wallpapers.settings.accentColor
+                                                                    : wallpapers.settings.secondaryTextColor
+                                                                font.family: wallpapers.theme.iconFontFamily
+                                                                font.pixelSize: 12 + wallpapers.theme.iconSizeAdjust
+                                                            }
+
+                                                            Text {
+                                                                anchors.verticalCenter: parent.verticalCenter
+                                                                text: {
+                                                                    const a = weAuthorPill.auth
+                                                                    if (!a) return ""
+                                                                    const nm = a.authorName || ""
+                                                                    const cnt = a.authorCount
+                                                                    if (nm !== "" && cnt > 0) return `${nm} · ${wallpapers.formatNumber(cnt)}`
+                                                                    if (nm !== "") return nm
+                                                                    if (cnt > 0) return wallpapers.formatNumber(cnt)
+                                                                    return qsTr("Author…")
+                                                                }
+                                                                color: (weAuthorPill.browsingThis || weAuthMouse.containsMouse)
+                                                                    ? wallpapers.settings.textColor
+                                                                    : wallpapers.settings.secondaryTextColor
+                                                                font.family: wallpapers.settings.popupMicroFont.family
+                                                                font.pixelSize: 11
+                                                                font.weight: 650
+                                                                font.variableAxes: wallpapers.settings.popupMicroFont.variableAxes
+                                                            }
+                                                        }
+
+                                                        MouseArea {
+                                                            id: weAuthMouse
+
+                                                            anchors.fill: parent
+                                                            hoverEnabled: true
+                                                            cursorShape: Qt.PointingHandCursor
+                                                            onClicked: {
+                                                                const a = weAuthorPill.auth
+                                                                if (!a) return
+                                                                if (a.authorSteamId !== "")
+                                                                    window.browseWeAuthor(a.authorSteamId, a.authorName)
+                                                                else if (a.wsId !== "")
+                                                                    wallpapers.fetchWeAuthorInfo("", a.wsId, true)
+                                                            }
+                                                        }
+
+                                                        ToolTip.visible: weAuthMouse.containsMouse
+                                                        ToolTip.delay: 260
+                                                        ToolTip.text: {
+                                                            const a = weAuthorPill.auth
+                                                            if (!a) return ""
+                                                            const nm = a.authorName || qsTr("author")
+                                                            return a.authorCount > 0
+                                                                ? qsTr("Browse all by %1 (%2)").arg(nm).arg(wallpapers.formatNumber(a.authorCount))
+                                                                : qsTr("Browse all by %1").arg(nm)
                                                         }
                                                     }
 
@@ -7683,20 +8015,80 @@ Item {
                                             visible: wallpapers.weSubTab === "workshop"
                                             spacing: 6
 
+                                            // Active "Browse all by <author> (N)" banner
+                                            Rectangle {
+                                                visible: wallpapers.weWsAuthorId !== ""
+                                                Layout.fillWidth: true
+                                                Layout.preferredHeight: 30
+                                                radius: 8
+                                                color: Qt.alpha(wallpapers.settings.accentColor, wallpapers.dark ? 0.16 : 0.12)
+                                                border.width: 1
+                                                border.color: Qt.alpha(wallpapers.settings.accentColor, 0.42)
+
+                                                RowLayout {
+                                                    anchors.fill: parent
+                                                    anchors.leftMargin: 10
+                                                    anchors.rightMargin: 6
+                                                    spacing: 7
+
+                                                    Text {
+                                                        text: wallpapers.theme.icons.profile
+                                                        color: wallpapers.settings.accentColor
+                                                        font.family: wallpapers.theme.iconFontFamily
+                                                        font.pixelSize: 14 + wallpapers.theme.iconSizeAdjust
+                                                    }
+
+                                                    Text {
+                                                        Layout.fillWidth: true
+                                                        elide: Text.ElideRight
+                                                        text: wallpapers.weWsLoading
+                                                            ? qsTr("Loading wallpapers by %1…").arg(wallpapers.weWsAuthorName || wallpapers.weWsAuthorId)
+                                                            : qsTr("Browse all by %1 (%2)").arg(wallpapers.weWsAuthorName || wallpapers.weWsAuthorId).arg(wallpapers.formatNumber(wallpapers.weWsTotal))
+                                                        color: wallpapers.settings.textColor
+                                                        font.family: wallpapers.settings.popupSmallFont.family
+                                                        font.pixelSize: 12
+                                                        font.weight: 700
+                                                        font.variableAxes: wallpapers.settings.popupSmallFont.variableAxes
+                                                    }
+
+                                                    ToolIconButton {
+                                                        btnSize: 24
+                                                        glyph: wallpapers.theme.icons.globe
+                                                        tip: qsTr("Open author's Steam Workshop profile")
+                                                        onTapped: Qt.openUrlExternally(`https://steamcommunity.com/profiles/${wallpapers.weWsAuthorId}/myworkshopfiles/?appid=431960`)
+                                                    }
+
+                                                    ActionPill {
+                                                        implicitHeight: 22
+                                                        subtle: true
+                                                        glyph: wallpapers.theme.icons.close
+                                                        label: qsTr("All Workshop")
+                                                        onTapped: window.clearWeAuthor()
+                                                    }
+                                                }
+                                            }
+
                                             // Row 1: Steam Workshop Sort Tabs
                                             RowLayout {
                                                 Layout.fillWidth: true
                                                 spacing: 3
 
                                                 Repeater {
-                                                    model: [
-                                                        { id: "trend", label: qsTr("Trending") },
-                                                        { id: "popular", label: qsTr("Popular") },
-                                                        { id: "subscribed", label: qsTr("Most Sub") },
-                                                        { id: "recent", label: qsTr("Recent") },
-                                                        { id: "updated", label: qsTr("Updated") },
-                                                        { id: "votes", label: qsTr("Votes") }
-                                                    ]
+                                                    model: wallpapers.weWsAuthorId !== ""
+                                                        ? [
+                                                            { id: "popular", label: qsTr("Popular") },
+                                                            { id: "recent", label: qsTr("Recent") },
+                                                            { id: "updated", label: qsTr("Updated") },
+                                                            { id: "title", label: qsTr("A–Z") }
+                                                        ]
+                                                        : [
+                                                            { id: "trend", label: qsTr("Trending") },
+                                                            { id: "popular", label: qsTr("Popular") },
+                                                            { id: "subscribed", label: qsTr("Most Sub") },
+                                                            { id: "recent", label: qsTr("Recent") },
+                                                            { id: "updated", label: qsTr("Updated") },
+                                                            { id: "votes", label: qsTr("Votes") }
+                                                        ]
 
                                                     delegate: Rectangle {
                                                         id: wsSortBtn
@@ -7741,7 +8133,7 @@ Item {
 
                                                 // Trending timeframe chip (when on Trending)
                                                 Rectangle {
-                                                    visible: wallpapers.weWsSort === "trend"
+                                                    visible: wallpapers.weWsAuthorId === "" && wallpapers.weWsSort === "trend"
                                                     Layout.preferredHeight: 24
                                                     Layout.preferredWidth: wsDaysTxt.implicitWidth + 14
                                                     radius: 6
@@ -10120,8 +10512,11 @@ Item {
                                     if (window.activeTab === "gallery")
                                         return qsTr("Gallery · %1 local wallpapers").arg(window.localGalleryItems.length)
                                     if (window.activeTab === "we") {
-                                        if (wallpapers.weSubTab === "workshop")
+                                        if (wallpapers.weSubTab === "workshop") {
+                                            if (wallpapers.weWsAuthorId !== "")
+                                                return qsTr("Steam Workshop · Author: %1 · %2 wallpapers").arg(wallpapers.weWsAuthorName || wallpapers.weWsAuthorId).arg(wallpapers.formatNumber(wallpapers.weWsTotal))
                                             return qsTr("Steam Workshop · App 431960 · %1 results").arg(wallpapers.formatNumber(wallpapers.weWsTotal))
+                                        }
                                         return wallpapers.weActive
                                             ? qsTr("Wallpaper Engine · Live Now")
                                             : qsTr("Wallpaper Engine · %1 live wallpapers").arg(window.allWeItems.length)
@@ -10334,6 +10729,30 @@ Item {
                                 window.selectedId = ctxMenu.item.id
                                 if (!window.weSettingsOpen)
                                     window.toggleWeSettingsDrawer()
+                            }
+                        }
+
+                        CtxRow {
+                            readonly property var ctxAuthor: wallpapers.lookupWeAuthor(ctxMenu.item)
+                            visible: ctxAuthor !== null && (ctxAuthor.authorSteamId !== "" || ctxAuthor.wsId !== "")
+                            label: {
+                                const a = ctxAuthor
+                                if (!a) return ""
+                                if (a.authorName !== "" && a.authorCount > 0)
+                                    return qsTr("Browse all by %1 (%2)").arg(a.authorName).arg(wallpapers.formatNumber(a.authorCount))
+                                if (a.authorName !== "")
+                                    return qsTr("Browse all by %1").arg(a.authorName)
+                                return qsTr("Browse all by Author")
+                            }
+                            glyph: wallpapers.theme.icons.profile
+                            onChosen: {
+                                const a = ctxAuthor
+                                ctxMenu.close()
+                                if (!a) return
+                                if (a.authorSteamId !== "")
+                                    window.browseWeAuthor(a.authorSteamId, a.authorName)
+                                else if (a.wsId !== "")
+                                    wallpapers.fetchWeAuthorInfo("", a.wsId, true)
                             }
                         }
 

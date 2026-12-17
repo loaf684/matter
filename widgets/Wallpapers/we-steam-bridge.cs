@@ -363,7 +363,22 @@ namespace WeSteamBridge
         private delegate ulong CreateQueryAllUGCRequestPage_Del(IntPtr self, int eQueryType, int eMatchType, uint creatorAppId, uint consumerAppId, uint unPage);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate ulong CreateQueryUserUGCRequest_Del(IntPtr self, uint unAccountID, int eListType, int eMatchingUGCType, int eSortOrder, uint nCreatorAppID, uint nConsumerAppID, uint unPage);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate ulong CreateQueryUGCDetailsRequest_Del(IntPtr self, [In] ulong[] ids, uint count);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        private delegate bool SetReturnTotalOnly_Del(IntPtr self, ulong handle, [MarshalAs(UnmanagedType.I1)] bool bReturnTotalOnly);
+
+        // ISteamFriends
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate IntPtr GetFriendPersonaName_Del(IntPtr self, ulong steamIDFriend);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        private delegate bool RequestUserInformation_Del(IntPtr self, ulong steamIDUser, [MarshalAs(UnmanagedType.I1)] bool bRequireNameOnly);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate ulong SendQueryUGCRequest_Del(IntPtr self, ulong handle);
@@ -520,6 +535,7 @@ namespace WeSteamBridge
         private static IntPtr hDll = IntPtr.Zero;
         private static IntPtr pUGC = IntPtr.Zero;
         private static IntPtr pUtils = IntPtr.Zero;
+        private static IntPtr pFriends = IntPtr.Zero;
         private static int ugcApiVersion = 20;
 
         private static SteamAPI_Shutdown_Del fnShutdown;
@@ -528,7 +544,11 @@ namespace WeSteamBridge
         private static GetAPICallResult_Del fnGetAPICallResult;
         private static GetAPICallFailureReason_Del fnGetAPICallFailureReason;
         private static CreateQueryAllUGCRequestPage_Del fnCreateQueryAll;
+        private static CreateQueryUserUGCRequest_Del fnCreateQueryUser;
         private static CreateQueryUGCDetailsRequest_Del fnCreateQueryDetails;
+        private static SetReturnTotalOnly_Del fnSetReturnTotalOnly;
+        private static GetFriendPersonaName_Del fnGetPersonaName;
+        private static RequestUserInformation_Del fnRequestUserInfo;
         private static SendQueryUGCRequest_Del fnSendQuery;
         private static ReleaseQueryUGCRequest_Del fnReleaseQuery;
         private static GetQueryUGCResult_Del fnGetQueryResult;
@@ -690,12 +710,28 @@ namespace WeSteamBridge
                 return false;
             }
 
+            GetInterface_Del fnGetFriends = null;
+            int[] friendsVersions = new[] { 17, 16, 15 };
+            foreach (int v in friendsVersions)
+            {
+                fnGetFriends = LoadProc<GetInterface_Del>(string.Format("SteamAPI_SteamFriends_v{0:D3}", v), false);
+                if (fnGetFriends != null) break;
+            }
+            if (fnGetFriends != null)
+            {
+                pFriends = fnGetFriends();
+                fnGetPersonaName = LoadProc<GetFriendPersonaName_Del>("SteamAPI_ISteamFriends_GetFriendPersonaName", false);
+                fnRequestUserInfo = LoadProc<RequestUserInformation_Del>("SteamAPI_ISteamFriends_RequestUserInformation", false);
+            }
+
             fnIsAPICallCompleted = LoadProc<IsAPICallCompleted_Del>("SteamAPI_ISteamUtils_IsAPICallCompleted");
             fnGetAPICallResult = LoadProc<GetAPICallResult_Del>("SteamAPI_ISteamUtils_GetAPICallResult");
             fnGetAPICallFailureReason = LoadProc<GetAPICallFailureReason_Del>("SteamAPI_ISteamUtils_GetAPICallFailureReason", false);
 
             fnCreateQueryAll = LoadProc<CreateQueryAllUGCRequestPage_Del>("SteamAPI_ISteamUGC_CreateQueryAllUGCRequestPage");
+            fnCreateQueryUser = LoadProc<CreateQueryUserUGCRequest_Del>("SteamAPI_ISteamUGC_CreateQueryUserUGCRequest", false);
             fnCreateQueryDetails = LoadProc<CreateQueryUGCDetailsRequest_Del>("SteamAPI_ISteamUGC_CreateQueryUGCDetailsRequest");
+            fnSetReturnTotalOnly = LoadProc<SetReturnTotalOnly_Del>("SteamAPI_ISteamUGC_SetReturnTotalOnly", false);
             fnSendQuery = LoadProc<SendQueryUGCRequest_Del>("SteamAPI_ISteamUGC_SendQueryUGCRequest");
             fnReleaseQuery = LoadProc<ReleaseQueryUGCRequest_Del>("SteamAPI_ISteamUGC_ReleaseQueryUGCRequest");
             fnGetQueryResult = LoadProc<GetQueryUGCResult_Del>("SteamAPI_ISteamUGC_GetQueryUGCResult");
@@ -881,21 +917,97 @@ namespace WeSteamBridge
             }
         }
 
+        private static string ReadPersonaName(ulong steamId)
+        {
+            if (steamId == 0 || pFriends == IntPtr.Zero || fnGetPersonaName == null)
+                return "";
+            try
+            {
+                IntPtr ptr = fnGetPersonaName(pFriends, steamId);
+                if (ptr == IntPtr.Zero) return "";
+                string name = ReadUtf8Ptr(ptr, 256).Trim();
+                if (string.IsNullOrEmpty(name) || string.Equals(name, "[unknown]", StringComparison.OrdinalIgnoreCase))
+                    return "";
+                return name;
+            }
+            catch { return ""; }
+        }
+
+        private static Dictionary<ulong, string> ResolveAuthorNames(IEnumerable<ulong> steamIds, int maxWaitMs)
+        {
+            var result = new Dictionary<ulong, string>();
+            if (pFriends == IntPtr.Zero || fnGetPersonaName == null)
+                return result;
+
+            var pending = new List<ulong>();
+            var seen = new HashSet<ulong>();
+            foreach (ulong sid in steamIds)
+            {
+                if (sid == 0 || !seen.Add(sid)) continue;
+                string name = ReadPersonaName(sid);
+                if (!string.IsNullOrEmpty(name))
+                {
+                    result[sid] = name;
+                }
+                else
+                {
+                    if (fnRequestUserInfo != null)
+                        fnRequestUserInfo(pFriends, sid, true);
+                    pending.Add(sid);
+                }
+            }
+
+            if (pending.Count > 0 && maxWaitMs > 0)
+            {
+                int waited = 0;
+                while (pending.Count > 0 && waited < maxWaitMs)
+                {
+                    fnRunCallbacks();
+                    for (int i = pending.Count - 1; i >= 0; i--)
+                    {
+                        ulong sid = pending[i];
+                        string name = ReadPersonaName(sid);
+                        if (!string.IsNullOrEmpty(name))
+                        {
+                            result[sid] = name;
+                            pending.RemoveAt(i);
+                        }
+                    }
+                    if (pending.Count == 0) break;
+                    Thread.Sleep(25);
+                    waited += 25;
+                }
+            }
+            return result;
+        }
+
         private static void AppendQueryResults(StringBuilder sb, ulong handle, uint count)
         {
+            var validIndices = new List<uint>((int)count);
+            var validDetails = new List<SteamUGCDetails_t>((int)count);
+            var ownerIds = new List<ulong>((int)count);
+            for (uint i = 0; i < count; i++)
+            {
+                SteamUGCDetails_t d;
+                if (!fnGetQueryResult(pUGC, handle, i, out d)) continue;
+                if (d.m_eResult != 1 || d.m_bBanned || d.m_nPublishedFileId == 0) continue;
+                validIndices.Add(i);
+                validDetails.Add(d);
+                if (d.m_ulSteamIDOwner != 0) ownerIds.Add(d.m_ulSteamIDOwner);
+            }
+
+            var authorNames = ResolveAuthorNames(ownerIds, 250);
+
             IntPtr urlBuf = Marshal.AllocHGlobal(1024);
             try
             {
                 sb.Append("[");
-                bool first = true;
-                for (uint i = 0; i < count; i++)
+                for (int idx = 0; idx < validDetails.Count; idx++)
                 {
-                    SteamUGCDetails_t d;
-                    if (!fnGetQueryResult(pUGC, handle, i, out d)) continue;
-                    if (d.m_eResult != 1 || d.m_bBanned || d.m_nPublishedFileId == 0) continue;
+                    uint i = validIndices[idx];
+                    SteamUGCDetails_t d = validDetails[idx];
 
-                    if (!first) sb.Append(",");
-                    first = false;
+                    if (idx > 0) sb.Append(",");
 
                     string title = ReadUtf8(d.m_rgchTitle).Trim();
                     string desc = ReadUtf8(d.m_rgchDescription).Trim();
@@ -920,6 +1032,10 @@ namespace WeSteamBridge
                     ulong fileSize = d.m_ulTotalFilesSize > 0
                         ? d.m_ulTotalFilesSize
                         : (d.m_nFileSize > 0 ? (ulong)d.m_nFileSize : 0UL);
+
+                    string authorName;
+                    if (!authorNames.TryGetValue(d.m_ulSteamIDOwner, out authorName))
+                        authorName = "";
 
                     sb.Append("{\"id\":");
                     AppendJsonString(sb, d.m_nPublishedFileId.ToString(CultureInfo.InvariantCulture));
@@ -952,6 +1068,8 @@ namespace WeSteamBridge
                     sb.Append(",\"updated\":").Append(d.m_rtimeUpdated);
                     sb.Append(",\"authorSteamId\":");
                     AppendJsonString(sb, d.m_ulSteamIDOwner.ToString(CultureInfo.InvariantCulture));
+                    sb.Append(",\"authorName\":");
+                    AppendJsonString(sb, authorName);
                     AppendItemStateFields(sb, d.m_nPublishedFileId);
                     sb.Append("}");
                 }
@@ -1033,6 +1151,8 @@ namespace WeSteamBridge
             uint page = 1;
             uint trendDays = 7;
             string searchText = "";
+            ulong authorSteamId = 0;
+            ulong wsIdArg = 0;
             bool matchAny = false;
             bool kickDownload = false;
             List<string> reqTags = new List<string>();
@@ -1050,6 +1170,8 @@ namespace WeSteamBridge
                 else if (a == "--page" && i + 1 < args.Length) uint.TryParse(args[++i], out page);
                 else if (a == "--trend-days" && i + 1 < args.Length) uint.TryParse(args[++i], out trendDays);
                 else if (a == "--q" && i + 1 < args.Length) searchText = args[++i];
+                else if (a == "--author" && i + 1 < args.Length) ulong.TryParse(args[++i].Trim(), out authorSteamId);
+                else if (a == "--ws-id" && i + 1 < args.Length) ulong.TryParse(args[++i].Trim(), out wsIdArg);
                 else if (a == "--req-tag" && i + 1 < args.Length) reqTags.Add(args[++i]);
                 else if (a == "--req-group" && i + 1 < args.Length) reqGroups.Add(args[++i]);
                 else if (a == "--excl-tag" && i + 1 < args.Length) exclTags.Add(args[++i]);
@@ -1109,20 +1231,39 @@ namespace WeSteamBridge
             {
                 if (cmd == "query")
                 {
+                    bool byAuthor = authorSteamId > 0 && fnCreateQueryUser != null;
                     int qType = Q_RANKED_BY_TREND;
-                    if (sort == "popular" || sort == "vote" || sort == "toprated") qType = Q_RANKED_BY_VOTE;
-                    else if (sort == "subscribed" || sort == "subs") qType = Q_RANKED_BY_SUBSCRIPTIONS;
-                    else if (sort == "recent" || sort == "latest" || sort == "newest") qType = Q_RANKED_BY_PUB_DATE;
-                    else if (sort == "updated") qType = Q_RANKED_BY_UPDATED_DATE;
-                    else if (sort == "votes" || sort == "votesup") qType = Q_RANKED_BY_VOTES_UP;
-                    else if (sort == "search" || sort == "relevance") qType = Q_RANKED_BY_TEXT_SEARCH;
-                    else qType = Q_RANKED_BY_TREND;
+                    ulong hQuery = 0;
 
-                    // If user typed search text on default "trend" or "relevance", use text search ranking
-                    if (!string.IsNullOrWhiteSpace(searchText) && (sort == "relevance" || sort == "search"))
-                        qType = Q_RANKED_BY_TEXT_SEARCH;
+                    if (byAuthor)
+                    {
+                        // EUserUGCList_Published = 0; EUserUGCListSortOrder: 0=CreationDesc, 2=TitleAsc, 3=LastUpdatedDesc, 5=VoteScoreDesc
+                        int uSort = 5;
+                        if (sort == "recent" || sort == "latest" || sort == "newest") uSort = 0;
+                        else if (sort == "updated") uSort = 3;
+                        else if (sort == "title") uSort = 2;
+                        uint accountId = (uint)(authorSteamId & 0xFFFFFFFFUL);
+                        if (pFriends != null && fnRequestUserInfo != null)
+                            fnRequestUserInfo(pFriends, authorSteamId, true);
+                        hQuery = fnCreateQueryUser(pUGC, accountId, 0, MATCH_ITEMS_READY, uSort, WE_APP_ID, WE_APP_ID, page);
+                    }
+                    else
+                    {
+                        if (sort == "popular" || sort == "vote" || sort == "toprated") qType = Q_RANKED_BY_VOTE;
+                        else if (sort == "subscribed" || sort == "subs") qType = Q_RANKED_BY_SUBSCRIPTIONS;
+                        else if (sort == "recent" || sort == "latest" || sort == "newest") qType = Q_RANKED_BY_PUB_DATE;
+                        else if (sort == "updated") qType = Q_RANKED_BY_UPDATED_DATE;
+                        else if (sort == "votes" || sort == "votesup") qType = Q_RANKED_BY_VOTES_UP;
+                        else if (sort == "search" || sort == "relevance") qType = Q_RANKED_BY_TEXT_SEARCH;
+                        else qType = Q_RANKED_BY_TREND;
 
-                    ulong hQuery = fnCreateQueryAll(pUGC, qType, MATCH_ITEMS_READY, WE_APP_ID, WE_APP_ID, page);
+                        // If user typed search text on default "trend" or "relevance", use text search ranking
+                        if (!string.IsNullOrWhiteSpace(searchText) && (sort == "relevance" || sort == "search"))
+                            qType = Q_RANKED_BY_TEXT_SEARCH;
+
+                        hQuery = fnCreateQueryAll(pUGC, qType, MATCH_ITEMS_READY, WE_APP_ID, WE_APP_ID, page);
+                    }
+
                     if (hQuery == 0 || hQuery == ulong.MaxValue)
                     {
                         WriteError("Failed to create Steam Workshop query.");
@@ -1131,7 +1272,7 @@ namespace WeSteamBridge
 
                     try
                     {
-                        if (qType == Q_RANKED_BY_TREND && trendDays > 0)
+                        if (!byAuthor && qType == Q_RANKED_BY_TREND && trendDays > 0)
                             fnSetTrendDays(pUGC, hQuery, trendDays);
 
                         if (fnSetLongDesc != null)
@@ -1143,7 +1284,7 @@ namespace WeSteamBridge
                         if (matchAny)
                             fnSetMatchAnyTag(pUGC, hQuery, true);
 
-                        if (!string.IsNullOrWhiteSpace(searchText))
+                        if (!byAuthor && !string.IsNullOrWhiteSpace(searchText))
                         {
                             IntPtr pSearch = AllocUtf8(searchText.Trim());
                             try { fnSetSearchText(pUGC, hQuery, pSearch); }
@@ -1183,12 +1324,26 @@ namespace WeSteamBridge
                             return 0;
                         }
 
+                        string resolvedAuthorName = "";
+                        if (byAuthor)
+                        {
+                            var aNames = ResolveAuthorNames(new[] { authorSteamId }, 300);
+                            aNames.TryGetValue(authorSteamId, out resolvedAuthorName);
+                        }
+
                         var sb = new StringBuilder(32768);
                         sb.Append("{\"ok\":true,\"page\":").Append(page);
                         sb.Append(",\"numReturned\":").Append(cb.m_unNumResultsReturned);
                         sb.Append(",\"totalMatching\":").Append(cb.m_unTotalMatchingResults);
                         bool hasMore = cb.m_unNumResultsReturned > 0 && (page * 50 < cb.m_unTotalMatchingResults);
                         sb.Append(",\"hasMore\":").Append(hasMore ? "true" : "false");
+                        if (byAuthor)
+                        {
+                            sb.Append(",\"authorSteamId\":");
+                            AppendJsonString(sb, authorSteamId.ToString(CultureInfo.InvariantCulture));
+                            sb.Append(",\"authorName\":");
+                            AppendJsonString(sb, resolvedAuthorName ?? "");
+                        }
                         sb.Append(",\"items\":");
                         AppendQueryResults(sb, cb.m_handle, cb.m_unNumResultsReturned);
                         sb.Append("}");
@@ -1198,6 +1353,89 @@ namespace WeSteamBridge
                     {
                         fnReleaseQuery(pUGC, hQuery);
                     }
+                }
+                else if (cmd == "author-info")
+                {
+                    if (wsIdArg == 0 && positional.Count > 0)
+                    {
+                        List<ulong> pids = ParseIds(positional);
+                        if (pids.Count > 0) wsIdArg = pids[0];
+                    }
+
+                    // Step 1: If only Workshop item ID was given (e.g. Installed WE wallpaper), resolve its authorSteamId first
+                    if (authorSteamId == 0 && wsIdArg > 0)
+                    {
+                        ulong hDet = fnCreateQueryDetails(pUGC, new[] { wsIdArg }, 1);
+                        if (hDet != 0 && hDet != ulong.MaxValue)
+                        {
+                            try
+                            {
+                                if (fnSetAllowCached != null) fnSetAllowCached(pUGC, hDet, 120);
+                                ulong hCall = fnSendQuery(pUGC, hDet);
+                                SteamUGCQueryCompleted_t cb;
+                                string callErr;
+                                if (WaitForApiCall(hCall, CB_UGC_QUERY_COMPLETED, 10000, out cb, out callErr) && cb.m_eResult == 1 && cb.m_unNumResultsReturned > 0)
+                                {
+                                    SteamUGCDetails_t det;
+                                    if (fnGetQueryResult(pUGC, cb.m_handle, 0, out det) && det.m_eResult == 1)
+                                        authorSteamId = det.m_ulSteamIDOwner;
+                                }
+                            }
+                            finally
+                            {
+                                fnReleaseQuery(pUGC, hDet);
+                            }
+                        }
+                    }
+
+                    if (authorSteamId == 0)
+                    {
+                        WriteError("Could not resolve author Steam ID.");
+                        return 0;
+                    }
+
+                    // Kick off persona name fetch in parallel with the total-only UserUGC count query
+                    if (pFriends != null && fnRequestUserInfo != null)
+                        fnRequestUserInfo(pFriends, authorSteamId, true);
+
+                    uint authorCount = 0;
+                    if (fnCreateQueryUser != null)
+                    {
+                        uint accountId = (uint)(authorSteamId & 0xFFFFFFFFUL);
+                        ulong hCnt = fnCreateQueryUser(pUGC, accountId, 0, MATCH_ITEMS_READY, 5, WE_APP_ID, WE_APP_ID, 1);
+                        if (hCnt != 0 && hCnt != ulong.MaxValue)
+                        {
+                            try
+                            {
+                                if (fnSetReturnTotalOnly != null) fnSetReturnTotalOnly(pUGC, hCnt, true);
+                                if (fnSetAllowCached != null) fnSetAllowCached(pUGC, hCnt, 120);
+                                ulong hCall = fnSendQuery(pUGC, hCnt);
+                                SteamUGCQueryCompleted_t cb;
+                                string callErr;
+                                if (WaitForApiCall(hCall, CB_UGC_QUERY_COMPLETED, 10000, out cb, out callErr) && cb.m_eResult == 1)
+                                    authorCount = cb.m_unTotalMatchingResults;
+                            }
+                            finally
+                            {
+                                fnReleaseQuery(pUGC, hCnt);
+                            }
+                        }
+                    }
+
+                    var names = ResolveAuthorNames(new[] { authorSteamId }, 400);
+                    string authorName = "";
+                    names.TryGetValue(authorSteamId, out authorName);
+
+                    var sb = new StringBuilder(256);
+                    sb.Append("{\"ok\":true,\"wsId\":");
+                    AppendJsonString(sb, wsIdArg > 0 ? wsIdArg.ToString(CultureInfo.InvariantCulture) : "");
+                    sb.Append(",\"authorSteamId\":");
+                    AppendJsonString(sb, authorSteamId.ToString(CultureInfo.InvariantCulture));
+                    sb.Append(",\"authorName\":");
+                    AppendJsonString(sb, authorName ?? "");
+                    sb.Append(",\"authorCount\":").Append(authorCount);
+                    sb.Append("}");
+                    Console.WriteLine(sb.ToString());
                 }
                 else if (cmd == "details")
                 {
