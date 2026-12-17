@@ -5,7 +5,7 @@
 <h1 align="center">matter</h1>
 
 <p align="center">
-  An Apple-style frosted-glass top bar for Windows built on <a href="https://github.com/amnweb/yasb">YASB 3</a> — with dynamic Material You accents via Matugen, switchable icon packs, macOS Dock taskbar magnification, Control Center, live lyrics, and a Wallpaper Engine–ready wallpaper picker.
+  An Apple-style frosted-glass top bar for Windows built on <a href="https://github.com/amnweb/yasb">YASB 3</a> — with dynamic Material You accents via Matugen, switchable icon packs, macOS Dock taskbar magnification, Control Center, live lyrics, and a full Wallpapers manager with Wallpaper Engine (Installed + Steam Workshop) and Wallhaven integration.
 </p>
 
 ![matter bar](screenshots/bar.png)
@@ -20,13 +20,14 @@
   - Segoe Fluent Icons (ships with Windows).
 - **Optional**:
   - [Matugen](https://github.com/InioX/matugen) (`matugen` on `PATH`) for automatic Material You accent colors extracted from your wallpaper (falls back cleanly to `#5EA0FF` when absent).
-  - [Wallpaper Engine](https://store.steampowered.com/app/431960/Wallpaper_Engine/) for live Scene/Video/Web wallpaper detection, switching, and Matugen syncing in the Wallpapers picker.
+  - [Wallpaper Engine](https://store.steampowered.com/app/431960/Wallpaper_Engine/) + Steam for live Scene/Video/Web wallpapers, built-in Steam Workshop browsing/subscribing, live per-wallpaper & global settings, and Matugen palette syncing.
+  - A personal [Wallhaven](https://wallhaven.cc/settings/account) API key (entered in the Wallpapers **Settings** tab and stored locally outside git) for NSFW/higher-limit Wallhaven browsing.
 
 ## Install
 
 1. Clone this repository (or copy its contents).
 2. Point `YASB_CONFIG_HOME` at this folder, or copy `config.yaml`, `layouts/`, `themes/`, and `widgets/` into your YASB config home.
-3. Add or change wallpaper folders directly inside the Wallpapers picker (`+ Add` or the **Folders & Sources** drawer), or edit the default `folders` list in `widgets/Wallpapers/Wallpapers.qml`.
+3. Open the Wallpapers manager by hovering the right edge of your screen for 1 second or pressing `Ctrl+Alt+W`, then configure local folders, hover delay, transitions, or an optional Wallhaven API key in **Settings** (`⚙`).
 4. *(Optional)* Make sure `matugen` is available on your `PATH` to enable dynamic wallpaper-based accent colors.
 5. Restart YASB.
 
@@ -35,20 +36,23 @@
 ### Left
 
 - **Clock** — bold time and date (`HH:mm  ddd, d MMM`). Left-click opens a calendar popup highlighting Indonesian national holidays (*libur nasional*) and joint leave (*cuti bersama*; 2026–2027 built in, newer years fetched on demand). Right-click opens a countdown timer popup with presets, a custom duration field, and a looping alarm sound.
-- **Wallpapers** — frosted-glass wallpaper gallery (`Ctrl+Alt+W`) with custom folder management (`+ Add` native folder picker and **Folders & Sources** drawer), search, favorites, sorting, compact/comfortable grid density, an inspector preview pane, and `sweep`/`zoom`/`hyperspeed` static transitions. Integrates with **Wallpaper Engine** to detect subscribed Workshop (`431960`), `myprojects`, and optional built-in wallpapers, hide unsubscribed Workshop items automatically, play animated GIF previews, cleanly switch between live and static wallpapers, and trigger **Matugen** retheming from both static and live wallpapers.
-- **Lyrics** — shows the live synced lyric line of the current track on the bar (sourced from LRCLIB, with lyrics.ovh fallback), hidden when nothing is playing. Click for a frosted-glass popup with a Now Playing card (rounded album art + Previous / Play-Pause / Next controls), **Original / Romanized / Translated** switcher, smooth auto-scrolling & mouse-wheel scrollable lyrics with a floating **Sync** pill, and a seekable progress bar.
+- **Wallpapers** *(hidden from bar; opens via 1s right-edge screen hover or `Ctrl+Alt+W`)* — centered frosted-glass wallpaper manager featuring an uncropped true-size hero preview (`Space` fullscreen lightbox), a 5-column virtualized grid with persistent per-tab scroll memory and smooth infinite scroll, **multi-select & batch actions** (`✓ Select`, hover checkboxes, `Ctrl+Click`, `Shift+Click`, `Ctrl+A` for bulk Favorite, Save, Subscribe/Unsubscribe, Hide/Restore), and `sweep`/`zoom`/`hyperspeed` static transitions:
+  - **Wallpaper Engine** (*Installed* & *Steam Workshop*): browse, search, filter, subscribe/unsubscribe on Steam Workshop with live download progress; control playback/audio; tweak per-wallpaper live settings (with persisted local overrides) and global Wallpaper Engine settings; auto-hide unsubscribed Workshop items; and retheme **Matugen** from live wallpapers.
+  - **Wallhaven**: complete sorting/filtering (`Relevance`, `Toplist` + range, `Hot`, `Latest`, `Random`, `Views`, `Favs`, categories, purity, `At least`/`Exact` resolution, wide/ultrawide/portrait/square ratios, 29-color swatch picker, AI Art filter), highlighted **Artist / Model / Character** tags with direct `id:<tagId>` click-to-search, permanent **Save** to Gallery, and an auto-cleaned temporary cache (keeps only the active applied file so disk usage never bloats).
+  - **Gallery**, **Favorites**, **Hidden**, and **Settings** (`⚙`): local folder library (`+ Add Folder`, `Default`/`A–Z`/`Newest` sorting), unified Favorites deduplicated canonically across Wallhaven, Gallery, and Wallpaper Engine, non-destructive Hide/Restore, and Matugen/transition/hover settings.
+- **Lyrics** — shows the live synced lyric line of the current track on the bar (sourced from LRCLIB, with lyrics.ovh fallback), hidden when nothing is playing. Click for a frosted-glass popup with a Now Playing card (rounded album art + Previous / Play-Pause / Next controls), **Original / Romanized / Translated** switcher (auto-translates on track switch), wall-clock synced auto-scrolling with a floating **Sync** pill, and a seekable progress bar.
 
 ### Center
 
-- **Taskbar** — pinned and open apps with macOS Dock-style hover magnification, live window previews with desktop peek, app grouping with window-count badges, and dynamic-accent active indicators. Drag icons horizontally to reorder (persisted by YASB). Left-click activates, middle-click launches a new instance, and right-click opens the app context menu (including *End task*).
+- **Taskbar** — pinned and open apps (`21px` icons) with macOS Dock-style hover magnification, live window previews with desktop peek, app grouping with window-count badges, and dynamic-accent active indicators. Drag icons horizontally to reorder (persisted by YASB). Left-click activates, middle-click launches a new instance, and right-click opens the app context menu (including *End task*).
 
 ### Right
 
 - **Systray** — YASB's system tray with a full-size bar chevron and crisp `16×16` app tray icons.
-- **Bluetooth** — uniform monochrome bar icon (matching neighboring bar icons across off, on, and connected states) with a live-polled paired/nearby devices popup, battery percentages, and quick connect/disconnect controls.
+- **Bluetooth** — uniform monochrome bar icon (matching neighboring bar icons across off, on, and connected states) with an on-demand WinRT devices popup (scans only while open to keep idle CPU under 0.5%), battery percentages, and quick connect/disconnect controls.
 - **Network** — YASB's Network widget with unified theme icons and frosted-glass popup.
-- **ControlPanel** (*Control Center*) — quick-settings popup featuring display brightness, a persistent driver-level gamma dimmer, Windows Night Light toggle & warmth strength slider, master output volume with an **output device picker** and **per-app volume mixer**, microphone volume with an **input device picker**, Windows power mode selector, and battery status.
-- **BatteryIcon** — compact horizontal battery capsule with the charge percentage inside the body, a charging bolt, low-battery warning color, and a details popup with screen/sleep timeout presets.
+- **ControlPanel** (*Control Center*) — quick-settings popup featuring live display brightness, a persistent driver-level gamma dimmer, Windows Night Light toggle & warmth strength slider, master output volume with an **output device picker** and **real-time per-app volume mixer**, microphone volume with an **input device picker**, Windows power mode selector, and battery status.
+- **BatteryIcon** — compact horizontal battery capsule with a centered charge percentage inside the body, an external right-side pulsing charging bolt, low-battery warning color, and a details popup with screen/sleep timeout presets.
 - **Notifications** — YASB's notifications widget with unified frosted-glass styling and unread indicator.
 
 The repo also includes a **Volume** widget (YASB core, settings only) not placed on the default bar — Control Center handles audio instead.
@@ -64,7 +68,8 @@ The repo also includes a **Volume** widget (YASB core, settings only) not placed
 Helper PowerShell scripts are launched silently via `wscript` `.vbs` wrappers (or hidden processes) so no console window flashes:
 
 - `themes/matugen.ps1` (+ `matugen.vbs`) — runs `matugen` on static or active Wallpaper Engine preview images and writes `themes/matugen-colors.json` atomically.
-- `widgets/Wallpapers/wallpaper-engine.ps1` — discovers Wallpaper Engine installs and active Steam Workshop subscriptions, switches/stops live wallpapers cleanly, and resolves preview thumbnails for Matugen.
+- `widgets/Wallpapers/wallpaper-engine.ps1` — discovers Wallpaper Engine installs and active Steam Workshop subscriptions, reads/applies per-wallpaper & global settings, switches/stops live wallpapers cleanly, and resolves preview thumbnails for Matugen.
+- `widgets/Wallpapers/we-steam-bridge.cs` — native x64 C# bridge (auto-compiled on first run to `%LOCALAPPDATA%\YASB\data\Wallpapers\we-steam-bridge.exe`) handling fast Steam Workshop queries, subscribe/unsubscribe/download progress, Wallpaper Engine CLI control, and DPI-aware outside-click dismissal.
 - `widgets/ControlPanel/gamma.ps1` (+ `gamma.vbs`) — persistent software gamma ramp dimmer.
 - `widgets/ControlPanel/nightlight.ps1` (+ `nightlight-backup.reg`) — Windows Night Light toggle and color temperature control.
 - `widgets/Clock/timer-ring.ps1` (+ `timer-ring.vbs`) — looping alarm sound for the countdown timer (`Alarm02.wav`).
@@ -82,7 +87,7 @@ themes/
   matugen.ps1/.vbs       dynamic Material You palette sync
 widgets/
   BatteryIcon/           compact battery capsule with in-body percentage & timeout popup
-  Bluetooth/             Bluetooth popup with live device status
+  Bluetooth/             monochrome Bluetooth bar icon + on-demand WinRT devices popup
   Clock/                 clock, calendar, Indonesian holidays, countdown timer (+ alarm scripts)
   ControlPanel/          Control Center (display, dimmer, night light, output/mic/app audio, power)
   Lyrics/                live synced lyric line + Original/Romanized/Translated popup
@@ -91,7 +96,7 @@ widgets/
   Systray/               core Systray widget, custom settings
   Taskbar/               magnifying taskbar (+ live previews), drag-to-rearrange
   Volume/                core Volume widget, custom settings (not on the bar)
-  Wallpapers/            wallpaper gallery picker + Wallpaper Engine helper script
+  Wallpapers/            Wallpapers manager (Wallpaper Engine + Workshop, Wallhaven, Gallery, Favorites)
 screenshots/
   bar.png                screenshot of the bar
 ```
@@ -99,5 +104,5 @@ screenshots/
 ## Notes
 
 - Taskbar pinned order is stored by YASB at `%LOCALAPPDATA%\YASB\services\taskbar\pins.json` (not part of this repo).
-- Wallpaper favorites, custom folders, and Control Center dimmer state persist in YASB's widget data directory.
+- Wallpapers local state — Wallhaven API key (`wallhaven.json`), deduplicated favorites, custom folders, hidden list, per-wallpaper Wallpaper Engine overrides, auto-pruned Wallhaven cache, and the compiled `we-steam-bridge.exe` — lives strictly under `%LOCALAPPDATA%\YASB\data\Wallpapers\` (outside git).
 - `yasb.log` and `themes/matugen-colors.json*` are gitignored.

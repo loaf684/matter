@@ -184,22 +184,12 @@ Item {
     Component.onDestruction: popup.hide()
     Component.onCompleted: monitor.refresh()
 
-    // The WinRT watchers miss some connect/disconnect changes of already
-    // paired devices, which left the bar icon stuck on the old state.
-    // Poll while the popup is shut so off/on/connected stays truthful.
-    Timer {
-        interval: 5000
-        running: !popup.visible
-        repeat: true
-        onTriggered: monitor.refresh()
-    }
-
     BluetoothMonitor {
         id: monitor
 
-        // Always watching (the original only watched with the popup open),
-        // so the device lists behind the popup are fresh the moment it opens
-        watching: true
+        // Only run WinRT device watchers while the popup is open (matches built-in YASB
+        // and prevents continuous Windows.Devices.Enumeration / cfgmgr32 CPU spikes)
+        watching: popup.visible
     }
 
     Connections {

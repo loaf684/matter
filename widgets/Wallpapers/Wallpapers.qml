@@ -93,13 +93,15 @@ Item {
 
     readonly property bool dark: theme.dark
 
-    // Held so GC never destroys the open window or edge trigger
+    // Held so GC never destroys the open window or edge trigger (reused on reopen for instant exact scroll & zero thumbnail flicker)
     property Gallery opened: null
+    readonly property bool galleryVisible: opened !== null && opened.visible && !opened.closing
     property EdgeTrigger edgeTrigger: null
 
     // Persisted local state (favorites across all sources, folders, hidden, styles, Wallhaven settings)
     property var favoriteMap: ({})
     property var favoriteWhMap: ({})
+    property var favoriteCanonMap: ({})
     property var addedFolders: []
     property var removedFolders: []
     property bool includeWeDefaults: false
@@ -226,8 +228,19 @@ Item {
     })
     property bool weSavingGlobal: false
 
-    // Remember last active tab across openings
+    // Remember last active tab, filters, scroll position & selection across openings
     property string lastTab: "we"
+    property string lastGalleryFilter: "__all__"
+    property string lastWeTypeFilter: "all"
+    property string lastFavSourceFilter: "all"
+    property var tabScrollY: ({})
+    property var tabSelectedId: ({})
+
+    signal resetTabScrollRequested(string tabKey)
+
+    function tabStateKey(tab: string, weSub: string): string {
+        return tab === "we" ? ("we:" + (weSub || "installed")) : String(tab || "we")
+    }
 
     readonly property DataFolder dataStore: DataFolder {}
     readonly property string favoritesPath: dataStore.file("favorites.json")
@@ -492,13 +505,123 @@ Item {
 
     // ── Persistence: Favorites, Folders, Hidden, Wallhaven Config ──
 
+    function canonicalFavKeyFromId(rawId: string): string {
+        const s = String(rawId || "").trim()
+        if (s === "")
+            return ""
+        const low = s.toLowerCase()
+        if (low.startsWith("wh:") || low.startsWith("wews:"))
+            return low
+        const mWh = s.match(/(?:^|[\\\/])wallhaven-([a-z0-9]{6})\.[a-z0-9]+$/i)
+        if (mWh)
+            return "wh:" + mWh[1].toLowerCase()
+        const mWs = s.match(/[\\\/]431960[\\\/](\d{6,})[\\\/]project\.json$/i)
+        if (mWs)
+            return "wews:" + mWs[1]
+        return normalizePath(s)
+    }
+
+    function canonicalFavKeyForItem(item: var): string {
+        if (!item)
+            return ""
+        if (item.kind === "we_workshop" && (item.wsId || "") !== "")
+            return "wews:" + String(item.wsId).trim().toLowerCase()
+        if (item.kind === "we" && (item.workshopId || "") !== "")
+            return "wews:" + String(item.workshopId).trim().toLowerCase()
+        if (item.kind === "wallhaven" && (item.whId || "") !== "")
+            return "wh:" + String(item.whId).trim().toLowerCase()
+        return canonicalFavKeyFromId(item.id || item.path || "")
+    }
+
+    function buildFavoriteCanonMap(map: var): var {
+        const canon = {}
+        for (const k in map) {
+            if (!map[k])
+                continue
+            canon[k] = true
+            const c = canonicalFavKeyFromId(k)
+            if (c !== "")
+                canon[c] = true
+        }
+        return canon
+    }
+
+    function buildFavSnapshot(item: var, key: string): var {
+        if (!item)
+            return null
+        if (item.kind === "wallhaven") {
+            return {
+                kind: "wallhaven",
+                id: item.id,
+                whId: item.whId || "",
+                norm: key,
+                title: item.title || item.resolution || item.whId || "",
+                resolution: item.resolution || "",
+                rawResolution: item.rawResolution || "",
+                path: item.path || item.fullUrl || "",
+                fullUrl: item.fullUrl || item.path || "",
+                thumbUrl: item.thumbUrl || "",
+                url: item.url || "",
+                category: item.category || "General",
+                purity: item.purity || "sfw",
+                fileType: item.fileType || "image/jpeg",
+                fileSize: item.fileSize || 0,
+                favorites: item.favorites || 0,
+                views: item.views || 0,
+                createdAt: item.createdAt || "",
+                colors: toJsArray(item.colors),
+                previewIsGif: false
+            }
+        }
+        if (item.kind === "we_workshop") {
+            return {
+                kind: "we_workshop",
+                id: item.id,
+                wsId: item.wsId || "",
+                norm: key,
+                title: item.title || "Workshop Wallpaper",
+                description: item.description || "",
+                resolution: item.resolution || "",
+                path: item.fullUrl || item.previewUrl || "",
+                fullUrl: item.fullUrl || item.previewUrl || "",
+                thumbUrl: item.thumbUrl || item.previewUrl || "",
+                url: item.url || ("https://steamcommunity.com/sharedfiles/filedetails/?id=" + (item.wsId || "")),
+                weType: item.weType || "scene",
+                rating: item.rating || "Everyone",
+                fileSize: item.fileSize || 0,
+                subscriptions: item.subscriptions || 0,
+                favorites: item.favorites || 0,
+                votesUp: item.votesUp || 0,
+                votesDown: item.votesDown || 0,
+                score: item.score || 0,
+                tags: toJsArray(item.tags),
+                folder: "Wallpaper Engine Workshop",
+                previewIsGif: false
+            }
+        }
+        return null
+    }
+
     function isFavorite(id: string): bool {
         if (!id)
             return false
         const raw = String(id).toLowerCase()
-        if (favoriteMap[raw])
+        if (favoriteMap[raw] || favoriteCanonMap[raw])
             return true
-        return !!favoriteMap[normalizePath(id)]
+        const norm = normalizePath(id)
+        if (favoriteMap[norm] || favoriteCanonMap[norm])
+            return true
+        const canon = canonicalFavKeyFromId(id)
+        return canon !== "" && !!favoriteCanonMap[canon]
+    }
+
+    function isFavoriteItem(item: var): bool {
+        if (!item)
+            return false
+        if (item.id && isFavorite(item.id))
+            return true
+        const canon = canonicalFavKeyForItem(item)
+        return canon !== "" && !!favoriteCanonMap[canon]
     }
 
     function loadFavorites() {
@@ -509,31 +632,66 @@ Item {
             const parsed = JSON.parse(raw)
             const map = {}
             const whMap = {}
+            const canonOwner = {}
+            let hadDupes = false
+
+            const claim = (key, snap) => {
+                if (!key)
+                    return
+                const canon = canonicalFavKeyFromId(key)
+                if (canon !== "" && canonOwner[canon] && canonOwner[canon] !== key) {
+                    const prevKey = canonOwner[canon]
+                    // Prefer wh:/wews: snapshot key over local path duplicate so unsubscribing/unsaving preserves the favorite
+                    const newIsSnap = !!snap || key.startsWith("wh:") || key.startsWith("wews:")
+                    const prevIsSnap = !!whMap[prevKey] || prevKey.startsWith("wh:") || prevKey.startsWith("wews:")
+                    hadDupes = true
+                    if (newIsSnap && !prevIsSnap) {
+                        delete map[prevKey]
+                        delete whMap[prevKey]
+                        map[key] = true
+                        if (snap)
+                            whMap[key] = snap
+                        canonOwner[canon] = key
+                    }
+                    return
+                }
+                map[key] = true
+                if (snap)
+                    whMap[key] = snap
+                if (canon !== "")
+                    canonOwner[canon] = key
+            }
+
             if (Array.isArray(parsed)) {
                 for (const entry of parsed) {
                     if (typeof entry === "string" && entry !== "")
-                        map[normalizePath(entry)] = true
+                        claim(normalizePath(entry), null)
                 }
             } else if (parsed && typeof parsed === "object") {
-                if (Array.isArray(parsed.ids)) {
-                    for (const entry of parsed.ids) {
-                        if (typeof entry === "string" && entry !== "")
-                            map[(entry.startsWith("wh:") || entry.startsWith("wews:")) ? entry.toLowerCase() : normalizePath(entry)] = true
-                    }
-                }
+                // Load snapshots first so canonical remote entries win over path duplicates
                 if (parsed.whSnapshots && typeof parsed.whSnapshots === "object") {
                     for (const k in parsed.whSnapshots) {
                         const s = parsed.whSnapshots[k]
-                        if (s && s.id) {
-                            const key = String(k).toLowerCase()
-                            whMap[key] = s
-                            map[key] = true
+                        if (s && s.id)
+                            claim(String(k).toLowerCase(), s)
+                    }
+                }
+                if (Array.isArray(parsed.ids)) {
+                    for (const entry of parsed.ids) {
+                        if (typeof entry === "string" && entry !== "") {
+                            const key = (entry.startsWith("wh:") || entry.startsWith("wews:"))
+                                ? entry.toLowerCase()
+                                : normalizePath(entry)
+                            claim(key, null)
                         }
                     }
                 }
             }
             favoriteMap = map
             favoriteWhMap = whMap
+            favoriteCanonMap = buildFavoriteCanonMap(map)
+            if (hadDupes)
+                saveFavorites()
         } catch (e) {}
     }
 
@@ -544,6 +702,24 @@ Item {
         }))
     }
 
+    function removeFavoriteKeysByCanon(nextMap: var, nextWh: var, key: string, canon: string): bool {
+        let removed = false
+        for (const k of Object.keys(nextMap)) {
+            if (k === key || (canon !== "" && canonicalFavKeyFromId(k) === canon)) {
+                delete nextMap[k]
+                delete nextWh[k]
+                removed = true
+            }
+        }
+        for (const k of Object.keys(nextWh)) {
+            if (k === key || (canon !== "" && canonicalFavKeyFromId(k) === canon)) {
+                delete nextWh[k]
+                removed = true
+            }
+        }
+        return removed
+    }
+
     function toggleFavoriteItem(item: var) {
         if (!item || !item.id)
             return
@@ -552,67 +728,23 @@ Item {
         const key = (isWh || isWeWs) ? String(item.id).toLowerCase() : normalizePath(item.id)
         if (key === "")
             return
+        const canon = canonicalFavKeyForItem(item)
         const nextMap = Object.assign({}, favoriteMap)
         const nextWh = Object.assign({}, favoriteWhMap)
-        if (nextMap[key]) {
-            delete nextMap[key]
-            delete nextWh[key]
+        if (isFavoriteItem(item)) {
+            removeFavoriteKeysByCanon(nextMap, nextWh, key, canon)
             showToast(qsTr("Removed from Favorites"))
         } else {
+            removeFavoriteKeysByCanon(nextMap, nextWh, key, canon)
             nextMap[key] = true
-            if (isWh) {
-                nextWh[key] = {
-                    kind: "wallhaven",
-                    id: item.id,
-                    whId: item.whId || "",
-                    norm: key,
-                    title: item.title || item.resolution || item.whId || "",
-                    resolution: item.resolution || "",
-                    rawResolution: item.rawResolution || "",
-                    path: item.path || item.fullUrl || "",
-                    fullUrl: item.fullUrl || item.path || "",
-                    thumbUrl: item.thumbUrl || "",
-                    url: item.url || "",
-                    category: item.category || "General",
-                    purity: item.purity || "sfw",
-                    fileType: item.fileType || "image/jpeg",
-                    fileSize: item.fileSize || 0,
-                    favorites: item.favorites || 0,
-                    views: item.views || 0,
-                    createdAt: item.createdAt || "",
-                    colors: toJsArray(item.colors),
-                    previewIsGif: false
-                }
-            } else if (isWeWs) {
-                nextWh[key] = {
-                    kind: "we_workshop",
-                    id: item.id,
-                    wsId: item.wsId || "",
-                    norm: key,
-                    title: item.title || "Workshop Wallpaper",
-                    description: item.description || "",
-                    resolution: item.resolution || "",
-                    path: item.fullUrl || item.previewUrl || "",
-                    fullUrl: item.fullUrl || item.previewUrl || "",
-                    thumbUrl: item.thumbUrl || item.previewUrl || "",
-                    url: item.url || ("https://steamcommunity.com/sharedfiles/filedetails/?id=" + (item.wsId || "")),
-                    weType: item.weType || "scene",
-                    rating: item.rating || "Everyone",
-                    fileSize: item.fileSize || 0,
-                    subscriptions: item.subscriptions || 0,
-                    favorites: item.favorites || 0,
-                    votesUp: item.votesUp || 0,
-                    votesDown: item.votesDown || 0,
-                    score: item.score || 0,
-                    tags: toJsArray(item.tags),
-                    folder: "Wallpaper Engine Workshop",
-                    previewIsGif: false
-                }
-            }
+            const snap = buildFavSnapshot(item, key)
+            if (snap)
+                nextWh[key] = snap
             showToast(qsTr("Added to Favorites"))
         }
         favoriteMap = nextMap
         favoriteWhMap = nextWh
+        favoriteCanonMap = buildFavoriteCanonMap(nextMap)
         saveFavorites()
     }
 
@@ -621,6 +753,7 @@ Item {
             return
         const nextMap = Object.assign({}, favoriteMap)
         const nextWh = Object.assign({}, favoriteWhMap)
+        const nextCanon = buildFavoriteCanonMap(nextMap)
         let changed = 0
         for (let i = 0; i < items.length; i++) {
             const item = items[i]
@@ -631,67 +764,38 @@ Item {
             const key = (isWh || isWeWs) ? String(item.id).toLowerCase() : normalizePath(item.id)
             if (key === "")
                 continue
+            const canon = canonicalFavKeyForItem(item)
             if (addFlag) {
-                if (!nextMap[key])
+                const already = !!nextMap[key] || (canon !== "" && !!nextCanon[canon])
+                if (!already) {
                     changed++
-                nextMap[key] = true
-                if (isWh) {
-                    nextWh[key] = {
-                        kind: "wallhaven",
-                        id: item.id,
-                        whId: item.whId || "",
-                        norm: key,
-                        title: item.title || item.resolution || item.whId || "",
-                        resolution: item.resolution || "",
-                        rawResolution: item.rawResolution || "",
-                        path: item.path || item.fullUrl || "",
-                        fullUrl: item.fullUrl || item.path || "",
-                        thumbUrl: item.thumbUrl || "",
-                        url: item.url || "",
-                        category: item.category || "General",
-                        purity: item.purity || "sfw",
-                        fileType: item.fileType || "image/jpeg",
-                        fileSize: item.fileSize || 0,
-                        favorites: item.favorites || 0,
-                        views: item.views || 0,
-                        createdAt: item.createdAt || "",
-                        colors: toJsArray(item.colors),
-                        previewIsGif: false
-                    }
-                } else if (isWeWs) {
-                    nextWh[key] = {
-                        kind: "we_workshop",
-                        id: item.id,
-                        wsId: item.wsId || "",
-                        norm: key,
-                        title: item.title || "Workshop Wallpaper",
-                        description: item.description || "",
-                        resolution: item.resolution || "",
-                        path: item.fullUrl || item.previewUrl || "",
-                        fullUrl: item.fullUrl || item.previewUrl || "",
-                        thumbUrl: item.thumbUrl || item.previewUrl || "",
-                        url: item.url || ("https://steamcommunity.com/sharedfiles/filedetails/?id=" + (item.wsId || "")),
-                        weType: item.weType || "scene",
-                        rating: item.rating || "Everyone",
-                        fileSize: item.fileSize || 0,
-                        subscriptions: item.subscriptions || 0,
-                        favorites: item.favorites || 0,
-                        votesUp: item.votesUp || 0,
-                        votesDown: item.votesDown || 0,
-                        score: item.score || 0,
-                        tags: toJsArray(item.tags),
-                        folder: "Wallpaper Engine Workshop",
-                        previewIsGif: false
-                    }
+                    nextMap[key] = true
+                    nextCanon[key] = true
+                    if (canon !== "")
+                        nextCanon[canon] = true
+                    const snap = buildFavSnapshot(item, key)
+                    if (snap)
+                        nextWh[key] = snap
+                } else if ((isWh || isWeWs) && !nextWh[key]) {
+                    // Upgrade local-only alias cleanly to snapshot entry without duplicating
+                    removeFavoriteKeysByCanon(nextMap, nextWh, key, canon)
+                    nextMap[key] = true
+                    const snap = buildFavSnapshot(item, key)
+                    if (snap)
+                        nextWh[key] = snap
                 }
-            } else if (nextMap[key]) {
-                delete nextMap[key]
-                delete nextWh[key]
-                changed++
+            } else {
+                if (removeFavoriteKeysByCanon(nextMap, nextWh, key, canon)) {
+                    delete nextCanon[key]
+                    if (canon !== "")
+                        delete nextCanon[canon]
+                    changed++
+                }
             }
         }
         favoriteMap = nextMap
         favoriteWhMap = nextWh
+        favoriteCanonMap = buildFavoriteCanonMap(nextMap)
         saveFavorites()
         showToast(addFlag
             ? qsTr("Added %1 wallpapers to Favorites").arg(changed || items.length)
@@ -1134,6 +1238,9 @@ Item {
         whError = ""
         if (!append) {
             whSeed = ""
+            tabScrollY["wallhaven"] = 0
+            tabSelectedId["wallhaven"] = ""
+            resetTabScrollRequested("wallhaven")
         }
         const params = []
         if (whApiKey !== "")
@@ -1449,7 +1556,7 @@ Item {
                 const normCache = normalizePath(whCacheDir) + "\\"
                 pruneWallhavenCache(normFile.startsWith(normCache) ? filePath : "")
             }
-            if (opened)
+            if (galleryVisible)
                 opened.dismiss()
         }
         return ok
@@ -1701,6 +1808,11 @@ Item {
         const reqId = ++weWsReqId
         weWsLoading = true
         weWsError = ""
+        if (!append) {
+            tabScrollY["we:workshop"] = 0
+            tabSelectedId["we:workshop"] = ""
+            resetTabScrollRequested("we:workshop")
+        }
 
         const qTrim = String(weWsQuery || "").trim()
         // Direct Steam Workshop URL or numeric Workshop ID jump
@@ -2081,7 +2193,7 @@ Item {
     }
 
     function openGallery() {
-        if (opened)
+        if (galleryVisible)
             return
         library.refresh()
         scanWallpaperEngine()
@@ -2091,19 +2203,26 @@ Item {
         const screen = wallpapers.Screen
         const w = Math.round(Math.min(settings.pickerWidth, Math.max(1060, screen.width - 48)))
         const h = Math.round(Math.min(settings.pickerHeight, Math.max(660, screen.height - 56)))
+        const rect = Qt.rect(
+            screen.virtualX + Math.round((screen.width - w) / 2),
+            screen.virtualY + 32 + Math.max(10, Math.round((screen.height - 32 - h) / 2)),
+            w,
+            h
+        )
+        if (opened) {
+            opened.screenName = screen.name
+            opened.area = rect
+            opened.present()
+            return
+        }
         opened = gallery.createObject(null, {
             screenName: screen.name,
-            area: Qt.rect(
-                screen.virtualX + Math.round((screen.width - w) / 2),
-                screen.virtualY + 32 + Math.max(10, Math.round((screen.height - 32 - h) / 2)),
-                w,
-                h
-            )
+            area: rect
         }) as Gallery
     }
 
     function toggleGallery() {
-        if (opened) {
+        if (galleryVisible) {
             opened.dismiss()
             return
         }
@@ -2151,7 +2270,7 @@ Item {
 
         interval: 4000
         repeat: true
-        running: wallpapers.opened !== null && wallpapers.weInstalled && wallpapers.weConfigPath !== ""
+        running: wallpapers.galleryVisible && wallpapers.weInstalled && wallpapers.weConfigPath !== ""
         onTriggered: wallpapers.checkExternalWeChange()
     }
 
@@ -2280,7 +2399,7 @@ Item {
             }
             wallpapers.lastSeenWeSubSig = wallpapers.readWeSubscriptionSig()
             // If user opened Workshop sub-tab before bridge finished compiling, trigger fetch now
-            if (wallpapers.weSubTab === "workshop" && wallpapers.weWsItems.length === 0 && !wallpapers.weWsLoading && wallpapers.weSteamBridgePath !== "" && wallpapers.opened)
+            if (wallpapers.weSubTab === "workshop" && wallpapers.weWsItems.length === 0 && !wallpapers.weWsLoading && wallpapers.weSteamBridgePath !== "" && wallpapers.galleryVisible)
                 wallpapers.fetchWeWorkshop(1, false)
         }
     }
@@ -2744,7 +2863,7 @@ Item {
         width: 8
         height: Math.max(200, targetScreen.height - 96)
         visible: wallpapers.hoverDelayMs > 0
-            && !wallpapers.opened
+            && !wallpapers.galleryVisible
             && (wallpapers.Window.window?.visible ?? true)
 
         onVisibleChanged: {
@@ -3152,11 +3271,11 @@ Item {
         property string activeTab: wallpapers.lastTab
         property string prevBrowseTab: wallpapers.lastTab !== "styles" ? wallpapers.lastTab : "we"
         // Gallery (Local Folders) filter: "__all__" or "folder:<normalizedRoot>"
-        property string galleryFilter: "__all__"
+        property string galleryFilter: wallpapers.lastGalleryFilter
         // Wallpaper Engine type filter: "all", "scene", "video", "web"
-        property string weTypeFilter: "all"
+        property string weTypeFilter: wallpapers.lastWeTypeFilter
         // Favorites source filter: "all", "wallhaven", "static", "we"
-        property string favSourceFilter: "all"
+        property string favSourceFilter: wallpapers.lastFavSourceFilter
         property string gallerySearch: ""
         property string weSearch: ""
         property string hiddenSearch: ""
@@ -3172,6 +3291,36 @@ Item {
         property bool userSelected: false
         property int currentRev: 0
         property int screenCount: library.screenCount()
+        // Persistent scroll & incremental GridView ListModel state (prevents scroll jump on load more / close-reopen)
+        property string lastTabKey: wallpapers.tabStateKey(activeTab, wallpapers.weSubTab)
+        property bool restoringScroll: false
+        property real pendingRestoreScrollY: -1
+        property int activeItemsRev: 0
+        readonly property var emptyItemStub: ({
+            kind: "", id: "", norm: "", title: "", path: "", previewPath: "",
+            thumbUrl: "", fullUrl: "", wsId: "", whId: "", weType: "", weSource: "",
+            workshopId: "", previewIsGif: false
+        })
+
+        onGalleryFilterChanged: {
+            wallpapers.lastGalleryFilter = galleryFilter
+            if (shown && activeTab === "gallery")
+                resetCurrentTabScroll()
+        }
+        onWeTypeFilterChanged: {
+            wallpapers.lastWeTypeFilter = weTypeFilter
+            if (shown && activeTab === "we" && wallpapers.weSubTab === "installed")
+                resetCurrentTabScroll()
+        }
+        onFavSourceFilterChanged: {
+            wallpapers.lastFavSourceFilter = favSourceFilter
+            if (shown && activeTab === "favorites")
+                resetCurrentTabScroll()
+        }
+        onGallerySearchChanged: if (shown && activeTab === "gallery") resetCurrentTabScroll()
+        onWeSearchChanged: if (shown && activeTab === "we" && wallpapers.weSubTab === "installed") resetCurrentTabScroll()
+        onFavSearchChanged: if (shown && activeTab === "favorites") resetCurrentTabScroll()
+        onHiddenSearchChanged: if (shown && activeTab === "hidden") resetCurrentTabScroll()
         // Cap decoded preview dimensions to physical window bounds (avoids Qt's 256 MB QImageIOHandler limit on 8K+ images)
         readonly property int previewMaxDim: Math.min(3840, Math.max(2048, Math.round(Math.max(area.width, area.height) * (Screen.devicePixelRatio || 1))))
 
@@ -3188,7 +3337,6 @@ Item {
         readonly property var localGalleryItems: {
             void wallpapers.localMtimeRev
             const out = []
-            const favs = wallpapers.favoriteMap
             const hidden = wallpapers.hiddenMap
             const mtimes = wallpapers.localMtimeMap || {}
             const imgs = library.images
@@ -3218,7 +3366,6 @@ Item {
                     weSource: "",
                     tags: [],
                     builtin: false,
-                    favorite: !!favs[norm],
                     searchBlob: (title + " " + folderLabel + " " + img.name).toLowerCase()
                 })
             }
@@ -3228,7 +3375,6 @@ Item {
         // 2. Installed Wallpaper Engine items (dedicated Wallpaper Engine tab)
         readonly property var allWeItems: {
             const out = []
-            const favs = wallpapers.favoriteMap
             const hidden = wallpapers.hiddenMap
             const showDefaults = wallpapers.includeWeDefaults
             const weList = wallpapers.weItems || []
@@ -3262,59 +3408,45 @@ Item {
                     supportsAudioProcessing: !!we.supportsAudioProcessing,
                     tags: tagList,
                     builtin: !!we.builtin,
-                    favorite: !!favs[norm],
                     searchBlob: (title + " wallpaper engine live " + (we.type || "") + " " + (we.source || "") + " " + (we.workshopId || "") + " " + tagList.join(" ")).toLowerCase()
                 })
             }
             return out
         }
 
-        // 3. Unified Favorites across Wallhaven + Local Gallery + Wallpaper Engine
+        // 3. Unified Favorites across Wallhaven + Local Gallery + Wallpaper Engine (canonical dedupe)
         readonly property var allFavoriteItems: {
+            void wallpapers.favoriteMap
+            void wallpapers.favoriteCanonMap
             const out = []
             const seen = {}
-            const favs = wallpapers.favoriteMap
+            const seenCanon = {}
             const hidden = wallpapers.hiddenMap
 
-            // Wallhaven favorites (from persisted snapshots)
-            const whSnaps = wallpapers.favoriteWhMap || {}
-            for (const k in whSnaps) {
-                const it = whSnaps[k]
-                if (!it || !it.id)
-                    continue
-                const key = String(it.id).toLowerCase()
-                if (!favs[key] || hidden[key] || seen[key])
-                    continue
+            const tryPush = (item, key, canon) => {
+                if (!item || !key || seen[key] || hidden[key])
+                    return
+                if (canon !== "" && (seenCanon[canon] || hidden[canon]))
+                    return
                 seen[key] = true
-                out.push(it)
+                if (canon !== "")
+                    seenCanon[canon] = true
+                out.push(item)
             }
-            // Also catch any currently loaded Wallhaven item marked favorite
-            for (const item of wallpapers.whItems) {
-                const key = String(item.id).toLowerCase()
-                if (favs[key] && !hidden[key] && !seen[key]) {
-                    seen[key] = true
-                    out.push(item)
-                }
-            }
-            // Local Gallery favorites
-            for (const item of localGalleryItems) {
-                if (item.favorite && !seen[item.norm]) {
-                    seen[item.norm] = true
-                    out.push(item)
-                }
-            }
-            // Wallpaper Engine favorites (include even built-ins if user favorited them)
+
+            // Installed Wallpaper Engine favorites first (live animated preview + Settings; dedupes against wews: snapshots)
             const weList = wallpapers.weItems || []
             for (let i = 0; i < weList.length; i++) {
                 const we = weList[i]
                 if (!we || !we.projectPath || !we.previewPath)
                     continue
                 const norm = wallpapers.normalizePath(we.projectPath)
-                if (!favs[norm] || hidden[norm] || seen[norm])
+                const wid = String(we.workshopId || "").trim()
+                const canon = wid !== "" ? ("wews:" + wid.toLowerCase()) : wallpapers.canonicalFavKeyFromId(norm)
+                if (!wallpapers.isFavorite(norm) && !(canon !== "" && wallpapers.isFavorite(canon)))
                     continue
-                seen[norm] = true
                 const title = we.title || "Wallpaper Engine"
-                out.push({
+                tryPush({
                     kind: "we",
                     id: norm,
                     path: we.projectPath,
@@ -3328,10 +3460,39 @@ Item {
                     openDir: we.dir || wallpapers.folderDirOf(we.projectPath),
                     weType: (we.type || "scene").toLowerCase(),
                     weSource: we.source || "workshop",
+                    workshopId: wid,
+                    propertyCount: we.propertyCount || 0,
+                    supportsAudioProcessing: !!we.supportsAudioProcessing,
                     tags: wallpapers.toJsArray(we.tags),
-                    builtin: !!we.builtin,
-                    favorite: true
-                })
+                    builtin: !!we.builtin
+                }, norm, canon)
+            }
+
+            // Wallhaven & unsubscribed Steam Workshop favorites (from persisted snapshots)
+            const whSnaps = wallpapers.favoriteWhMap || {}
+            for (const k in whSnaps) {
+                const it = whSnaps[k]
+                if (!it || !it.id)
+                    continue
+                const key = String(it.id).toLowerCase()
+                if (!wallpapers.isFavoriteItem(it))
+                    continue
+                tryPush(it, key, wallpapers.canonicalFavKeyForItem(it))
+            }
+
+            // Catch any currently loaded Wallhaven item marked favorite without a snapshot
+            for (const item of wallpapers.whItems) {
+                const key = String(item.id).toLowerCase()
+                if (!wallpapers.isFavoriteItem(item))
+                    continue
+                tryPush(item, key, wallpapers.canonicalFavKeyForItem(item))
+            }
+
+            // Local Gallery favorites (dedupes against saved Wallhaven wallhaven-<id>.* copies)
+            for (const item of localGalleryItems) {
+                if (!wallpapers.isFavoriteItem(item))
+                    continue
+                tryPush(item, item.norm, wallpapers.canonicalFavKeyForItem(item))
             }
             return out
         }
@@ -3455,6 +3616,206 @@ Item {
             return []
         }
 
+        readonly property var activeItemById: {
+            const map = {}
+            const list = activeItems
+            for (let i = 0; i < list.length; i++) {
+                const it = list[i]
+                if (it && it.id)
+                    map[String(it.id).toLowerCase()] = it
+            }
+            return map
+        }
+
+        onActiveItemsChanged: syncGridModel(false)
+
+        function saveTabState(tabKey: string) {
+            if (!tabKey || tabKey === "styles" || restoringScroll)
+                return
+            if (thumbGrid.count > 0 || thumbGrid.contentY > 0)
+                wallpapers.tabScrollY[tabKey] = Math.max(0, thumbGrid.contentY)
+            if (selectedId !== "")
+                wallpapers.tabSelectedId[tabKey] = selectedId
+        }
+
+        function resetCurrentTabScroll() {
+            const k = wallpapers.tabStateKey(activeTab, wallpapers.weSubTab)
+            if (k !== "" && k !== "styles") {
+                wallpapers.tabScrollY[k] = 0
+                wallpapers.tabSelectedId[k] = ""
+            }
+            pendingRestoreScrollY = -1
+            restoringScroll = true
+            thumbGrid.contentY = 0
+            Qt.callLater(() => {
+                if (pendingRestoreScrollY < 0)
+                    restoringScroll = false
+            })
+        }
+
+        function scheduleScrollRestore(targetY: real) {
+            pendingRestoreScrollY = Math.max(0, targetY)
+            restoringScroll = true
+            Qt.callLater(applyPendingScrollRestore)
+            scrollRestoreTimer.restart()
+        }
+
+        function applyPendingScrollRestore() {
+            if (pendingRestoreScrollY < 0) {
+                restoringScroll = false
+                scrollRestoreTimer.stop()
+                return
+            }
+            if (activeTab === "styles") {
+                pendingRestoreScrollY = -1
+                restoringScroll = false
+                scrollRestoreTimer.stop()
+                return
+            }
+            if (!shown || thumbGrid.width <= 100 || thumbGrid.height <= 100 || thumbGrid.cellHeight <= 20) {
+                if (!scrollRestoreTimer.running)
+                    scrollRestoreTimer.restart()
+                return
+            }
+            if (gridModel.count === 0) {
+                if (!wallpapers.whLoading && !wallpapers.weWsLoading) {
+                    pendingRestoreScrollY = -1
+                    restoringScroll = false
+                    scrollRestoreTimer.stop()
+                }
+                return
+            }
+            // Wait until GridView finishes polishing contentHeight for all rows so we never prematurely clamp
+            const expectedRows = Math.ceil(gridModel.count / Math.max(1, thumbGrid.cols))
+            const expectedContentH = expectedRows * thumbGrid.cellHeight
+            if (thumbGrid.contentHeight < expectedContentH - 4) {
+                if (!scrollRestoreTimer.running)
+                    scrollRestoreTimer.restart()
+                return
+            }
+            const maxY = Math.max(0, thumbGrid.contentHeight - thumbGrid.height)
+            const clamped = Math.max(0, Math.min(maxY, pendingRestoreScrollY))
+            thumbGrid.contentY = clamped
+            if (pendingRestoreScrollY <= maxY + 1 || (!wallpapers.whLoading && !wallpapers.weWsLoading)) {
+                pendingRestoreScrollY = -1
+                scrollRestoreTimer.stop()
+                Qt.callLater(() => {
+                    if (pendingRestoreScrollY < 0)
+                        restoringScroll = false
+                })
+            }
+        }
+
+        function restoreTabSelection(tabKey: string): bool {
+            const savedSel = wallpapers.tabSelectedId[tabKey] || ""
+            const savedY = wallpapers.tabScrollY[tabKey]
+            let restored = false
+            const byId = activeItemById
+            if (savedSel !== "" && byId && byId[savedSel.toLowerCase()]) {
+                selectedId = savedSel
+                userSelected = true
+                restored = true
+            }
+            if (savedY !== undefined) {
+                userSelected = true
+                scheduleScrollRestore(savedY)
+                restored = true
+            }
+            return restored
+        }
+
+        function syncGridModel(forceReset: bool) {
+            const curKey = wallpapers.tabStateKey(activeTab, wallpapers.weSubTab)
+            const tabChanged = (curKey !== lastTabKey)
+            if (tabChanged) {
+                saveTabState(lastTabKey)
+                lastTabKey = curKey
+                forceReset = true
+                const savedY = wallpapers.tabScrollY[curKey]
+                pendingRestoreScrollY = savedY !== undefined ? Math.max(0, savedY) : 0
+            }
+
+            const list = activeItems
+            const newLen = list.length
+            const oldLen = gridModel.count
+            activeItemsRev++
+
+            // Fast path 1: identical ID sequence (metadata/favorite update, rescan with same items) -> zero model churn
+            if (!forceReset && oldLen === newLen) {
+                let same = true
+                for (let i = 0; i < newLen; i++) {
+                    if (gridModel.get(i).itemId !== String(list[i].id || "").toLowerCase()) {
+                        same = false
+                        break
+                    }
+                }
+                if (same)
+                    return
+            }
+
+            // Fast path 2: in-order insertions / pagination append (Wallhaven & Workshop load more, newly saved/downloaded items)
+            if (!forceReset && newLen > oldLen && oldLen > 0) {
+                let i = 0
+                const insertions = []
+                for (let j = 0; j < newLen; j++) {
+                    const nid = String(list[j].id || "").toLowerCase()
+                    if (i < oldLen && gridModel.get(i).itemId === nid) {
+                        i++
+                    } else {
+                        insertions.push({ idx: j, id: nid })
+                    }
+                }
+                if (i === oldLen) {
+                    const savedY = thumbGrid.contentY
+                    const hadPrepends = insertions.length > 0 && insertions[0].idx < oldLen
+                    for (let k = 0; k < insertions.length; k++)
+                        gridModel.insert(insertions[k].idx, { itemId: insertions[k].id })
+                    if (hadPrepends && savedY > 0)
+                        scheduleScrollRestore(savedY)
+                    return
+                }
+            }
+
+            // Fast path 3: in-order removals (Hide, Unfavorite inside Favorites, Unsubscribe inside Installed)
+            if (!forceReset && newLen < oldLen && newLen > 0) {
+                let j = 0
+                const toRemove = []
+                for (let i = 0; i < oldLen; i++) {
+                    const oldId = gridModel.get(i).itemId
+                    if (j < newLen && oldId === String(list[j].id || "").toLowerCase()) {
+                        j++
+                    } else {
+                        toRemove.push(i)
+                    }
+                }
+                if (j === newLen) {
+                    for (let k = toRemove.length - 1; k >= 0; k--)
+                        gridModel.remove(toRemove[k], 1)
+                    return
+                }
+            }
+
+            // Full rebuild (tab switch, fresh query/filter/sort, or empty <-> populated)
+            const preserveY = (!forceReset && oldLen > 0 && newLen > 0 && pendingRestoreScrollY < 0)
+                ? Math.max(0, thumbGrid.contentY) : -1
+            restoringScroll = true
+            gridModel.clear()
+            for (let i = 0; i < newLen; i++)
+                gridModel.append({ itemId: String(list[i].id || "").toLowerCase() })
+            if (pendingRestoreScrollY >= 0) {
+                applyPendingScrollRestore()
+                scrollRestoreTimer.restart()
+            } else if (preserveY > 0) {
+                scheduleScrollRestore(preserveY)
+            } else {
+                thumbGrid.contentY = 0
+                Qt.callLater(() => {
+                    if (pendingRestoreScrollY < 0)
+                        restoringScroll = false
+                })
+            }
+        }
+
         readonly property int selectedIndex: {
             if (activeItems.length === 0)
                 return -1
@@ -3567,7 +3928,7 @@ Item {
                 const it = items[i]
                 if (!it)
                     continue
-                if (wallpapers.isFavorite(it.id))
+                if (wallpapers.isFavoriteItem(it))
                     favCount++
                 if (it.kind === "wallhaven" && it.fullUrl && !wallpapers.isWhSaved(it))
                     whUnsaved.push(it)
@@ -3676,19 +4037,23 @@ Item {
         function switchWeSubTab(sub: string) {
             if (wallpapers.weSubTab === sub)
                 return
+            saveTabState(lastTabKey)
             wallpapers.weSubTab = sub
             openDropdown = ""
             selectedId = ""
             weSettingsOpen = false
             weColorPickerKey = ""
             clearMultiSelect()
+            const newKey = wallpapers.tabStateKey(activeTab, sub)
+            const hadSaved = restoreTabSelection(newKey)
             if (sub === "workshop") {
                 searchInput.text = wallpapers.weWsQuery
                 if (wallpapers.weWsItems.length === 0 && !wallpapers.weWsLoading)
                     wallpapers.fetchWeWorkshop(1, false)
             } else {
                 searchInput.text = weSearch
-                syncSelectionToCurrent()
+                if (!hadSaved)
+                    syncSelectionToCurrent()
             }
         }
 
@@ -3707,6 +4072,7 @@ Item {
         }
 
         onActiveTabChanged: {
+            saveTabState(lastTabKey)
             wallpapers.lastTab = activeTab
             if (activeTab !== "styles")
                 prevBrowseTab = activeTab
@@ -3716,6 +4082,8 @@ Item {
             weColorPickerKey = ""
             selectedId = ""
             clearMultiSelect()
+            const newKey = wallpapers.tabStateKey(activeTab, wallpapers.weSubTab)
+            const hadSaved = activeTab !== "styles" ? restoreTabSelection(newKey) : false
             if (activeTab === "wallhaven") {
                 searchInput.text = wallpapers.whQuery
                 if (wallpapers.whItems.length === 0 && !wallpapers.whLoading)
@@ -3724,7 +4092,8 @@ Item {
                 searchInput.text = gallerySearch
                 library.refresh()
                 wallpapers.refreshLocalMtimes()
-                syncSelectionToCurrent()
+                if (!hadSaved)
+                    syncSelectionToCurrent()
             } else if (activeTab === "we") {
                 if (wallpapers.weSubTab === "workshop") {
                     searchInput.text = wallpapers.weWsQuery
@@ -3733,7 +4102,8 @@ Item {
                 } else {
                     searchInput.text = weSearch
                     wallpapers.scanWallpaperEngine()
-                    syncSelectionToCurrent()
+                    if (!hadSaved)
+                        syncSelectionToCurrent()
                 }
             } else if (activeTab === "favorites") {
                 searchInput.text = favSearch
@@ -3748,6 +4118,8 @@ Item {
             userSelected = true
             const clamped = Math.max(0, Math.min(activeItems.length - 1, idx))
             selectedId = activeItems[clamped].id
+            if (lastTabKey !== "" && lastTabKey !== "styles")
+                wallpapers.tabSelectedId[lastTabKey] = selectedId
             thumbGrid.positionViewAtIndex(clamped, GridView.Contain)
             // Auto-paginate Wallhaven or Steam Workshop when arrow-keying near the end
             if (activeTab === "wallhaven" && clamped >= activeItems.length - 6
@@ -3765,11 +4137,14 @@ Item {
                 : (activeTab === "we" && wallpapers.weSubTab === "installed") ? filteredWeItems : []
             if (list.length === 0)
                 return
+            const curKey = wallpapers.tabStateKey(activeTab, wallpapers.weSubTab)
+            const hasSavedScroll = wallpapers.tabScrollY[curKey] !== undefined
             if (currentWallpaperNorm !== "") {
                 for (let i = 0; i < list.length; i++) {
                     if (list[i].norm === currentWallpaperNorm) {
                         selectedId = list[i].id
-                        thumbGrid.positionViewAtIndex(i, GridView.Center)
+                        if (!hasSavedScroll)
+                            thumbGrid.positionViewAtIndex(i, GridView.Center)
                         return
                     }
                 }
@@ -3881,12 +4256,31 @@ Item {
             })
         }
 
+        function present() {
+            fadeOut.stop()
+            closing = false
+            openedAt = Date.now()
+            reveal = 0
+            visible = true
+            requestActivate()
+            keyScope.forceActiveFocus()
+            fadeIn.restart()
+            outsideClickTimer.restart()
+        }
+
         function dismiss() {
-            if (closing)
+            if (closing || !visible)
                 return
+            saveTabState(lastTabKey)
             closing = true
+            openDropdown = ""
+            fullScreenPreview = false
             clearMultiSelect()
             outsideClickTimer.stop()
+            whDetailTimer.stop()
+            wePropsTimer.stop()
+            whSearchDebounce.stop()
+            weWsSearchDebounce.stop()
             fadeIn.stop()
             fadeOut.start()
         }
@@ -3905,6 +4299,18 @@ Item {
         y: area.y
         width: area.width
         height: area.height
+
+        ListModel {
+            id: gridModel
+        }
+
+        Timer {
+            id: scrollRestoreTimer
+
+            interval: 24
+            repeat: false
+            onTriggered: window.applyPendingScrollRestore()
+        }
 
         Timer {
             id: outsideClickTimer
@@ -4015,10 +4421,15 @@ Item {
             openedAt = Date.now()
             visible = true
             requestActivate()
+            lastTabKey = wallpapers.tabStateKey(activeTab, wallpapers.weSubTab)
+            const hadSaved = activeTab !== "styles" ? restoreTabSelection(lastTabKey) : false
+            syncGridModel(true)
             if (activeTab === "wallhaven") {
                 searchInput.text = wallpapers.whQuery
             } else if (activeTab === "gallery") {
-                syncSelectionToCurrent()
+                searchInput.text = gallerySearch
+                if (!hadSaved)
+                    syncSelectionToCurrent()
             } else if (activeTab === "we") {
                 if (wallpapers.weSubTab === "workshop") {
                     searchInput.text = wallpapers.weWsQuery
@@ -4026,8 +4437,13 @@ Item {
                         wallpapers.fetchWeWorkshop(1, false)
                 } else {
                     searchInput.text = weSearch
-                    syncSelectionToCurrent()
+                    if (!hadSaved)
+                        syncSelectionToCurrent()
                 }
+            } else if (activeTab === "favorites") {
+                searchInput.text = favSearch
+            } else if (activeTab === "hidden") {
+                searchInput.text = hiddenSearch
             }
             keyScope.forceActiveFocus()
             outsideClickTimer.start()
@@ -4038,21 +4454,25 @@ Item {
                 return
             shown = true
             fadeIn.start()
+            if (pendingRestoreScrollY >= 0)
+                applyPendingScrollRestore()
         }
 
         onActiveChanged: {
-            if (!active && !menu && !pickingFolder && Date.now() - openedAt > 420)
+            if (visible && !closing && !active && !menu && !pickingFolder && Date.now() - openedAt > 420)
                 dismiss()
         }
 
         onVisibleChanged: {
             if (visible)
                 return
-            wallpapers.opened = null
-            destroy()
+            closing = false
+            menu?.close()
         }
 
         Component.onDestruction: {
+            saveTabState(lastTabKey)
+            scrollRestoreTimer.stop()
             outsideClickTimer.stop()
             menu?.destroy()
         }
@@ -4077,6 +4497,14 @@ Item {
             function onStateRevChanged() {
                 if (!window.userSelected)
                     window.syncSelectionToCurrent()
+            }
+            function onSortModeChanged() {
+                if (window.shown && window.activeTab === "gallery")
+                    window.resetCurrentTabScroll()
+            }
+            function onResetTabScrollRequested(tabKey) {
+                if (window.lastTabKey === tabKey)
+                    window.resetCurrentTabScroll()
             }
         }
 
@@ -4107,7 +4535,7 @@ Item {
             }
 
             ScriptAction {
-                script: window.close()
+                script: window.visible = false
             }
         }
 
@@ -4651,7 +5079,7 @@ Item {
                                         // Isolated animated GIF loader for Wallpaper Engine live previews (true aspect ratio, uncropped)
                                         Loader {
                                             anchors.fill: parent
-                                            active: window.selectedItem !== null && !!window.selectedItem.previewIsGif
+                                            active: window.visible && window.selectedItem !== null && !!window.selectedItem.previewIsGif
                                             sourceComponent: AnimatedImage {
                                                 anchors.fill: parent
                                                 source: window.selectedItem ? wallpapers.pathToFileUrl(window.selectedItem.previewPath || "") : ""
@@ -8170,9 +8598,22 @@ Item {
                                         cellHeight: Math.round((cellWidth - gap) * 9 / 16) + gap
                                         boundsBehavior: Flickable.StopAtBounds
                                         cacheBuffer: cellHeight * 4
-                                        model: window.activeItems
+                                        model: gridModel
+
+                                        onWidthChanged: if (window.pendingRestoreScrollY >= 0) window.applyPendingScrollRestore()
+                                        onHeightChanged: if (window.pendingRestoreScrollY >= 0) window.applyPendingScrollRestore()
+                                        onContentHeightChanged: if (window.pendingRestoreScrollY >= 0) window.applyPendingScrollRestore()
 
                                         onContentYChanged: {
+                                            if (window.restoringScroll)
+                                                return
+                                            if (!window.closing && window.shown && window.activeTab !== "styles" && count > 0) {
+                                                wallpapers.tabScrollY[window.lastTabKey] = Math.max(0, contentY)
+                                                if (contentY > 2)
+                                                    window.userSelected = true
+                                            }
+                                            if (!window.shown)
+                                                return
                                             if (window.activeTab === "wallhaven"
                                                 && !wallpapers.whLoading
                                                 && wallpapers.whPage > 0
@@ -8230,31 +8671,37 @@ Item {
                                             id: cardCell
 
                                             required property int index
-                                            required property var modelData
+                                            required property string itemId
+                                            readonly property var itemData: {
+                                                void window.activeItemsRev
+                                                const byId = window.activeItemById
+                                                return (byId && byId[itemId]) || window.emptyItemStub
+                                            }
                                             readonly property bool selected: index === window.selectedIndex
-                                            readonly property bool isWe: modelData.kind === "we"
-                                            readonly property bool isWeWs: modelData.kind === "we_workshop"
-                                            readonly property bool isWh: modelData.kind === "wallhaven"
-                                            readonly property var wsState: isWeWs ? wallpapers.weWorkshopState(modelData.wsId) : null
+                                            readonly property bool isWe: itemData.kind === "we"
+                                            readonly property bool isWeWs: itemData.kind === "we_workshop"
+                                            readonly property bool isWh: itemData.kind === "wallhaven"
+                                            readonly property var wsState: isWeWs ? wallpapers.weWorkshopState(itemData.wsId) : null
                                             readonly property bool isCurrent: {
                                                 if (isWh) {
-                                                    const sp = wallpapers.normalizePath(wallpapers.whSavedPath(modelData))
-                                                    const cp = wallpapers.normalizePath(wallpapers.whCachedPath(modelData))
+                                                    const sp = wallpapers.normalizePath(wallpapers.whSavedPath(itemData))
+                                                    const cp = wallpapers.normalizePath(wallpapers.whCachedPath(itemData))
                                                     return window.currentWallpaperNorm !== "" && (window.currentWallpaperNorm === sp || window.currentWallpaperNorm === cp)
                                                 }
                                                 if (isWeWs) {
-                                                    const inst = wallpapers.findInstalledWeByWorkshopId(modelData.wsId)
+                                                    const inst = wallpapers.findInstalledWeByWorkshopId(itemData.wsId)
                                                     return inst !== null && window.currentWallpaperNorm !== "" && wallpapers.normalizePath(inst.path) === window.currentWallpaperNorm
                                                 }
-                                                return modelData.norm !== "" && modelData.norm === window.currentWallpaperNorm
+                                                return itemData.norm !== "" && itemData.norm === window.currentWallpaperNorm
                                             }
                                             readonly property bool isFav: {
                                                 void wallpapers.favoriteMap
-                                                return wallpapers.isFavorite(modelData.id)
+                                                void wallpapers.favoriteCanonMap
+                                                return wallpapers.isFavoriteItem(itemData)
                                             }
                                             readonly property bool isMultiSel: {
                                                 void window.multiSelectedRev
-                                                return window.isMultiSelected(modelData.id)
+                                                return window.isMultiSelected(itemData.id)
                                             }
                                             readonly property bool wsDownloading: isWeWs && wsState !== null
                                                 && (wsState.downloading || wsState.downloadPending || wsState.busyAction === "subscribe")
@@ -8278,8 +8725,8 @@ Item {
 
                                                 RoundedThumb {
                                                     anchors.fill: parent
-                                                    imageUrl: (cardCell.isWh || cardCell.isWeWs) ? (cardCell.modelData.thumbUrl || "") : ""
-                                                    imagePath: (cardCell.isWh || cardCell.isWeWs) ? "" : (cardCell.modelData.previewPath || cardCell.modelData.path || "")
+                                                    imageUrl: (cardCell.isWh || cardCell.isWeWs) ? (cardCell.itemData.thumbUrl || "") : ""
+                                                    imagePath: (cardCell.isWh || cardCell.isWeWs) ? "" : (cardCell.itemData.previewPath || cardCell.itemData.path || "")
                                                     useLibraryThumb: !cardCell.isWh && !cardCell.isWe && !cardCell.isWeWs
                                                     cornerRadius: wallpapers.settings.cornerRadius
                                                 }
@@ -8314,7 +8761,7 @@ Item {
                                                         id: weChipTxt
 
                                                         anchors.centerIn: parent
-                                                        text: wallpapers.formatWeType(cardCell.modelData.weType)
+                                                        text: wallpapers.formatWeType(cardCell.itemData.weType)
                                                         color: wallpapers.settings.accentColor
                                                         font.family: wallpapers.settings.popupMicroFont.family
                                                         font.pixelSize: 9
@@ -8347,7 +8794,7 @@ Item {
                                                 // Saved / Subscribed dot indicator on Wallhaven & Steam Workshop cards
                                                 Rectangle {
                                                     visible: !cardCell.isCurrent && (
-                                                        (cardCell.isWh && wallpapers.isWhSaved(cardCell.modelData))
+                                                        (cardCell.isWh && wallpapers.isWhSaved(cardCell.itemData))
                                                         || (cardCell.isWeWs && cardCell.wsState !== null && cardCell.wsState.subscribed && !cardCell.wsState.downloading && !cardCell.wsState.downloadPending)
                                                     )
                                                     anchors.right: parent.right
@@ -8411,7 +8858,7 @@ Item {
                                                         if (mouse.button === Qt.RightButton) {
                                                             window.selectIndex(cardCell.index)
                                                             const pt = cardFrame.mapToGlobal(mouse.x, mouse.y)
-                                                            window.openItemMenu(cardCell.modelData, pt)
+                                                            window.openItemMenu(cardCell.itemData, pt)
                                                             return
                                                         }
                                                         if (mouse.modifiers & Qt.ShiftModifier) {
@@ -8430,7 +8877,7 @@ Item {
                                                     onDoubleClicked: mouse => {
                                                         if (mouse.button === Qt.LeftButton && !window.multiSelectMode
                                                             && !(mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier)))
-                                                            window.applyItem(cardCell.modelData, -1)
+                                                            window.applyItem(cardCell.itemData, -1)
                                                     }
                                                 }
 
@@ -8559,7 +9006,7 @@ Item {
                                                         onClicked: mouse => {
                                                             mouse.accepted = true
                                                             window.openDropdown = ""
-                                                            wallpapers.toggleFavoriteItem(cardCell.modelData)
+                                                            wallpapers.toggleFavoriteItem(cardCell.itemData)
                                                         }
                                                         onDoubleClicked: mouse => {
                                                             mouse.accepted = true
@@ -9756,7 +10203,7 @@ Item {
                     Loader {
                         anchors.fill: parent
                         anchors.margins: 24
-                        active: window.fullScreenPreview && window.selectedItem !== null && !!window.selectedItem.previewIsGif
+                        active: window.visible && window.fullScreenPreview && window.selectedItem !== null && !!window.selectedItem.previewIsGif
                         sourceComponent: AnimatedImage {
                             anchors.fill: parent
                             source: window.selectedItem ? wallpapers.pathToFileUrl(window.selectedItem.previewPath || "") : ""
@@ -9947,7 +10394,7 @@ Item {
 
                         CtxRow {
                             visible: window.activeTab !== "hidden"
-                            label: wallpapers.isFavorite(ctxMenu.item.id) ? qsTr("Remove Favorite") : qsTr("Add to Favorites")
+                            label: wallpapers.isFavoriteItem(ctxMenu.item) ? qsTr("Remove Favorite") : qsTr("Add to Favorites")
                             glyph: wallpapers.theme.icons.star
                             onChosen: {
                                 ctxMenu.close()
