@@ -14,8 +14,8 @@ bars:
     widgets:
       left:
         - Clock
-        - Wallpapers
         - Lyrics
+        - Wallpapers
       center:
         - Taskbar
       right:

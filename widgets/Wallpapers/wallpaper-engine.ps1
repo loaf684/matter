@@ -1,14 +1,23 @@
-# Wallpaper Engine bridge for YASB Wallpapers widget.
+﻿# Wallpaper Engine bridge for YASB Wallpapers widget.
 # Detects Wallpaper Engine installation & Workshop/My/Default projects,
+# ensures the Steamworks ISteamUGC native bridge (we-steam-bridge.exe) is compiled,
 # detects whether a live WE wallpaper is actively rendered on the desktop,
+# reads/applies per-wallpaper properties live (-control applyProperties),
+# runs playback controls (play/pause/mute/unmute/stop/openUI),
+# reads/updates global Wallpaper Engine settings in config.json,
 # applies WE wallpapers (optionally running Matugen on their preview image),
 # and closes active WE wallpapers cleanly when switching back to static images.
 #
 # Modes:
-#   -Scan                      Print JSON catalog + installation/active status
-#   -Apply <project.json>      Open wallpaper in WE (-Monitor -1 for all, >=0 for specific)
-#                              Optional -Preview <path> and -RunMatugen
-#   -Close [-Monitor <int>]    Close active WE wallpaper(s) without exiting WE
+#   -Scan                             Print JSON catalog + bridge path + WE status + global settings
+#   -Apply <project.json>             Open wallpaper in WE (-Monitor -1 for all, >=0 for specific)
+#                                     Optional -Preview <path> and -RunMatugen
+#   -Close [-Monitor <int>]           Close active WE wallpaper(s) without exiting WE
+#   -GetProperties <project.json>     Read custom + built-in properties and current values
+#   -ApplyProperties <json>           Apply properties live via -control applyProperties
+#   -Control <cmd>                    pause | play | stop | mute | unmute | nextWallpaper | openUI
+#   -GetGlobalSettings                Read global Wallpaper Engine settings from config.json
+#   -SetGlobalSettings <json>         Save global WE settings to config.json (restarts WE cleanly)
 param(
     [switch]$Scan,
     [string]$Apply = "",
@@ -16,14 +25,21 @@ param(
     [int]$ScreenCount = 1,
     [string]$Preview = "",
     [switch]$RunMatugen,
-    [switch]$Close
+    [switch]$Close,
+    [string]$GetProperties = "",
+    [string]$ApplyProperties = "",
+    [string]$ProjectPath = "",
+    [string]$Control = "",
+    [switch]$GetGlobalSettings,
+    [string]$SetGlobalSettings = "",
+    [string]$ScanMtimes = ""
 )
 
 $ErrorActionPreference = "SilentlyContinue"
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
 # Escape non-ASCII chars as \uXXXX so JSON stdout survives any Windows codepage intact.
-function ConvertTo-AsciiJson($Obj, [int]$Depth = 6) {
+function ConvertTo-AsciiJson($Obj, [int]$Depth = 8) {
     $json = $Obj | ConvertTo-Json -Depth $Depth -Compress
     if (-not $json) { return "{}" }
     $sb = New-Object System.Text.StringBuilder($json.Length)
@@ -38,11 +54,98 @@ function ConvertTo-AsciiJson($Obj, [int]$Depth = 6) {
     return $sb.ToString()
 }
 
+function Decode-JsonArg([string]$Raw) {
+    if (-not $Raw) { return "" }
+    $t = $Raw.Trim()
+    if ($t.StartsWith("b64:", [System.StringComparison]::OrdinalIgnoreCase)) {
+        try {
+            $bytes = [System.Convert]::FromBase64String($t.Substring(4))
+            return [System.Text.Encoding]::UTF8.GetString($bytes).Trim()
+        } catch {
+            return ""
+        }
+    }
+    return $t
+}
+
 function Normalize-FullPath([string]$Path) {
     if (-not $Path) { return "" }
     $p = $Path.Trim() -replace '/', '\'
     try { $p = [System.IO.Path]::GetFullPath($p) } catch {}
     return $p
+}
+
+function Invoke-WeExeRaw([string]$ExePath, [string]$RawArguments, [int]$TimeoutMs = 8000) {
+    if (-not $ExePath -or -not (Test-Path -LiteralPath $ExePath)) { return $false }
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $ExePath
+        $psi.Arguments = $RawArguments
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $p = [System.Diagnostics.Process]::Start($psi)
+        if ($p) {
+            [void]$p.WaitForExit($TimeoutMs)
+            return $true
+        }
+    } catch {}
+    return $false
+}
+
+function Ensure-SteamBridgeExe {
+    $srcPath = Join-Path $PSScriptRoot "we-steam-bridge.cs"
+    if (-not (Test-Path -LiteralPath $srcPath)) { return "" }
+
+    $outDir = Join-Path $env:LOCALAPPDATA "YASB\data\Wallpapers"
+    if (-not (Test-Path -LiteralPath $outDir)) {
+        New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+    }
+    $exePath = Join-Path $outDir "we-steam-bridge.exe"
+
+    $needsBuild = $true
+    if (Test-Path -LiteralPath $exePath) {
+        try {
+            $srcTime = (Get-Item -LiteralPath $srcPath).LastWriteTimeUtc
+            $exeTime = (Get-Item -LiteralPath $exePath).LastWriteTimeUtc
+            if ($exeTime -ge $srcTime -and (Get-Item -LiteralPath $exePath).Length -gt 4096) {
+                $needsBuild = $false
+            }
+        } catch {}
+    }
+
+    if ($needsBuild) {
+        $cscCandidates = @(
+            "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe",
+            "C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe"
+        )
+        $csc = $cscCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        if ($csc) {
+            $tmpExe = Join-Path $outDir "we-steam-bridge.tmp.exe"
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $csc
+            $psi.Arguments = "/nologo /platform:x64 /optimize+ `"/out:$tmpExe`" `"$srcPath`""
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            try {
+                $p = [System.Diagnostics.Process]::Start($psi)
+                if ($p) {
+                    [void]$p.WaitForExit(15000)
+                    if ($p.ExitCode -eq 0 -and (Test-Path -LiteralPath $tmpExe)) {
+                        Move-Item -LiteralPath $tmpExe -Destination $exePath -Force
+                    } elseif (Test-Path -LiteralPath $tmpExe) {
+                        Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue
+                    }
+                }
+            } catch {}
+        }
+    }
+
+    if (Test-Path -LiteralPath $exePath) { return (Normalize-FullPath $exePath) }
+    return ""
 }
 
 function Get-SteamLibraryPaths {
@@ -261,6 +364,52 @@ function Resolve-PreviewPath([string]$Dir, [string]$DeclaredPreview) {
     return ""
 }
 
+function Get-WeUserConfigEntry($Cfg) {
+    if (-not $Cfg) { return $null }
+    if ($env:USERNAME -and $Cfg.PSObject.Properties[$env:USERNAME]) {
+        return $Cfg.($env:USERNAME)
+    }
+    foreach ($prop in $Cfg.PSObject.Properties) {
+        if ($prop.Name -eq '?installdirectory') { continue }
+        if ($prop.Value -and $prop.Value.general) {
+            return $prop.Value
+        }
+    }
+    return $null
+}
+
+function Get-GlobalSettingsObj([string]$ConfigPath) {
+    $defaults = @{
+        fps                = 60
+        playbackmaximized  = "pause"
+        playbackfullscreen = "pause"
+        playbackfocus      = "run"
+        playbackonbattery  = "pause"
+        playbackaudio      = "run"
+        msaa               = "none"
+        postprocessing     = "enabled"
+        resolution         = "full"
+        reflection         = $true
+        videoaudiooutput   = $true
+        autostart          = $true
+    }
+    if (-not $ConfigPath -or -not (Test-Path -LiteralPath $ConfigPath)) { return $defaults }
+    try {
+        $raw = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8)
+        $cfg = $raw | ConvertFrom-Json
+        $userEntry = Get-WeUserConfigEntry $cfg
+        if ($userEntry -and $userEntry.general -and $userEntry.general.user) {
+            $u = $userEntry.general.user
+            foreach ($k in @($defaults.Keys)) {
+                if ($u.PSObject.Properties[$k] -and $null -ne $u.$k) {
+                    $defaults[$k] = $u.$k
+                }
+            }
+        }
+    } catch {}
+    return $defaults
+}
+
 function Get-ActiveWeFromConfig([string]$ConfigPath) {
     $result = [PSCustomObject]@{
         ActiveDir         = ""
@@ -274,11 +423,8 @@ function Get-ActiveWeFromConfig([string]$ConfigPath) {
     try {
         $raw = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8)
         $cfg = $raw | ConvertFrom-Json
-        $userEntry = $null
-        if ($env:USERNAME -and $cfg.PSObject.Properties[$env:USERNAME]) {
-            $userEntry = $cfg.($env:USERNAME)
-        }
-        $sel = $userEntry.general.wallpaperconfig.selectedwallpapers
+        $userEntry = Get-WeUserConfigEntry $cfg
+        $sel = if ($userEntry) { $userEntry.general.wallpaperconfig.selectedwallpapers } else { $null }
         if (-not $sel -or -not ($sel.PSObject.Properties | Where-Object { $_.Value -and $_.Value.file })) {
             foreach ($prop in $cfg.PSObject.Properties) {
                 if ($prop.Name -eq '?installdirectory') { continue }
@@ -327,6 +473,87 @@ function Get-ActiveWeFromConfig([string]$ConfigPath) {
     return $result
 }
 
+function Load-WeLocaleMap([string]$WeDir) {
+    $map = @{}
+    if (-not $WeDir) { return $map }
+    $uiLoc = Join-Path $WeDir "locale\ui_en-us.json"
+    if (Test-Path -LiteralPath $uiLoc) {
+        try {
+            $raw = [System.IO.File]::ReadAllText($uiLoc, [System.Text.Encoding]::UTF8)
+            $obj = $raw | ConvertFrom-Json
+            foreach ($p in $obj.PSObject.Properties) {
+                $map[$p.Name] = [string]$p.Value
+            }
+        } catch {}
+    }
+    return $map
+}
+
+function Clean-PropertyLabel([string]$RawText, [string]$FallbackKey, $LocaleMap) {
+    $t = if ($RawText) { $RawText.Trim() } else { "" }
+    if ($t -and $LocaleMap -and $LocaleMap.ContainsKey($t)) {
+        $t = [string]$LocaleMap[$t]
+    }
+    if ($t) {
+        # Strip simple HTML markup used in some WE project.json descriptions/headers
+        $t = [regex]::Replace($t, '<br\s*/?>', ' ', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        $t = [regex]::Replace($t, '<[^>]+>', '')
+        $t = $t -replace '&nbsp;', ' ' -replace '&amp;', '&' -replace '&lt;', '<' -replace '&gt;', '>' -replace '&quot;', '"'
+        $t = ($t -replace '\s+', ' ').Trim()
+    }
+    if (-not $t) {
+        $t = ($FallbackKey -replace '_', ' ').Trim()
+        if ($t.Length -gt 0) {
+            $t = $t.Substring(0, 1).ToUpperInvariant() + $t.Substring(1)
+        }
+    }
+    return $t
+}
+
+function Normalize-BoolVal($Val, [bool]$Fallback = $false) {
+    if ($null -eq $Val) { return $Fallback }
+    if ($Val -is [bool]) { return $Val }
+    if ($Val -is [int] -or $Val -is [long] -or $Val -is [double]) { return ([double]$Val -ne 0) }
+    $s = ([string]$Val).Trim().ToLowerInvariant()
+    if ($s -eq "true" -or $s -eq "1" -or $s -eq "yes") { return $true }
+    if ($s -eq "false" -or $s -eq "0" -or $s -eq "no" -or $s -eq "") { return $false }
+    return $Fallback
+}
+
+function Get-SavedWProperties([string]$ConfigPath, [string]$ProjectDir, [int]$MonitorIdx = 0) {
+    $saved = @{}
+    if (-not $ConfigPath -or -not (Test-Path -LiteralPath $ConfigPath) -or -not $ProjectDir) { return $saved }
+    $normDir = (Normalize-FullPath $ProjectDir).TrimEnd('\')
+    try {
+        $raw = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8)
+        $cfg = $raw | ConvertFrom-Json
+        $userEntry = Get-WeUserConfigEntry $cfg
+        if (-not $userEntry -or -not $userEntry.wproperties) { return $saved }
+
+        $monKey = "Monitor" + ([Math]::Max(0, $MonitorIdx))
+        foreach ($entry in $userEntry.wproperties.PSObject.Properties) {
+            $entryPath = Normalize-FullPath $entry.Name
+            $entryParent = if ($entryPath) { (Split-Path -Parent $entryPath).TrimEnd('\') } else { "" }
+            if ($entryParent -and $entryParent.Equals($normDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $monObj = $null
+                if ($entry.Value.PSObject.Properties[$monKey]) {
+                    $monObj = $entry.Value.$monKey
+                } else {
+                    $firstMon = $entry.Value.PSObject.Properties | Select-Object -First 1
+                    if ($firstMon) { $monObj = $firstMon.Value }
+                }
+                if ($monObj) {
+                    foreach ($p in $monObj.PSObject.Properties) {
+                        $saved[$p.Name] = $p.Value
+                    }
+                }
+                break
+            }
+        }
+    } catch {}
+    return $saved
+}
+
 function Read-WeProject([string]$ProjectDir, [string]$SourceKind) {
     $pj = Join-Path $ProjectDir "project.json"
     if (-not (Test-Path -LiteralPath $pj)) { return $null }
@@ -353,6 +580,21 @@ function Read-WeProject([string]$ProjectDir, [string]$SourceKind) {
         }
     }
 
+    $propCount = 0
+    if ($meta.general -and $meta.general.properties) {
+        $propCount = @($meta.general.properties.PSObject.Properties).Count
+    }
+    $supportsAudio = $false
+    if ($meta.general -and $null -ne $meta.general.supportsaudioprocessing) {
+        $supportsAudio = Normalize-BoolVal $meta.general.supportsaudioprocessing $false
+    }
+
+    $wsId = if ($meta.workshopid) { [string]$meta.workshopid } else { "" }
+    if (-not $wsId -and $SourceKind -eq "workshop") {
+        $leaf = Split-Path -Leaf $ProjectDir
+        if ($leaf -match '^\d{6,}$') { $wsId = $leaf }
+    }
+
     $isGif = $previewPath.ToLowerInvariant().EndsWith(".gif")
     $mtime = 0
     try {
@@ -360,22 +602,406 @@ function Read-WeProject([string]$ProjectDir, [string]$SourceKind) {
     } catch {}
 
     return [PSCustomObject]@{
-        projectPath  = (Normalize-FullPath $pj)
-        dir          = (Normalize-FullPath $ProjectDir)
-        title        = $title
-        type         = $rawType
-        source       = $SourceKind
-        builtin      = ($SourceKind -eq "default")
-        previewPath  = $previewPath
-        previewIsGif = $isGif
-        workshopId   = if ($meta.workshopid) { [string]$meta.workshopid } else { "" }
-        tags         = $tags
-        modified     = $mtime
+        projectPath             = (Normalize-FullPath $pj)
+        dir                     = (Normalize-FullPath $ProjectDir)
+        title                   = $title
+        type                    = $rawType
+        source                  = $SourceKind
+        builtin                 = ($SourceKind -eq "default")
+        previewPath             = $previewPath
+        previewIsGif            = $isGif
+        workshopId              = $wsId
+        tags                    = $tags
+        modified                = $mtime
+        propertyCount           = $propCount
+        supportsAudioProcessing = $supportsAudio
     }
 }
 
 $we = Find-WallpaperEngine
 
+# ── -ScanMtimes mode (local Gallery folder file timestamps for Newest sort) ──
+if ($ScanMtimes) {
+    $mtimes = @{}
+    $epoch = [datetime]"1970-01-01"
+    foreach ($rawDir in ($ScanMtimes -split '\|')) {
+        $dir = $rawDir.Trim()
+        if (-not $dir -or -not (Test-Path -LiteralPath $dir)) { continue }
+        $files = Get-ChildItem -LiteralPath $dir -File -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.Extension -match '^\.(jpg|jpeg|png|webp|bmp|gif|avif|jfif)$' }
+        foreach ($f in $files) {
+            $k = (Normalize-FullPath $f.FullName).ToLowerInvariant()
+            try {
+                $mtimes[$k] = [int64](($f.LastWriteTimeUtc - $epoch).TotalSeconds)
+            } catch {}
+        }
+    }
+    Write-Output (ConvertTo-AsciiJson @{ ok = $true; mtimes = $mtimes })
+    return
+}
+
+# ── -Control mode (play/pause/stop/mute/unmute/nextWallpaper/openUI) ─────────
+if ($Control) {
+    if (-not $we.Installed) {
+        Write-Output (ConvertTo-AsciiJson @{ ok = $false; error = "Wallpaper Engine not installed" })
+        return
+    }
+    $cmd = $Control.Trim().ToLowerInvariant()
+    if ($cmd -eq "openui") {
+        Start-Process -FilePath $we.Exe
+        Write-Output (ConvertTo-AsciiJson @{ ok = $true; control = "openUI" })
+        return
+    }
+    $allowed = @{
+        "pause"         = "pause"
+        "play"          = "play"
+        "stop"          = "stop"
+        "mute"          = "mute"
+        "unmute"        = "unmute"
+        "nextwallpaper" = "nextWallpaper"
+        "hideicons"     = "hideIcons"
+        "showicons"     = "showIcons"
+    }
+    if (-not $allowed.ContainsKey($cmd)) {
+        Write-Output (ConvertTo-AsciiJson @{ ok = $false; error = "Unknown control command: $Control" })
+        return
+    }
+    $realCmd = $allowed[$cmd]
+    $rawArgs = "-control $realCmd"
+    if ($Monitor -ge 0 -and ($realCmd -eq "nextWallpaper")) {
+        $rawArgs += " -monitor $Monitor"
+    }
+    $ok = Invoke-WeExeRaw $we.Exe $rawArgs
+    Write-Output (ConvertTo-AsciiJson @{ ok = $ok; control = $realCmd })
+    return
+}
+
+# ── -GetGlobalSettings mode ──────────────────────────────────────────────────
+if ($GetGlobalSettings) {
+    $settings = Get-GlobalSettingsObj $we.ConfigPath
+    Write-Output (ConvertTo-AsciiJson @{
+        ok       = $we.Installed
+        running  = $we.Running
+        settings = $settings
+    })
+    return
+}
+
+# ── -SetGlobalSettings mode ──────────────────────────────────────────────────
+if ($SetGlobalSettings) {
+    if (-not $we.Installed -or -not (Test-Path -LiteralPath $we.ConfigPath)) {
+        Write-Output (ConvertTo-AsciiJson @{ ok = $false; error = "Wallpaper Engine config.json not found" })
+        return
+    }
+    $decodedSettings = Decode-JsonArg $SetGlobalSettings
+    try {
+        $patch = $decodedSettings | ConvertFrom-Json
+    } catch {
+        Write-Output (ConvertTo-AsciiJson @{ ok = $false; error = "Invalid settings JSON" })
+        return
+    }
+
+    $wasRunning = [bool](Get-Process -Name "wallpaper64", "wallpaper32" -ErrorAction SilentlyContinue)
+    $wasActive = Test-WeDesktopWindowActive
+
+    # Gracefully stop WE first so it flushes its own config.json and doesn't overwrite our edit on exit
+    if ($wasRunning) {
+        Get-Process -Name "wallpaper64", "wallpaper32" -ErrorAction SilentlyContinue | ForEach-Object {
+            try { [void]$_.CloseMainWindow() } catch {}
+        }
+        Start-Sleep -Milliseconds 350
+        Get-Process -Name "wallpaper64", "wallpaper32" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        for ($i = 0; $i -lt 15; $i++) {
+            if (-not (Get-Process -Name "wallpaper64", "wallpaper32" -ErrorAction SilentlyContinue)) { break }
+            Start-Sleep -Milliseconds 150
+        }
+    }
+
+    try {
+        $backupPath = $we.ConfigPath + ".yasb.bak"
+        Copy-Item -LiteralPath $we.ConfigPath -Destination $backupPath -Force
+
+        $raw = [System.IO.File]::ReadAllText($we.ConfigPath, [System.Text.Encoding]::UTF8)
+        $cfg = $raw | ConvertFrom-Json
+        $userEntry = Get-WeUserConfigEntry $cfg
+        if (-not $userEntry -or -not $userEntry.general -or -not $userEntry.general.user) {
+            throw "User settings section missing in config.json"
+        }
+
+        $allowedKeys = @(
+            "fps", "playbackmaximized", "playbackfullscreen", "playbackfocus",
+            "playbackonbattery", "playbackaudio", "msaa", "postprocessing",
+            "resolution", "reflection", "videoaudiooutput", "autostart"
+        )
+        $u = $userEntry.general.user
+        foreach ($prop in $patch.PSObject.Properties) {
+            if ($allowedKeys -contains $prop.Name) {
+                $val = $prop.Value
+                if ($prop.Name -eq "fps") {
+                    $val = [Math]::Max(10, [Math]::Min(240, [int]$val))
+                }
+                if ($u.PSObject.Properties[$prop.Name]) {
+                    $u.($prop.Name) = $val
+                } else {
+                    $u | Add-Member -NotePropertyName $prop.Name -NotePropertyValue $val -Force
+                }
+            }
+        }
+
+        $outJson = $cfg | ConvertTo-Json -Depth 16
+        [System.IO.File]::WriteAllText($we.ConfigPath, $outJson, [System.Text.UTF8Encoding]::new($false))
+    } catch {
+        Write-Output (ConvertTo-AsciiJson @{ ok = $false; error = $_.Exception.Message })
+        return
+    }
+
+    # Relaunch Wallpaper Engine cleanly if it was running before
+    if ($wasRunning) {
+        Start-Process -FilePath $we.Exe -WindowStyle Hidden
+        [void](Test-WeDesktopWindowActive)
+        for ($i = 0; $i -lt 25; $i++) {
+            Start-Sleep -Milliseconds 200
+            try { if ([YasbWpeProbe]::HasTrayWindow()) { break } } catch {}
+        }
+        if (-not $wasActive) {
+            Start-Sleep -Milliseconds 350
+            [void](Invoke-WeExeRaw $we.Exe "-control stop")
+        }
+    }
+
+    Write-Output (ConvertTo-AsciiJson @{
+        ok        = $true
+        restarted = $wasRunning
+        settings  = (Get-GlobalSettingsObj $we.ConfigPath)
+    })
+    return
+}
+
+# ── -GetProperties mode ──────────────────────────────────────────────────────
+if ($GetProperties) {
+    $pjPath = Normalize-FullPath $GetProperties
+    if (-not (Test-Path -LiteralPath $pjPath)) {
+        Write-Output (ConvertTo-AsciiJson @{ ok = $false; error = "project.json not found" })
+        return
+    }
+    $projDir = Split-Path -Parent $pjPath
+    try {
+        $raw = [System.IO.File]::ReadAllText($pjPath, [System.Text.Encoding]::UTF8)
+        $meta = $raw | ConvertFrom-Json
+    } catch {
+        Write-Output (ConvertTo-AsciiJson @{ ok = $false; error = "Failed to parse project.json" })
+        return
+    }
+
+    $localeMap = Load-WeLocaleMap $we.Dir
+    $monIdx = if ($Monitor -ge 0) { $Monitor } else { 0 }
+    $saved = Get-SavedWProperties $we.ConfigPath $projDir $monIdx
+
+    $rawType = ([string]$meta.type).Trim().ToLowerInvariant()
+    if (-not $rawType) { $rawType = "scene" }
+    $supportsAudio = $false
+    if ($meta.general -and $null -ne $meta.general.supportsaudioprocessing) {
+        $supportsAudio = Normalize-BoolVal $meta.general.supportsaudioprocessing $false
+    }
+
+    # Parse custom project.json properties
+    $propsList = New-Object System.Collections.Generic.List[object]
+    $seenKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+    if ($meta.general -and $meta.general.properties) {
+        $idxCounter = 100
+        foreach ($p in $meta.general.properties.PSObject.Properties) {
+            $key = $p.Name
+            $def = $p.Value
+            if (-not $def) { continue }
+            $ptype = ([string]$def.type).Trim().ToLowerInvariant()
+            if (-not $ptype) { continue }
+            # Skip uneditable complex engine-only types
+            if ($ptype -notin @("color", "bool", "slider", "combo", "textinput", "text", "file")) { continue }
+
+            [void]$seenKeys.Add($key)
+            $order = if ($null -ne $def.order) { [int]$def.order } else { $idxCounter++ }
+            $label = Clean-PropertyLabel ([string]$def.text) $key $localeMap
+            $hasSaved = $saved.ContainsKey($key)
+
+            $defVal = $def.value
+            $curVal = if ($hasSaved) { $saved[$key] } else { $defVal }
+
+            $itemObj = @{
+                key          = $key
+                type         = $ptype
+                label        = $label
+                order        = $order
+                builtin      = $false
+                condition    = if ($def.condition) { [string]$def.condition } else { "" }
+                defaultValue = $defVal
+                value        = $curVal
+            }
+
+            if ($ptype -eq "bool") {
+                $itemObj["defaultValue"] = Normalize-BoolVal $defVal $false
+                $itemObj["value"] = Normalize-BoolVal $curVal $itemObj["defaultValue"]
+            } elseif ($ptype -eq "slider") {
+                $minV = if ($null -ne $def.min) { [double]$def.min } else { 0.0 }
+                $maxV = if ($null -ne $def.max) { [double]$def.max } else { 100.0 }
+                $dNum = try { [double]$defVal } catch { $minV }
+                $cNum = try { [double]$curVal } catch { $dNum }
+                $prec = if ($null -ne $def.precision) { [int]$def.precision } elseif ($maxV -le 5) { 2 } else { 0 }
+                $step = if ($null -ne $def.step) { [double]$def.step } elseif ($prec -gt 0) { [Math]::Pow(10, -$prec) } else { 1.0 }
+                $itemObj["min"] = $minV
+                $itemObj["max"] = $maxV
+                $itemObj["step"] = $step
+                $itemObj["precision"] = $prec
+                $itemObj["defaultValue"] = $dNum
+                $itemObj["value"] = $cNum
+            } elseif ($ptype -eq "combo") {
+                $opts = @()
+                if ($def.options) {
+                    foreach ($o in $def.options) {
+                        if ($null -eq $o) { continue }
+                        $opts += @{
+                            label = Clean-PropertyLabel ([string]$o.label) ([string]$o.value) $localeMap
+                            value = [string]$o.value
+                        }
+                    }
+                }
+                $itemObj["options"] = $opts
+                $itemObj["defaultValue"] = [string]$defVal
+                $itemObj["value"] = [string]$curVal
+            } elseif ($ptype -eq "color") {
+                $itemObj["defaultValue"] = if ($defVal) { [string]$defVal } else { "0 0 0" }
+                $itemObj["value"] = if ($curVal) { [string]$curVal } else { $itemObj["defaultValue"] }
+            } else {
+                $itemObj["defaultValue"] = if ($null -ne $defVal) { [string]$defVal } else { "" }
+                $itemObj["value"] = if ($null -ne $curVal) { [string]$curVal } else { "" }
+            }
+
+            $propsList.Add([PSCustomObject]$itemObj)
+        }
+    }
+
+    $sortedProps = @($propsList | Sort-Object order, label)
+
+    # Built-in standard Wallpaper Engine controls (playback rate, volume, alignment, audio processing)
+    $builtinList = New-Object System.Collections.Generic.List[object]
+
+    if (-not $seenKeys.Contains("volume")) {
+        $volVal = if ($saved.ContainsKey("volume")) { [int]$saved["volume"] } else { 100 }
+        $builtinList.Add([PSCustomObject]@{
+            key          = "volume"
+            type         = "slider"
+            label        = "Volume"
+            order        = 1
+            builtin      = $true
+            min          = 0
+            max          = 100
+            step         = 1
+            precision    = 0
+            defaultValue = 100
+            value        = $volVal
+        })
+    }
+
+    if ($rawType -in @("video", "scene") -and -not $seenKeys.Contains("rate")) {
+        $rateVal = if ($saved.ContainsKey("rate")) { [int]$saved["rate"] } else { 100 }
+        $builtinList.Add([PSCustomObject]@{
+            key          = "rate"
+            type         = "slider"
+            label        = "Playback rate (%)"
+            order        = 2
+            builtin      = $true
+            min          = 10
+            max          = 200
+            step         = 5
+            precision    = 0
+            defaultValue = 100
+            value        = $rateVal
+        })
+    }
+
+    if ($supportsAudio -and -not $seenKeys.Contains("audioprocessing")) {
+        $apVal = if ($saved.ContainsKey("audioprocessing")) { Normalize-BoolVal $saved["audioprocessing"] $true } else { $true }
+        $builtinList.Add([PSCustomObject]@{
+            key          = "audioprocessing"
+            type         = "bool"
+            label        = "Audio recording"
+            order        = 3
+            builtin      = $true
+            defaultValue = $true
+            value        = $apVal
+        })
+    }
+
+    if ($rawType -in @("video", "scene") -and -not $seenKeys.Contains("alignment")) {
+        $alVal = if ($saved.ContainsKey("alignment")) { [string]$saved["alignment"] } else { "cover" }
+        $builtinList.Add([PSCustomObject]@{
+            key          = "alignment"
+            type         = "combo"
+            label        = "Alignment"
+            order        = 4
+            builtin      = $true
+            defaultValue = "cover"
+            value        = $alVal
+            options      = @(
+                @{ label = "Cover";   value = "cover" },
+                @{ label = "Center";  value = "center" },
+                @{ label = "Stretch"; value = "stretch" },
+                @{ label = "Free";    value = "free" }
+            )
+        })
+    }
+
+    $activeInfo = Get-ActiveWeFromConfig $we.ConfigPath
+    $isActive = (Test-WeDesktopWindowActive) -and $activeInfo.ActiveDir -and $activeInfo.ActiveDir.Equals($projDir, [System.StringComparison]::OrdinalIgnoreCase)
+
+    Write-Output (ConvertTo-AsciiJson @{
+        ok          = $true
+        projectPath = $pjPath
+        dir         = $projDir
+        title       = if ($meta.title) { [string]$meta.title } else { Split-Path -Leaf $projDir }
+        type        = $rawType
+        isActive    = $isActive
+        properties  = $sortedProps
+        builtin     = $builtinList.ToArray()
+    })
+    return
+}
+
+# ── -ApplyProperties mode ────────────────────────────────────────────────────
+if ($ApplyProperties) {
+    if (-not $we.Installed) {
+        Write-Output (ConvertTo-AsciiJson @{ ok = $false; error = "Wallpaper Engine not installed" })
+        return
+    }
+    if (-not $we.Running) {
+        Write-Output (ConvertTo-AsciiJson @{ ok = $false; error = "Wallpaper Engine is not running" })
+        return
+    }
+
+    $cleanJson = Decode-JsonArg $ApplyProperties
+    # Validate and re-serialize strict double-quoted JSON before passing to wallpaper64.exe
+    try {
+        $parsedProps = $cleanJson | ConvertFrom-Json
+        $cleanJson = ConvertTo-AsciiJson $parsedProps 6
+    } catch {
+        Write-Output (ConvertTo-AsciiJson @{ ok = $false; error = "Invalid properties JSON" })
+        return
+    }
+
+    # Wallpaper Engine scans GetCommandLineW literally between RAW~( and )~END (no backslash-escaping!)
+    $rawArgs = "-control applyProperties -properties RAW~($cleanJson)~END"
+    if ($Monitor -ge 0) {
+        $rawArgs += " -monitor $Monitor"
+    }
+    $ok = Invoke-WeExeRaw $we.Exe $rawArgs
+    Write-Output (ConvertTo-AsciiJson @{
+        ok      = $ok
+        applied = $cleanJson
+    })
+    return
+}
+
+# ── -Close mode ──────────────────────────────────────────────────────────────
 if ($Close) {
     if ($we.Installed -and $we.Running) {
         if ($Monitor -ge 0) {
@@ -390,6 +1016,7 @@ if ($Close) {
     return
 }
 
+# ── -Apply mode ──────────────────────────────────────────────────────────────
 if ($Apply) {
     if (-not $we.Installed) {
         Write-Output (ConvertTo-AsciiJson @{ ok = $false; error = "Wallpaper Engine not installed" })
@@ -404,7 +1031,6 @@ if ($Apply) {
     # Ensure Wallpaper Engine is running before sending -control openWallpaper
     if (-not $we.Running) {
         Start-Process -FilePath $we.Exe -WindowStyle Hidden
-        # Load YasbWpeProbe for tray detection
         [void](Test-WeDesktopWindowActive)
         for ($i = 0; $i -lt 30; $i++) {
             Start-Sleep -Milliseconds 200
@@ -482,10 +1108,6 @@ function Get-SubscribedWorkshopInfo([string]$WeDir, $SteamLibs) {
                 $cacheUser64 = [string]$obj.user
             }
             if ($obj -and ($null -ne $obj.wallpapers)) {
-                # Schema-proof extraction: match any 7-12 digit Workshop ID appearing inside
-                # the wallpapers payload (whether array or map, under any field name or path).
-                # Since IDs are checked against actual directories in workshop\content\431960,
-                # unrelated numeric fields (timestamps/sizes) cannot false-match folder names.
                 $wpJson = $obj.wallpapers | ConvertTo-Json -Depth 6 -Compress
                 if ($wpJson) {
                     foreach ($m in [regex]::Matches($wpJson, '(?<!\d)(\d{7,12})(?!\d)')) {
@@ -585,14 +1207,20 @@ function Get-SubscribedWorkshopInfo([string]$WeDir, $SteamLibs) {
     }
 }
 
-# Default / -Scan mode
+# ── Default / -Scan mode ─────────────────────────────────────────────────────
+$bridgeExe = Ensure-SteamBridgeExe
+$steamRunning = [bool](Get-Process -Name "steam" -ErrorAction SilentlyContinue)
+
 if (-not $we.Installed) {
     Write-Output (ConvertTo-AsciiJson @{
         installed         = $false
         running           = $false
         active            = $false
+        steamRunning      = $steamRunning
+        weDir             = ""
         exePath           = ""
         configPath        = ""
+        steamBridgePath   = $bridgeExe
         workshopCachePath = ""
         subscriptionsPath = ""
         activeDir         = ""
@@ -601,6 +1229,7 @@ if (-not $we.Installed) {
         activeTitle       = ""
         workshopCount     = 0
         defaultCount      = 0
+        globalSettings    = @{}
         items             = @()
     })
     return
@@ -609,6 +1238,7 @@ if (-not $we.Installed) {
 $activeWindow = Test-WeDesktopWindowActive
 $activeInfo = Get-ActiveWeFromConfig $we.ConfigPath
 $subInfo = Get-SubscribedWorkshopInfo $we.Dir $we.SteamLibs
+$globalSettings = Get-GlobalSettingsObj $we.ConfigPath
 
 $items = New-Object System.Collections.Generic.List[object]
 $seenDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
@@ -679,8 +1309,11 @@ Write-Output (ConvertTo-AsciiJson @{
     installed         = $true
     running           = $we.Running
     active            = $activeWindow
+    steamRunning      = $steamRunning
+    weDir             = $we.Dir
     exePath           = $we.Exe
     configPath        = $we.ConfigPath
+    steamBridgePath   = $bridgeExe
     workshopCachePath = $subInfo.WorkshopCachePath
     subscriptionsPath = $subInfo.SubscriptionsPath
     activeDir         = if ($activeWindow) { $activeInfo.ActiveDir } else { "" }
@@ -689,5 +1322,6 @@ Write-Output (ConvertTo-AsciiJson @{
     activeTitle       = if ($activeWindow) { $activeInfo.ActiveTitle } else { "" }
     workshopCount     = $workshopCount
     defaultCount      = $defaultCount
+    globalSettings    = $globalSettings
     items             = $items.ToArray()
 })

@@ -1,0 +1,1159 @@
+// Steamworks ISteamUGC bridge for Wallpaper Engine (AppID 431960).
+// Compiled on-demand via Windows built-in .NET Framework csc.exe (zero external deps).
+// Uses Wallpaper Engine's own steam_api64.dll via official Valve Steamworks flat C API.
+
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+namespace WeSteamBridge
+{
+    internal static class Program
+    {
+        private const uint WE_APP_ID = 431960;
+        private const int CB_UGC_QUERY_COMPLETED = 3401;
+        private const int CB_SUBSCRIBE_RESULT = 1313;
+        private const int CB_UNSUBSCRIBE_RESULT = 1315;
+
+        // EItemState flags
+        private const uint ITEM_SUBSCRIBED = 1;
+        private const uint ITEM_INSTALLED = 4;
+        private const uint ITEM_NEEDS_UPDATE = 8;
+        private const uint ITEM_DOWNLOADING = 16;
+        private const uint ITEM_DOWNLOAD_PENDING = 32;
+        private const uint ITEM_DISABLED_LOCALLY = 64;
+
+        // EUGCQuery values
+        private const int Q_RANKED_BY_VOTE = 0;
+        private const int Q_RANKED_BY_PUB_DATE = 1;
+        private const int Q_RANKED_BY_TREND = 3;
+        private const int Q_RANKED_BY_VOTES_UP = 10;
+        private const int Q_RANKED_BY_TEXT_SEARCH = 11;
+        private const int Q_RANKED_BY_SUBSCRIPTIONS = 12;
+        private const int Q_RANKED_BY_UPDATED_DATE = 19;
+
+        // EUGCMatchingUGCType
+        private const int MATCH_ITEMS = 0;
+        private const int MATCH_ITEMS_READY = 2;
+
+        // EItemStatistic
+        private const int STAT_NUM_SUBSCRIPTIONS = 0;
+        private const int STAT_NUM_FAVORITES = 1;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool SetDllDirectoryW(string lpPathName);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr LoadLibraryW(string lpLibFileName);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+        private static extern IntPtr GetProcAddress(IntPtr hModule, string lpProcName);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT { public int X; public int Y; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr FindWindowW(string lpClassName, string lpWindowName);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetCursorPos(out POINT lpPoint);
+
+        [DllImport("user32.dll")]
+        private static extern short GetAsyncKeyState(int vKey);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+        private static void RunWatchOutside(string windowTitle)
+        {
+            try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { } // PER_MONITOR_AWARE_V2
+
+            IntPtr hwnd = IntPtr.Zero;
+            for (int w = 0; w < 40; w++)
+            {
+                hwnd = FindWindowW(null, windowTitle);
+                if (hwnd != IntPtr.Zero && IsWindowVisible(hwnd)) break;
+                Thread.Sleep(25);
+            }
+            if (hwnd == IntPtr.Zero)
+            {
+                Console.WriteLine("{\"ok\":true,\"outside\":false,\"reason\":\"not_found\"}");
+                return;
+            }
+
+            // Wait for any initial mouse click that opened the window to settle
+            Thread.Sleep(180);
+            bool prevDown = IsAnyMouseDown();
+
+            while (IsWindow(hwnd) && IsWindowVisible(hwnd))
+            {
+                bool nowDown = IsAnyMouseDown();
+                if (nowDown && !prevDown)
+                {
+                    POINT pt;
+                    RECT r;
+                    if (GetCursorPos(out pt) && GetWindowRect(hwnd, out r))
+                    {
+                        bool inside = pt.X >= r.Left && pt.X <= r.Right && pt.Y >= r.Top && pt.Y <= r.Bottom;
+                        if (!inside)
+                        {
+                            Console.WriteLine("{\"ok\":true,\"outside\":true}");
+                            return;
+                        }
+                    }
+                }
+                prevDown = nowDown;
+                Thread.Sleep(30);
+            }
+
+            Console.WriteLine("{\"ok\":true,\"outside\":false,\"reason\":\"closed\"}");
+        }
+
+        private static bool IsAnyMouseDown()
+        {
+            return (GetAsyncKeyState(0x01) & 0x8000) != 0
+                || (GetAsyncKeyState(0x02) & 0x8000) != 0
+                || (GetAsyncKeyState(0x04) & 0x8000) != 0;
+        }
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int SteamAPI_InitFlat_Del(IntPtr pOutErrMsg);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        private delegate bool SteamAPI_Init_Del();
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate void SteamAPI_Shutdown_Del();
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate void SteamAPI_RunCallbacks_Del();
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate IntPtr GetInterface_Del();
+
+        // ISteamUtils
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        private delegate bool IsAPICallCompleted_Del(IntPtr self, ulong hCall, [MarshalAs(UnmanagedType.I1)] out bool pbFailed);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        private delegate bool GetAPICallResult_Del(IntPtr self, ulong hCall, IntPtr pCallback, int cubCallback, int iCallbackExpected, [MarshalAs(UnmanagedType.I1)] out bool pbFailed);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int GetAPICallFailureReason_Del(IntPtr self, ulong hCall);
+
+        // ISteamUGC
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate ulong CreateQueryAllUGCRequestPage_Del(IntPtr self, int eQueryType, int eMatchType, uint creatorAppId, uint consumerAppId, uint unPage);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate ulong CreateQueryUGCDetailsRequest_Del(IntPtr self, [In] ulong[] ids, uint count);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate ulong SendQueryUGCRequest_Del(IntPtr self, ulong handle);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        private delegate bool ReleaseQueryUGCRequest_Del(IntPtr self, ulong handle);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        private delegate bool GetQueryUGCResult_Del(IntPtr self, ulong handle, uint index, out SteamUGCDetails_t pDetails);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        private delegate bool GetQueryUGCPreviewURL_Del(IntPtr self, ulong handle, uint index, IntPtr pchURL, uint cchURLSize);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        private delegate bool GetQueryUGCStatistic_Del(IntPtr self, ulong handle, uint index, int eStatType, out ulong pStatValue);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        private delegate bool AddRequiredTag_Del(IntPtr self, ulong handle, IntPtr pTagName);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        private delegate bool AddRequiredTagGroup_Del(IntPtr self, ulong handle, IntPtr pTagGroups);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        private delegate bool AddExcludedTag_Del(IntPtr self, ulong handle, IntPtr pTagName);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        private delegate bool SetMatchAnyTag_Del(IntPtr self, ulong handle, [MarshalAs(UnmanagedType.I1)] bool bMatchAny);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        private delegate bool SetSearchText_Del(IntPtr self, ulong handle, IntPtr pSearchText);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        private delegate bool SetRankedByTrendDays_Del(IntPtr self, ulong handle, uint unDays);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        private delegate bool SetReturnLongDescription_Del(IntPtr self, ulong handle, [MarshalAs(UnmanagedType.I1)] bool bLong);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        private delegate bool SetAllowCachedResponse_Del(IntPtr self, ulong handle, uint unMaxAgeSeconds);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate ulong SubscribeItem_Del(IntPtr self, ulong publishedFileId);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate ulong UnsubscribeItem_Del(IntPtr self, ulong publishedFileId);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        private delegate bool DownloadItem_Del(IntPtr self, ulong publishedFileId, [MarshalAs(UnmanagedType.I1)] bool bHighPriority);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate uint GetItemState_Del(IntPtr self, ulong publishedFileId);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        private delegate bool GetItemInstallInfo_Del(IntPtr self, ulong publishedFileId, out ulong punSizeOnDisk, IntPtr pchFolder, uint cchFolderSize, out uint punTimeStamp);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        private delegate bool GetItemDownloadInfo_Del(IntPtr self, ulong publishedFileId, out ulong punBytesDownloaded, out ulong punBytesTotal);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate uint GetNumSubscribedItems_v20_Del(IntPtr self, [MarshalAs(UnmanagedType.I1)] bool bIncludeLocallyDisabled);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate uint GetNumSubscribedItems_v18_Del(IntPtr self);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate uint GetSubscribedItems_v20_Del(IntPtr self, [In, Out] ulong[] pvecPublishedFileID, uint cMaxEntries, [MarshalAs(UnmanagedType.I1)] bool bIncludeLocallyDisabled);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate uint GetSubscribedItems_v18_Del(IntPtr self, [In, Out] ulong[] pvecPublishedFileID, uint cMaxEntries);
+
+        [StructLayout(LayoutKind.Sequential, Pack = 8)]
+        private struct SteamParamStringArray_t
+        {
+            public IntPtr m_ppStrings;
+            public int m_nNumStrings;
+        }
+
+        [StructLayout(LayoutKind.Sequential, Pack = 8)]
+        private struct SteamUGCQueryCompleted_t
+        {
+            public ulong m_handle;
+            public int m_eResult;
+            public uint m_unNumResultsReturned;
+            public uint m_unTotalMatchingResults;
+            [MarshalAs(UnmanagedType.I1)]
+            public bool m_bCachedData;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 256)]
+            public byte[] m_rgchNextCursor;
+        }
+
+        [StructLayout(LayoutKind.Sequential, Pack = 8)]
+        private struct RemoteStorageSubscribeResult_t
+        {
+            public int m_eResult;
+            public ulong m_nPublishedFileId;
+        }
+
+        [StructLayout(LayoutKind.Sequential, Pack = 8)]
+        private struct SteamUGCDetails_t
+        {
+            public ulong m_nPublishedFileId;
+            public int m_eResult;
+            public int m_eFileType;
+            public uint m_nCreatorAppID;
+            public uint m_nConsumerAppID;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 129)]
+            public byte[] m_rgchTitle;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 8000)]
+            public byte[] m_rgchDescription;
+            public ulong m_ulSteamIDOwner;
+            public uint m_rtimeCreated;
+            public uint m_rtimeUpdated;
+            public uint m_rtimeAddedToUserList;
+            public int m_eVisibility;
+            [MarshalAs(UnmanagedType.I1)]
+            public bool m_bBanned;
+            [MarshalAs(UnmanagedType.I1)]
+            public bool m_bAcceptedForUse;
+            [MarshalAs(UnmanagedType.I1)]
+            public bool m_bTagsTruncated;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 1025)]
+            public byte[] m_rgchTags;
+            public ulong m_hFile;
+            public ulong m_hPreviewFile;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 260)]
+            public byte[] m_pchFileName;
+            public int m_nFileSize;
+            public int m_nPreviewFileSize;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 256)]
+            public byte[] m_rgchURL;
+            public uint m_unVotesUp;
+            public uint m_unVotesDown;
+            public float m_flScore;
+            public uint m_unNumChildren;
+            public ulong m_ulTotalFilesSize;
+        }
+
+        // Loaded function pointers
+        private static IntPtr hDll = IntPtr.Zero;
+        private static IntPtr pUGC = IntPtr.Zero;
+        private static IntPtr pUtils = IntPtr.Zero;
+        private static int ugcApiVersion = 20;
+
+        private static SteamAPI_Shutdown_Del fnShutdown;
+        private static SteamAPI_RunCallbacks_Del fnRunCallbacks;
+        private static IsAPICallCompleted_Del fnIsAPICallCompleted;
+        private static GetAPICallResult_Del fnGetAPICallResult;
+        private static GetAPICallFailureReason_Del fnGetAPICallFailureReason;
+        private static CreateQueryAllUGCRequestPage_Del fnCreateQueryAll;
+        private static CreateQueryUGCDetailsRequest_Del fnCreateQueryDetails;
+        private static SendQueryUGCRequest_Del fnSendQuery;
+        private static ReleaseQueryUGCRequest_Del fnReleaseQuery;
+        private static GetQueryUGCResult_Del fnGetQueryResult;
+        private static GetQueryUGCPreviewURL_Del fnGetPreviewUrl;
+        private static GetQueryUGCStatistic_Del fnGetStat;
+        private static AddRequiredTag_Del fnAddRequiredTag;
+        private static AddRequiredTagGroup_Del fnAddRequiredTagGroup;
+        private static AddExcludedTag_Del fnAddExcludedTag;
+        private static SetMatchAnyTag_Del fnSetMatchAnyTag;
+        private static SetSearchText_Del fnSetSearchText;
+        private static SetRankedByTrendDays_Del fnSetTrendDays;
+        private static SetReturnLongDescription_Del fnSetLongDesc;
+        private static SetAllowCachedResponse_Del fnSetAllowCached;
+        private static SubscribeItem_Del fnSubscribe;
+        private static UnsubscribeItem_Del fnUnsubscribe;
+        private static DownloadItem_Del fnDownloadItem;
+        private static GetItemState_Del fnGetItemState;
+        private static GetItemInstallInfo_Del fnGetInstallInfo;
+        private static GetItemDownloadInfo_Del fnGetDownloadInfo;
+        private static GetNumSubscribedItems_v20_Del fnGetNumSubV20;
+        private static GetNumSubscribedItems_v18_Del fnGetNumSubV18;
+        private static GetSubscribedItems_v20_Del fnGetSubItemsV20;
+        private static GetSubscribedItems_v18_Del fnGetSubItemsV18;
+
+        private static T LoadProc<T>(string name, bool required = true) where T : class
+        {
+            IntPtr p = GetProcAddress(hDll, name);
+            if (p == IntPtr.Zero)
+            {
+                if (required) throw new Exception("Missing Steamworks export: " + name);
+                return null;
+            }
+            return Marshal.GetDelegateForFunctionPointer(p, typeof(T)) as T;
+        }
+
+        private static IntPtr AllocUtf8(string s)
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(s ?? "");
+            IntPtr ptr = Marshal.AllocHGlobal(bytes.Length + 1);
+            Marshal.Copy(bytes, 0, ptr, bytes.Length);
+            Marshal.WriteByte(ptr, bytes.Length, 0);
+            return ptr;
+        }
+
+        private static string ReadUtf8(byte[] buf)
+        {
+            if (buf == null || buf.Length == 0) return "";
+            int len = Array.IndexOf(buf, (byte)0);
+            if (len < 0) len = buf.Length;
+            return Encoding.UTF8.GetString(buf, 0, len);
+        }
+
+        private static string ReadUtf8Ptr(IntPtr ptr, int maxLen)
+        {
+            if (ptr == IntPtr.Zero) return "";
+            byte[] buf = new byte[maxLen];
+            Marshal.Copy(ptr, buf, 0, maxLen);
+            return ReadUtf8(buf);
+        }
+
+        private static bool InitSteam(string weDir, out string errMsg)
+        {
+            errMsg = "";
+            string binDir = Path.Combine(weDir, "bin");
+            string dllPath = Path.Combine(binDir, "steam_api64.dll");
+            if (!File.Exists(dllPath))
+            {
+                dllPath = Path.Combine(weDir, "steam_api64.dll");
+                binDir = weDir;
+            }
+            if (!File.Exists(dllPath))
+            {
+                errMsg = "steam_api64.dll not found in Wallpaper Engine directory.";
+                return false;
+            }
+
+            Environment.SetEnvironmentVariable("SteamAppId", WE_APP_ID.ToString(CultureInfo.InvariantCulture));
+            Environment.SetEnvironmentVariable("SteamGameId", WE_APP_ID.ToString(CultureInfo.InvariantCulture));
+            SetDllDirectoryW(binDir);
+
+            hDll = LoadLibraryW(dllPath);
+            if (hDll == IntPtr.Zero)
+            {
+                errMsg = "Failed to load steam_api64.dll (Win32 error " + Marshal.GetLastWin32Error() + ").";
+                return false;
+            }
+
+            var fnInitFlat = LoadProc<SteamAPI_InitFlat_Del>("SteamAPI_InitFlat", false);
+            if (fnInitFlat != null)
+            {
+                IntPtr msgBuf = Marshal.AllocHGlobal(1024);
+                try
+                {
+                    Marshal.WriteByte(msgBuf, 0, 0);
+                    int res = fnInitFlat(msgBuf);
+                    if (res != 0)
+                    {
+                        string detail = ReadUtf8Ptr(msgBuf, 1024).Trim();
+                        errMsg = string.IsNullOrEmpty(detail)
+                            ? "Steam client is not running or Wallpaper Engine (431960) is unavailable."
+                            : detail;
+                        return false;
+                    }
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(msgBuf);
+                }
+            }
+            else
+            {
+                var fnInit = LoadProc<SteamAPI_Init_Del>("SteamAPI_Init", true);
+                if (!fnInit())
+                {
+                    errMsg = "Steam client is not running. Start Steam to browse Wallpaper Engine Workshop.";
+                    return false;
+                }
+            }
+
+            fnShutdown = LoadProc<SteamAPI_Shutdown_Del>("SteamAPI_Shutdown");
+            fnRunCallbacks = LoadProc<SteamAPI_RunCallbacks_Del>("SteamAPI_RunCallbacks");
+
+            // Resolve versioned SteamUGC getter (newest first)
+            GetInterface_Del fnGetUgc = null;
+            int[] ugcVersions = new[] { 20, 18, 17, 16, 15 };
+            foreach (int v in ugcVersions)
+            {
+                fnGetUgc = LoadProc<GetInterface_Del>(string.Format("SteamAPI_SteamUGC_v{0:D3}", v), false);
+                if (fnGetUgc != null)
+                {
+                    ugcApiVersion = v;
+                    break;
+                }
+            }
+            if (fnGetUgc == null)
+            {
+                errMsg = "Unsupported steam_api64.dll version (no SteamUGC getter found).";
+                return false;
+            }
+
+            GetInterface_Del fnGetUtils = null;
+            int[] utilsVersions = new[] { 10, 9, 8 };
+            foreach (int v in utilsVersions)
+            {
+                fnGetUtils = LoadProc<GetInterface_Del>(string.Format("SteamAPI_SteamUtils_v{0:D3}", v), false);
+                if (fnGetUtils != null) break;
+            }
+            if (fnGetUtils == null)
+            {
+                errMsg = "Unsupported steam_api64.dll version (no SteamUtils getter found).";
+                return false;
+            }
+
+            pUGC = fnGetUgc();
+            pUtils = fnGetUtils();
+            if (pUGC == IntPtr.Zero || pUtils == IntPtr.Zero)
+            {
+                errMsg = "Steamworks interfaces failed to initialize.";
+                return false;
+            }
+
+            fnIsAPICallCompleted = LoadProc<IsAPICallCompleted_Del>("SteamAPI_ISteamUtils_IsAPICallCompleted");
+            fnGetAPICallResult = LoadProc<GetAPICallResult_Del>("SteamAPI_ISteamUtils_GetAPICallResult");
+            fnGetAPICallFailureReason = LoadProc<GetAPICallFailureReason_Del>("SteamAPI_ISteamUtils_GetAPICallFailureReason", false);
+
+            fnCreateQueryAll = LoadProc<CreateQueryAllUGCRequestPage_Del>("SteamAPI_ISteamUGC_CreateQueryAllUGCRequestPage");
+            fnCreateQueryDetails = LoadProc<CreateQueryUGCDetailsRequest_Del>("SteamAPI_ISteamUGC_CreateQueryUGCDetailsRequest");
+            fnSendQuery = LoadProc<SendQueryUGCRequest_Del>("SteamAPI_ISteamUGC_SendQueryUGCRequest");
+            fnReleaseQuery = LoadProc<ReleaseQueryUGCRequest_Del>("SteamAPI_ISteamUGC_ReleaseQueryUGCRequest");
+            fnGetQueryResult = LoadProc<GetQueryUGCResult_Del>("SteamAPI_ISteamUGC_GetQueryUGCResult");
+            fnGetPreviewUrl = LoadProc<GetQueryUGCPreviewURL_Del>("SteamAPI_ISteamUGC_GetQueryUGCPreviewURL");
+            fnGetStat = LoadProc<GetQueryUGCStatistic_Del>("SteamAPI_ISteamUGC_GetQueryUGCStatistic");
+            fnAddRequiredTag = LoadProc<AddRequiredTag_Del>("SteamAPI_ISteamUGC_AddRequiredTag");
+            fnAddRequiredTagGroup = LoadProc<AddRequiredTagGroup_Del>("SteamAPI_ISteamUGC_AddRequiredTagGroup", false);
+            fnAddExcludedTag = LoadProc<AddExcludedTag_Del>("SteamAPI_ISteamUGC_AddExcludedTag");
+            fnSetMatchAnyTag = LoadProc<SetMatchAnyTag_Del>("SteamAPI_ISteamUGC_SetMatchAnyTag");
+            fnSetSearchText = LoadProc<SetSearchText_Del>("SteamAPI_ISteamUGC_SetSearchText");
+            fnSetTrendDays = LoadProc<SetRankedByTrendDays_Del>("SteamAPI_ISteamUGC_SetRankedByTrendDays");
+            fnSetLongDesc = LoadProc<SetReturnLongDescription_Del>("SteamAPI_ISteamUGC_SetReturnLongDescription", false);
+            fnSetAllowCached = LoadProc<SetAllowCachedResponse_Del>("SteamAPI_ISteamUGC_SetAllowCachedResponse", false);
+            fnSubscribe = LoadProc<SubscribeItem_Del>("SteamAPI_ISteamUGC_SubscribeItem");
+            fnUnsubscribe = LoadProc<UnsubscribeItem_Del>("SteamAPI_ISteamUGC_UnsubscribeItem");
+            fnDownloadItem = LoadProc<DownloadItem_Del>("SteamAPI_ISteamUGC_DownloadItem");
+            fnGetItemState = LoadProc<GetItemState_Del>("SteamAPI_ISteamUGC_GetItemState");
+            fnGetInstallInfo = LoadProc<GetItemInstallInfo_Del>("SteamAPI_ISteamUGC_GetItemInstallInfo");
+            fnGetDownloadInfo = LoadProc<GetItemDownloadInfo_Del>("SteamAPI_ISteamUGC_GetItemDownloadInfo");
+
+            if (ugcApiVersion >= 20)
+            {
+                fnGetNumSubV20 = LoadProc<GetNumSubscribedItems_v20_Del>("SteamAPI_ISteamUGC_GetNumSubscribedItems");
+                fnGetSubItemsV20 = LoadProc<GetSubscribedItems_v20_Del>("SteamAPI_ISteamUGC_GetSubscribedItems");
+            }
+            else
+            {
+                fnGetNumSubV18 = LoadProc<GetNumSubscribedItems_v18_Del>("SteamAPI_ISteamUGC_GetNumSubscribedItems");
+                fnGetSubItemsV18 = LoadProc<GetSubscribedItems_v18_Del>("SteamAPI_ISteamUGC_GetSubscribedItems");
+            }
+
+            return true;
+        }
+
+        private static bool WaitForApiCall<T>(ulong hCall, int expectedCallback, int timeoutMs, out T result, out string errMsg) where T : struct
+        {
+            result = default(T);
+            errMsg = "";
+            if (hCall == 0)
+            {
+                errMsg = "Steam API call returned invalid handle.";
+                return false;
+            }
+
+            int elapsed = 0;
+            bool failed = false;
+            while (elapsed < timeoutMs)
+            {
+                fnRunCallbacks();
+                if (fnIsAPICallCompleted(pUtils, hCall, out failed))
+                    break;
+                Thread.Sleep(25);
+                elapsed += 25;
+            }
+
+            if (elapsed >= timeoutMs)
+            {
+                errMsg = "Steam Workshop request timed out.";
+                return false;
+            }
+            if (failed)
+            {
+                int reason = fnGetAPICallFailureReason != null ? fnGetAPICallFailureReason(pUtils, hCall) : -1;
+                errMsg = "Steam API call failed (reason " + reason + ").";
+                return false;
+            }
+
+            int size = Marshal.SizeOf(typeof(T));
+            IntPtr buf = Marshal.AllocHGlobal(size);
+            try
+            {
+                bool resFailed = false;
+                if (!fnGetAPICallResult(pUtils, hCall, buf, size, expectedCallback, out resFailed) || resFailed)
+                {
+                    errMsg = "Failed to read Steam API call result.";
+                    return false;
+                }
+                result = (T)Marshal.PtrToStructure(buf, typeof(T));
+                return true;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buf);
+            }
+        }
+
+        private static void AppendJsonString(StringBuilder sb, string s)
+        {
+            sb.Append('"');
+            if (s != null)
+            {
+                foreach (char c in s)
+                {
+                    switch (c)
+                    {
+                        case '"': sb.Append("\\\""); break;
+                        case '\\': sb.Append("\\\\"); break;
+                        case '\b': sb.Append("\\b"); break;
+                        case '\f': sb.Append("\\f"); break;
+                        case '\n': sb.Append("\\n"); break;
+                        case '\r': sb.Append("\\r"); break;
+                        case '\t': sb.Append("\\t"); break;
+                        default:
+                            if (c < 0x20 || c > 0x7E)
+                                sb.AppendFormat("\\u{0:x4}", (int)c);
+                            else
+                                sb.Append(c);
+                            break;
+                    }
+                }
+            }
+            sb.Append('"');
+        }
+
+        private static string GetInstallFolder(ulong id, out ulong sizeOnDisk, out uint timestamp)
+        {
+            sizeOnDisk = 0;
+            timestamp = 0;
+            IntPtr buf = Marshal.AllocHGlobal(1024);
+            try
+            {
+                if (fnGetInstallInfo(pUGC, id, out sizeOnDisk, buf, 1024, out timestamp))
+                    return ReadUtf8Ptr(buf, 1024);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buf);
+            }
+            return "";
+        }
+
+        private static void AppendItemStateFields(StringBuilder sb, ulong id)
+        {
+            uint st = fnGetItemState(pUGC, id);
+            bool subscribed = (st & ITEM_SUBSCRIBED) != 0 && (st & ITEM_DISABLED_LOCALLY) == 0;
+            bool installed = (st & ITEM_INSTALLED) != 0;
+            bool needsUpdate = (st & ITEM_NEEDS_UPDATE) != 0;
+            bool downloading = (st & ITEM_DOWNLOADING) != 0;
+            bool pending = (st & ITEM_DOWNLOAD_PENDING) != 0;
+
+            ulong dlBytes = 0, dlTotal = 0;
+            fnGetDownloadInfo(pUGC, id, out dlBytes, out dlTotal);
+
+            ulong sizeOnDisk = 0;
+            uint ts = 0;
+            string folder = installed ? GetInstallFolder(id, out sizeOnDisk, out ts) : "";
+
+            double progress = 0.0;
+            if (dlTotal > 0)
+                progress = Math.Min(1.0, (double)dlBytes / (double)dlTotal);
+            else if (installed && !needsUpdate && !downloading && !pending)
+                progress = 1.0;
+
+            sb.Append(",\"state\":").Append(st);
+            sb.Append(",\"subscribed\":").Append(subscribed ? "true" : "false");
+            sb.Append(",\"installed\":").Append(installed ? "true" : "false");
+            sb.Append(",\"needsUpdate\":").Append(needsUpdate ? "true" : "false");
+            sb.Append(",\"downloading\":").Append(downloading ? "true" : "false");
+            sb.Append(",\"downloadPending\":").Append(pending ? "true" : "false");
+            sb.Append(",\"bytesDownloaded\":").Append(dlBytes);
+            sb.Append(",\"bytesTotal\":").Append(dlTotal);
+            sb.Append(",\"progress\":").Append(progress.ToString("0.####", CultureInfo.InvariantCulture));
+            sb.Append(",\"sizeOnDisk\":").Append(sizeOnDisk);
+            sb.Append(",\"installFolder\":");
+            AppendJsonString(sb, folder);
+        }
+
+        private static void ParseTagMeta(string[] tags, out string wpType, out string rating, out string resolution)
+        {
+            wpType = "scene";
+            rating = "Everyone";
+            resolution = "";
+            foreach (string raw in tags)
+            {
+                string t = raw.Trim();
+                string low = t.ToLowerInvariant();
+                if (low == "scene" || low == "video" || low == "web" || low == "application")
+                    wpType = low;
+                else if (low == "everyone" || low == "questionable" || low == "mature")
+                    rating = t;
+                else if (low.Contains(" x ") || low.Contains("resolution") || low.StartsWith("dual ") || low.StartsWith("triple ") || low.StartsWith("portrait "))
+                    resolution = t;
+            }
+        }
+
+        private static void AppendQueryResults(StringBuilder sb, ulong handle, uint count)
+        {
+            IntPtr urlBuf = Marshal.AllocHGlobal(1024);
+            try
+            {
+                sb.Append("[");
+                bool first = true;
+                for (uint i = 0; i < count; i++)
+                {
+                    SteamUGCDetails_t d;
+                    if (!fnGetQueryResult(pUGC, handle, i, out d)) continue;
+                    if (d.m_eResult != 1 || d.m_bBanned || d.m_nPublishedFileId == 0) continue;
+
+                    if (!first) sb.Append(",");
+                    first = false;
+
+                    string title = ReadUtf8(d.m_rgchTitle).Trim();
+                    string desc = ReadUtf8(d.m_rgchDescription).Trim();
+                    if (desc.Length > 800) desc = desc.Substring(0, 800) + "...";
+
+                    string previewUrl = "";
+                    Marshal.WriteByte(urlBuf, 0, 0);
+                    if (fnGetPreviewUrl(pUGC, handle, i, urlBuf, 1024))
+                        previewUrl = ReadUtf8Ptr(urlBuf, 1024).Trim();
+
+                    string rawTags = ReadUtf8(d.m_rgchTags);
+                    string[] tags = string.IsNullOrEmpty(rawTags)
+                        ? new string[0]
+                        : rawTags.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
+                    string wpType, rating, resolution;
+                    ParseTagMeta(tags, out wpType, out rating, out resolution);
+
+                    ulong subs = 0, favs = 0;
+                    fnGetStat(pUGC, handle, i, STAT_NUM_SUBSCRIPTIONS, out subs);
+                    fnGetStat(pUGC, handle, i, STAT_NUM_FAVORITES, out favs);
+
+                    ulong fileSize = d.m_ulTotalFilesSize > 0
+                        ? d.m_ulTotalFilesSize
+                        : (d.m_nFileSize > 0 ? (ulong)d.m_nFileSize : 0UL);
+
+                    sb.Append("{\"id\":");
+                    AppendJsonString(sb, d.m_nPublishedFileId.ToString(CultureInfo.InvariantCulture));
+                    sb.Append(",\"title\":");
+                    AppendJsonString(sb, title);
+                    sb.Append(",\"description\":");
+                    AppendJsonString(sb, desc);
+                    sb.Append(",\"previewUrl\":");
+                    AppendJsonString(sb, previewUrl);
+                    sb.Append(",\"type\":");
+                    AppendJsonString(sb, wpType);
+                    sb.Append(",\"rating\":");
+                    AppendJsonString(sb, rating);
+                    sb.Append(",\"resolution\":");
+                    AppendJsonString(sb, resolution);
+                    sb.Append(",\"tags\":[");
+                    for (int t = 0; t < tags.Length; t++)
+                    {
+                        if (t > 0) sb.Append(",");
+                        AppendJsonString(sb, tags[t].Trim());
+                    }
+                    sb.Append("]");
+                    sb.Append(",\"fileSize\":").Append(fileSize);
+                    sb.Append(",\"votesUp\":").Append(d.m_unVotesUp);
+                    sb.Append(",\"votesDown\":").Append(d.m_unVotesDown);
+                    sb.Append(",\"score\":").Append(d.m_flScore.ToString("0.####", CultureInfo.InvariantCulture));
+                    sb.Append(",\"subscriptions\":").Append(subs);
+                    sb.Append(",\"favorites\":").Append(favs);
+                    sb.Append(",\"created\":").Append(d.m_rtimeCreated);
+                    sb.Append(",\"updated\":").Append(d.m_rtimeUpdated);
+                    sb.Append(",\"authorSteamId\":");
+                    AppendJsonString(sb, d.m_ulSteamIDOwner.ToString(CultureInfo.InvariantCulture));
+                    AppendItemStateFields(sb, d.m_nPublishedFileId);
+                    sb.Append("}");
+                }
+                sb.Append("]");
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(urlBuf);
+            }
+        }
+
+        private static void AddTagGroup(ulong handle, string pipeSeparated)
+        {
+            if (fnAddRequiredTagGroup == null || string.IsNullOrEmpty(pipeSeparated)) return;
+            string[] parts = pipeSeparated.Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 0) return;
+            if (parts.Length == 1)
+            {
+                IntPtr pOne = AllocUtf8(parts[0].Trim());
+                try { fnAddRequiredTag(pUGC, handle, pOne); }
+                finally { Marshal.FreeHGlobal(pOne); }
+                return;
+            }
+
+            List<IntPtr> strPtrs = new List<IntPtr>();
+            IntPtr arrPtr = IntPtr.Zero;
+            IntPtr structPtr = IntPtr.Zero;
+            try
+            {
+                foreach (string p in parts)
+                {
+                    string t = p.Trim();
+                    if (!string.IsNullOrEmpty(t))
+                        strPtrs.Add(AllocUtf8(t));
+                }
+                if (strPtrs.Count == 0) return;
+
+                arrPtr = Marshal.AllocHGlobal(IntPtr.Size * strPtrs.Count);
+                for (int i = 0; i < strPtrs.Count; i++)
+                    Marshal.WriteIntPtr(arrPtr, i * IntPtr.Size, strPtrs[i]);
+
+                SteamParamStringArray_t sa = new SteamParamStringArray_t
+                {
+                    m_ppStrings = arrPtr,
+                    m_nNumStrings = strPtrs.Count
+                };
+                structPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(SteamParamStringArray_t)));
+                Marshal.StructureToPtr(sa, structPtr, false);
+                fnAddRequiredTagGroup(pUGC, handle, structPtr);
+            }
+            finally
+            {
+                if (structPtr != IntPtr.Zero) Marshal.FreeHGlobal(structPtr);
+                if (arrPtr != IntPtr.Zero) Marshal.FreeHGlobal(arrPtr);
+                foreach (IntPtr p in strPtrs) Marshal.FreeHGlobal(p);
+            }
+        }
+
+        private static void WriteError(string msg, bool steamRunning = true)
+        {
+            var sb = new StringBuilder();
+            sb.Append("{\"ok\":false,\"steamRunning\":");
+            sb.Append(steamRunning ? "true" : "false");
+            sb.Append(",\"error\":");
+            AppendJsonString(sb, msg);
+            sb.Append("}");
+            Console.WriteLine(sb.ToString());
+        }
+
+        private static int Main(string[] args)
+        {
+            Console.OutputEncoding = new UTF8Encoding(false);
+
+            string weDir = "";
+            string cmd = "";
+            string sort = "trend";
+            uint page = 1;
+            uint trendDays = 7;
+            string searchText = "";
+            bool matchAny = false;
+            bool kickDownload = false;
+            List<string> reqTags = new List<string>();
+            List<string> reqGroups = new List<string>();
+            List<string> exclTags = new List<string>();
+            List<string> positional = new List<string>();
+
+            for (int i = 0; i < args.Length; i++)
+            {
+                string a = args[i];
+                if (a == "--we-dir" && i + 1 < args.Length) weDir = args[++i];
+                else if (a == "--sort" && i + 1 < args.Length) sort = args[++i].ToLowerInvariant();
+                else if (a == "--page" && i + 1 < args.Length) uint.TryParse(args[++i], out page);
+                else if (a == "--trend-days" && i + 1 < args.Length) uint.TryParse(args[++i], out trendDays);
+                else if (a == "--q" && i + 1 < args.Length) searchText = args[++i];
+                else if (a == "--req-tag" && i + 1 < args.Length) reqTags.Add(args[++i]);
+                else if (a == "--req-group" && i + 1 < args.Length) reqGroups.Add(args[++i]);
+                else if (a == "--excl-tag" && i + 1 < args.Length) exclTags.Add(args[++i]);
+                else if (a == "--match-any") matchAny = true;
+                else if (a == "--kick") kickDownload = true;
+                else if (string.IsNullOrEmpty(cmd)) cmd = a.ToLowerInvariant();
+                else positional.Add(a);
+            }
+
+            if (string.IsNullOrEmpty(weDir))
+                weDir = @"C:\Program Files (x86)\Steam\steamapps\common\wallpaper_engine";
+            if (string.IsNullOrEmpty(cmd))
+                cmd = "query";
+            if (page < 1) page = 1;
+
+            // Lightweight non-Steam outside-click watcher for the Matter Wallpapers window
+            if (cmd == "watch-outside")
+            {
+                string title = positional.Count > 0 ? positional[0] : "MatterWallpapersManager";
+                RunWatchOutside(title);
+                return 0;
+            }
+
+            string initErr;
+            if (!InitSteam(weDir, out initErr))
+            {
+                WriteError(initErr, false);
+                return 0;
+            }
+
+            try
+            {
+                if (cmd == "query")
+                {
+                    int qType = Q_RANKED_BY_TREND;
+                    if (sort == "popular" || sort == "vote" || sort == "toprated") qType = Q_RANKED_BY_VOTE;
+                    else if (sort == "subscribed" || sort == "subs") qType = Q_RANKED_BY_SUBSCRIPTIONS;
+                    else if (sort == "recent" || sort == "latest" || sort == "newest") qType = Q_RANKED_BY_PUB_DATE;
+                    else if (sort == "updated") qType = Q_RANKED_BY_UPDATED_DATE;
+                    else if (sort == "votes" || sort == "votesup") qType = Q_RANKED_BY_VOTES_UP;
+                    else if (sort == "search" || sort == "relevance") qType = Q_RANKED_BY_TEXT_SEARCH;
+                    else qType = Q_RANKED_BY_TREND;
+
+                    // If user typed search text on default "trend" or "relevance", use text search ranking
+                    if (!string.IsNullOrWhiteSpace(searchText) && (sort == "relevance" || sort == "search"))
+                        qType = Q_RANKED_BY_TEXT_SEARCH;
+
+                    ulong hQuery = fnCreateQueryAll(pUGC, qType, MATCH_ITEMS_READY, WE_APP_ID, WE_APP_ID, page);
+                    if (hQuery == 0 || hQuery == ulong.MaxValue)
+                    {
+                        WriteError("Failed to create Steam Workshop query.");
+                        return 0;
+                    }
+
+                    try
+                    {
+                        if (qType == Q_RANKED_BY_TREND && trendDays > 0)
+                            fnSetTrendDays(pUGC, hQuery, trendDays);
+
+                        if (fnSetLongDesc != null)
+                            fnSetLongDesc(pUGC, hQuery, true);
+
+                        if (fnSetAllowCached != null)
+                            fnSetAllowCached(pUGC, hQuery, 30);
+
+                        if (matchAny)
+                            fnSetMatchAnyTag(pUGC, hQuery, true);
+
+                        if (!string.IsNullOrWhiteSpace(searchText))
+                        {
+                            IntPtr pSearch = AllocUtf8(searchText.Trim());
+                            try { fnSetSearchText(pUGC, hQuery, pSearch); }
+                            finally { Marshal.FreeHGlobal(pSearch); }
+                        }
+
+                        foreach (string tag in reqTags)
+                        {
+                            if (string.IsNullOrWhiteSpace(tag)) continue;
+                            IntPtr pTag = AllocUtf8(tag.Trim());
+                            try { fnAddRequiredTag(pUGC, hQuery, pTag); }
+                            finally { Marshal.FreeHGlobal(pTag); }
+                        }
+
+                        foreach (string grp in reqGroups)
+                            AddTagGroup(hQuery, grp);
+
+                        foreach (string tag in exclTags)
+                        {
+                            if (string.IsNullOrWhiteSpace(tag)) continue;
+                            IntPtr pTag = AllocUtf8(tag.Trim());
+                            try { fnAddExcludedTag(pUGC, hQuery, pTag); }
+                            finally { Marshal.FreeHGlobal(pTag); }
+                        }
+
+                        ulong hCall = fnSendQuery(pUGC, hQuery);
+                        SteamUGCQueryCompleted_t cb;
+                        string callErr;
+                        if (!WaitForApiCall(hCall, CB_UGC_QUERY_COMPLETED, 15000, out cb, out callErr))
+                        {
+                            WriteError(callErr);
+                            return 0;
+                        }
+                        if (cb.m_eResult != 1)
+                        {
+                            WriteError("Steam Workshop query returned error code " + cb.m_eResult + ".");
+                            return 0;
+                        }
+
+                        var sb = new StringBuilder(32768);
+                        sb.Append("{\"ok\":true,\"page\":").Append(page);
+                        sb.Append(",\"numReturned\":").Append(cb.m_unNumResultsReturned);
+                        sb.Append(",\"totalMatching\":").Append(cb.m_unTotalMatchingResults);
+                        bool hasMore = cb.m_unNumResultsReturned > 0 && (page * 50 < cb.m_unTotalMatchingResults);
+                        sb.Append(",\"hasMore\":").Append(hasMore ? "true" : "false");
+                        sb.Append(",\"items\":");
+                        AppendQueryResults(sb, cb.m_handle, cb.m_unNumResultsReturned);
+                        sb.Append("}");
+                        Console.WriteLine(sb.ToString());
+                    }
+                    finally
+                    {
+                        fnReleaseQuery(pUGC, hQuery);
+                    }
+                }
+                else if (cmd == "details")
+                {
+                    List<ulong> ids = ParseIds(positional);
+                    if (ids.Count == 0)
+                    {
+                        WriteError("No Workshop item IDs provided.");
+                        return 0;
+                    }
+                    ulong hQuery = fnCreateQueryDetails(pUGC, ids.ToArray(), (uint)ids.Count);
+                    if (hQuery == 0 || hQuery == ulong.MaxValue)
+                    {
+                        WriteError("Failed to create Workshop details query.");
+                        return 0;
+                    }
+                    try
+                    {
+                        if (fnSetLongDesc != null) fnSetLongDesc(pUGC, hQuery, true);
+                        ulong hCall = fnSendQuery(pUGC, hQuery);
+                        SteamUGCQueryCompleted_t cb;
+                        string callErr;
+                        if (!WaitForApiCall(hCall, CB_UGC_QUERY_COMPLETED, 12000, out cb, out callErr))
+                        {
+                            WriteError(callErr);
+                            return 0;
+                        }
+                        var sb = new StringBuilder(8192);
+                        sb.Append("{\"ok\":true,\"items\":");
+                        AppendQueryResults(sb, cb.m_handle, cb.m_unNumResultsReturned);
+                        sb.Append("}");
+                        Console.WriteLine(sb.ToString());
+                    }
+                    finally
+                    {
+                        fnReleaseQuery(pUGC, hQuery);
+                    }
+                }
+                else if (cmd == "subscribe")
+                {
+                    List<ulong> ids = ParseIds(positional);
+                    if (ids.Count == 0) { WriteError("No Workshop ID provided."); return 0; }
+                    ulong id = ids[0];
+
+                    ulong hCall = fnSubscribe(pUGC, id);
+                    RemoteStorageSubscribeResult_t cb;
+                    string callErr;
+                    if (!WaitForApiCall(hCall, CB_SUBSCRIBE_RESULT, 15000, out cb, out callErr))
+                    {
+                        WriteError(callErr);
+                        return 0;
+                    }
+                    if (cb.m_eResult != 1)
+                    {
+                        WriteError("Subscribe failed (Steam EResult " + cb.m_eResult + ").");
+                        return 0;
+                    }
+
+                    // Trigger high-priority download immediately
+                    fnDownloadItem(pUGC, id, true);
+                    for (int i = 0; i < 6; i++)
+                    {
+                        fnRunCallbacks();
+                        Thread.Sleep(50);
+                    }
+
+                    var sb = new StringBuilder();
+                    sb.Append("{\"ok\":true,\"action\":\"subscribe\",\"id\":");
+                    AppendJsonString(sb, id.ToString(CultureInfo.InvariantCulture));
+                    AppendItemStateFields(sb, id);
+                    sb.Append("}");
+                    Console.WriteLine(sb.ToString());
+                }
+                else if (cmd == "unsubscribe")
+                {
+                    List<ulong> ids = ParseIds(positional);
+                    if (ids.Count == 0) { WriteError("No Workshop ID provided."); return 0; }
+                    ulong id = ids[0];
+
+                    ulong hCall = fnUnsubscribe(pUGC, id);
+                    RemoteStorageSubscribeResult_t cb;
+                    string callErr;
+                    if (!WaitForApiCall(hCall, CB_UNSUBSCRIBE_RESULT, 15000, out cb, out callErr))
+                    {
+                        WriteError(callErr);
+                        return 0;
+                    }
+                    if (cb.m_eResult != 1)
+                    {
+                        WriteError("Unsubscribe failed (Steam EResult " + cb.m_eResult + ").");
+                        return 0;
+                    }
+
+                    for (int i = 0; i < 4; i++)
+                    {
+                        fnRunCallbacks();
+                        Thread.Sleep(40);
+                    }
+
+                    var sb = new StringBuilder();
+                    sb.Append("{\"ok\":true,\"action\":\"unsubscribe\",\"id\":");
+                    AppendJsonString(sb, id.ToString(CultureInfo.InvariantCulture));
+                    AppendItemStateFields(sb, id);
+                    sb.Append("}");
+                    Console.WriteLine(sb.ToString());
+                }
+                else if (cmd == "status")
+                {
+                    List<ulong> ids = ParseIds(positional);
+                    fnRunCallbacks();
+                    var sb = new StringBuilder();
+                    sb.Append("{\"ok\":true,\"items\":[");
+                    for (int i = 0; i < ids.Count; i++)
+                    {
+                        if (i > 0) sb.Append(",");
+                        ulong id = ids[i];
+                        if (kickDownload)
+                        {
+                            uint st = fnGetItemState(pUGC, id);
+                            if ((st & ITEM_SUBSCRIBED) != 0 && ((st & ITEM_INSTALLED) == 0 || (st & ITEM_NEEDS_UPDATE) != 0) && (st & ITEM_DOWNLOADING) == 0 && (st & ITEM_DOWNLOAD_PENDING) == 0)
+                            {
+                                fnDownloadItem(pUGC, id, true);
+                                fnRunCallbacks();
+                            }
+                        }
+                        sb.Append("{\"id\":");
+                        AppendJsonString(sb, id.ToString(CultureInfo.InvariantCulture));
+                        AppendItemStateFields(sb, id);
+                        sb.Append("}");
+                    }
+                    sb.Append("]}");
+                    Console.WriteLine(sb.ToString());
+                }
+                else if (cmd == "subscribed")
+                {
+                    uint count = (ugcApiVersion >= 20) ? fnGetNumSubV20(pUGC, false) : fnGetNumSubV18(pUGC);
+                    ulong[] ids = new ulong[count];
+                    uint got = 0;
+                    if (count > 0)
+                        got = (ugcApiVersion >= 20) ? fnGetSubItemsV20(pUGC, ids, count, false) : fnGetSubItemsV18(pUGC, ids, count);
+
+                    var sb = new StringBuilder();
+                    sb.Append("{\"ok\":true,\"count\":").Append(got).Append(",\"items\":[");
+                    for (uint i = 0; i < got; i++)
+                    {
+                        if (i > 0) sb.Append(",");
+                        sb.Append("{\"id\":");
+                        AppendJsonString(sb, ids[i].ToString(CultureInfo.InvariantCulture));
+                        AppendItemStateFields(sb, ids[i]);
+                        sb.Append("}");
+                    }
+                    sb.Append("]}");
+                    Console.WriteLine(sb.ToString());
+                }
+                else
+                {
+                    WriteError("Unknown command: " + cmd);
+                }
+            }
+            catch (Exception ex)
+            {
+                WriteError(ex.Message);
+            }
+            finally
+            {
+                try { if (fnShutdown != null) fnShutdown(); } catch { }
+            }
+            return 0;
+        }
+
+        private static List<ulong> ParseIds(List<string> rawArgs)
+        {
+            List<ulong> ids = new List<ulong>();
+            foreach (string arg in rawArgs)
+            {
+                if (string.IsNullOrEmpty(arg)) continue;
+                foreach (string part in arg.Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    ulong val;
+                    if (ulong.TryParse(part.Trim(), out val) && val > 0)
+                        ids.Add(val);
+                }
+            }
+            return ids;
+        }
+    }
+}

@@ -112,7 +112,14 @@ Theme {
             pause: "\ue39e",
             skipPrevious: "\ue5a4",
             skipNext: "\ue5a6",
-            syncNow: "\ue1d6"
+            syncNow: "\ue1d6",
+            download: "\ue20c",
+            eyeOff: "\ue224",
+            eye: "\ue220",
+            fullscreen: "\ue09c",
+            palette: "\ue38c",
+            key: "\ue2d6",
+            settings: "\ue272"
         },
         material: {
             chevronDown: "\ue313",
@@ -197,7 +204,14 @@ Theme {
             pause: "\ue034",
             skipPrevious: "\ue045",
             skipNext: "\ue044",
-            syncNow: "\ue1b3"
+            syncNow: "\ue1b3",
+            download: "\ue2c4",
+            eyeOff: "\ue8f5",
+            eye: "\ue8f4",
+            fullscreen: "\ue5d0",
+            palette: "\ue40a",
+            key: "\ue73c",
+            settings: "\ue8b8"
         },
         lucide: {
             chevronDown: "\ue06d",
@@ -282,7 +296,14 @@ Theme {
             pause: "\ue12e",
             skipPrevious: "\ue15f",
             skipNext: "\ue160",
-            syncNow: "\ue1db"
+            syncNow: "\ue1db",
+            download: "\ue0b4",
+            eyeOff: "\ue0c8",
+            eye: "\ue0c7",
+            fullscreen: "\ue110",
+            palette: "\ue132",
+            key: "\ue0fd",
+            settings: "\ue154"
         }
     })
 

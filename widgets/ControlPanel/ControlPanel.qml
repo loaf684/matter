@@ -516,6 +516,8 @@ Item {
                             }
 
                             PanelSlider {
+                                id: brightSlider
+
                                 anchors.verticalCenter: parent.verticalCenter
                                 width: parent.width - 84
                                 from: 0
@@ -530,7 +532,7 @@ Item {
                                 anchors.verticalCenter: parent.verticalCenter
                                 width: 40
                                 horizontalAlignment: Text.AlignRight
-                                text: `${bright.brightness < 0 ? 0 : bright.brightness}%`
+                                text: `${brightSlider.pressed ? Math.round(brightSlider.value) : (bright.brightness < 0 ? 0 : bright.brightness)}%`
                                 color: panel.settings.secondaryTextColor
                                 font: panel.settings.popupSmallFont
                             }
@@ -692,6 +694,8 @@ Item {
                             }
 
                             PanelSlider {
+                                id: outputSlider
+
                                 anchors.verticalCenter: parent.verticalCenter
                                 width: parent.width - 84
                                 from: 0
@@ -707,7 +711,7 @@ Item {
                                 anchors.verticalCenter: parent.verticalCenter
                                 width: 40
                                 horizontalAlignment: Text.AlignRight
-                                text: audio.muted ? "Muted" : `${audio.volume}%`
+                                text: audio.muted ? "Muted" : `${outputSlider.pressed ? Math.round(outputSlider.value) : audio.volume}%`
                                 color: audio.muted ? panel.settings.criticalColor : panel.settings.secondaryTextColor
                                 font: panel.settings.popupSmallFont
                             }
@@ -901,6 +905,7 @@ Item {
                                 contentHeight: appsCol.implicitHeight
                                 clip: true
                                 visible: audio.apps.length > 0
+                                interactive: contentHeight > height
                                 boundsBehavior: Flickable.StopAtBounds
                                 ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
@@ -917,6 +922,17 @@ Item {
                                             id: appRow
 
                                             required property var modelData
+                                            property int liveVol: Math.round(modelData.volume)
+                                            property bool appMuted: !!modelData.muted
+
+                                            onModelDataChanged: {
+                                                if (!appSlider.pressed) {
+                                                    liveVol = Math.round(modelData.volume)
+                                                    appSlider.value = liveVol
+                                                }
+                                                appMuted = !!modelData.muted
+                                            }
+
                                             width: parent.width
                                             height: 34
                                             spacing: 8
@@ -926,7 +942,7 @@ Item {
                                                 width: 28
                                                 height: 28
                                                 radius: 7
-                                                color: appRow.modelData.muted ? Qt.alpha(panel.settings.criticalColor, 0.16)
+                                                color: appRow.appMuted ? Qt.alpha(panel.settings.criticalColor, 0.16)
                                                     : appIconArea.containsMouse ? panel.settings.hoverColor : "transparent"
 
                                                 Image {
@@ -935,7 +951,7 @@ Item {
                                                     height: 17
                                                     source: appRow.modelData.icon
                                                     sourceSize: Qt.size(34, 34)
-                                                    opacity: appRow.modelData.muted ? 0.45 : 1
+                                                    opacity: appRow.appMuted ? 0.45 : 1
                                                 }
 
                                                 MouseArea {
@@ -944,7 +960,10 @@ Item {
                                                     anchors.fill: parent
                                                     hoverEnabled: true
                                                     cursorShape: Qt.PointingHandCursor
-                                                    onClicked: audio.setAppMuted(appRow.modelData.key, !appRow.modelData.muted)
+                                                    onClicked: {
+                                                        appRow.appMuted = !appRow.appMuted
+                                                        audio.setAppMuted(appRow.modelData.key, appRow.appMuted)
+                                                    }
                                                 }
                                             }
 
@@ -954,27 +973,40 @@ Item {
                                                 text: appRow.modelData.name
                                                 textFormat: Text.PlainText
                                                 elide: Text.ElideRight
-                                                color: appRow.modelData.muted ? panel.settings.tertiaryTextColor : panel.settings.secondaryTextColor
+                                                color: appRow.appMuted ? panel.settings.tertiaryTextColor : panel.settings.secondaryTextColor
                                                 font: panel.settings.popupSmallFont
                                             }
 
                                             PanelSlider {
+                                                id: appSlider
+
                                                 anchors.verticalCenter: parent.verticalCenter
                                                 width: parent.width - 182
                                                 from: 0
                                                 to: 100
-                                                wheelStepping: false
-                                                value: appRow.modelData.volume
-                                                dimmed: appRow.modelData.muted
-                                                onMoved: audio.setAppVolume(appRow.modelData.key, Math.round(value))
+                                                live: true
+                                                wheelStepping: appsFlick.contentHeight <= appsFlick.height
+                                                wheelStep: 2
+                                                value: appRow.liveVol
+                                                dimmed: appRow.appMuted
+                                                onMoved: {
+                                                    const v = Math.round(value)
+                                                    appRow.liveVol = v
+                                                    audio.setAppVolume(appRow.modelData.key, v)
+                                                }
+                                                onStepped: v => {
+                                                    appSlider.value = v
+                                                    appRow.liveVol = v
+                                                    audio.setAppVolume(appRow.modelData.key, v)
+                                                }
                                             }
 
                                             Label {
                                                 anchors.verticalCenter: parent.verticalCenter
                                                 width: 40
                                                 horizontalAlignment: Text.AlignRight
-                                                text: appRow.modelData.muted ? "Muted" : `${Math.round(appRow.modelData.volume)}%`
-                                                color: appRow.modelData.muted ? panel.settings.criticalColor : panel.settings.tertiaryTextColor
+                                                text: appRow.appMuted ? "Muted" : `${appSlider.pressed ? Math.round(appSlider.value) : appRow.liveVol}%`
+                                                color: appRow.appMuted ? panel.settings.criticalColor : panel.settings.tertiaryTextColor
                                                 font: panel.settings.popupSmallFont
                                             }
                                         }
@@ -1008,6 +1040,8 @@ Item {
                             }
 
                             PanelSlider {
+                                id: micSlider
+
                                 anchors.verticalCenter: parent.verticalCenter
                                 width: parent.width - 84
                                 from: 0
@@ -1024,7 +1058,7 @@ Item {
                                 anchors.verticalCenter: parent.verticalCenter
                                 width: 40
                                 horizontalAlignment: Text.AlignRight
-                                text: !mic.available ? "—" : mic.muted ? "Muted" : `${mic.volume}%`
+                                text: !mic.available ? "—" : mic.muted ? "Muted" : `${micSlider.pressed ? Math.round(micSlider.value) : mic.volume}%`
                                 color: mic.available && mic.muted ? panel.settings.criticalColor : panel.settings.secondaryTextColor
                                 font: panel.settings.popupSmallFont
                             }

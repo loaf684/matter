@@ -29,6 +29,8 @@ Item {
         // How lines read on the bar and in the popup: original script, romanized, or translated
         property string defaultMode: "original"
         property string targetLang: "en"
+        // Optional lead/lag fine-tune in seconds (positive shows lyrics slightly earlier)
+        property real syncOffset: 0.0
         // Optional email for the translation service's free tier; empty uses the anonymous quota
         property string translateEmail: ""
 
@@ -77,6 +79,7 @@ Item {
     }
 
     readonly property string edge: bar.edge
+    readonly property bool isPlaying: player.playing
     readonly property bool shown: player.available && (player.playing || popup.visible) && player.title !== ""
 
     // Synced lines as [{time, text}], or plain lines as [text] when no sync exists
@@ -91,11 +94,16 @@ Item {
     property bool programmaticScroll: false
     property real openedAt: 0
     property real lastScrollAt: 0
-    // Playback time on our own clock. Some players report no duration, or a position that never
-    // moves, which would freeze the bar line; this clock runs while playing and re-anchors
-    // whenever the player's position actually jumps (a seek, a new track).
+    // Playback time anchored to real wall-clock (Date.now()) so Qt timer jitter never
+    // causes cumulative sync drift, tightly tracked to Windows SMTC (player.position).
     property real elapsedSec: 0
-    property real lastSmtcPos: 0
+    property real anchorSec: 0
+    property double anchorMs: 0
+    property real lastSmtcPos: -1
+    property double lastSeekAt: 0
+    property real lastSeekTarget: 0
+    property double googleBlockedUntil: 0
+    property double geniusBlockedUntil: 0
     property string displayMode: settings.defaultMode
     property var translations: []
     property bool translating: false
@@ -110,11 +118,12 @@ Item {
     property bool romFetched: false
 
     readonly property string trackKey: player.title + "|" + player.artist + "|" + player.albumTitle
+    readonly property real lyricSec: Math.max(0, elapsedSec + settings.syncOffset)
     readonly property int currentIndex: {
         if (synced.length > 0) {
             let index = -1
             for (let i = 0; i < synced.length; i++) {
-                if (synced[i].time <= elapsedSec)
+                if (synced[i].time <= lyricSec)
                     index = i
                 else
                     break
@@ -123,12 +132,18 @@ Item {
         }
         if (plain.length > 0) {
             // Estimate by position when the track length is known, else by a typical line length
-            const raw = player.duration > 0 ? elapsedSec / player.duration * plain.length : elapsedSec / 4.5
+            const raw = player.duration > 0 ? lyricSec / player.duration * plain.length : lyricSec / 4.5
             return Math.max(0, Math.min(plain.length - 1, Math.floor(raw)))
         }
         return -1
     }
     readonly property string currentLine: {
+        void translations
+        void transSynced
+        void transPlain
+        void romSynced
+        void romPlain
+        void displayMode
         if (fetchState === "loading")
             return "Fetching lyrics…"
         let raw = ""
@@ -357,7 +372,7 @@ Item {
     function timedIndex(lines: var): int {
         let idx = 0
         for (let i = 0; i < lines.length; i++) {
-            if (lines[i].time <= elapsedSec)
+            if (lines[i].time <= lyricSec)
                 idx = i
             else
                 break
@@ -366,7 +381,7 @@ Item {
     }
 
     function plainIndexFor(count: int): int {
-        const raw = player.duration > 0 ? elapsedSec / player.duration * count : elapsedSec / 4.5
+        const raw = player.duration > 0 ? lyricSec / player.duration * count : lyricSec / 4.5
         return Math.max(0, Math.min(count - 1, Math.floor(raw)))
     }
 
@@ -565,15 +580,22 @@ Item {
     // GENIUS-END
 
     // A community romanized or translated version of this track, searched in LRCLIB first
-    // (synced when the entry has timing), then on Genius (plain lines). Validated by script:
-    // entries named "(Romanized)" are mislabeled often enough that the text itself must be Latin.
-    function fetchVariant(kind: string, done: var) {
+    // (synced when the entry has timing), then on Genius (plain lines). Validated by script,
+    // track requestId, duration proximity, and line-count sanity so wrong versions never desync.
+    function fetchVariant(kind: string, id: int, done: var) {
+        if (id !== requestId)
+            return
         const langName = settings.targetLang === "en" ? "English" : settings.targetLang
         const marker = kind === "romanized" ? "romanized" : "translation"
         const query = `${cleanTitle(player.title)} ${cleanArtist(player.artist)} ${kind === "romanized" ? "romanized" : langName + " translation"}`
         get(`https://lrclib.net/api/search?q=${encodeURIComponent(query)}`, (status, text) => {
+            if (id !== requestId)
+                return
             if (status === 200) {
                 try {
+                    let bestTimed = null
+                    let bestTimedDiff = 1e9
+                    let bestPlain = null
                     for (const item of JSON.parse(text)) {
                         const name = `${item.trackName || item.name || ""}`.toLowerCase()
                         const markerOk = kind === "romanized" ? name.includes("romanized") || name.includes("romaji") : name.includes(marker)
@@ -585,43 +607,78 @@ Item {
                             continue
                         const timed = parseLrc(item.syncedLyrics || "")
                         const plainLines = splitPlain(item.plainLyrics || "")
-                        if (kind === "romanized") {
-                            if (timed.length > 0)
-                                romSynced = timed
-                            else if (synced.length > 0 && plainLines.length > 0)
-                                romSynced = alignTimed(synced, plainLines, true)
-                            else
-                                romPlain = plainLines
-                        } else {
-                            if (timed.length > 0)
-                                transSynced = timed
-                            else if (synced.length > 0 && plainLines.length > 0)
-                                transSynced = alignTimed(synced, plainLines, false)
-                            else
-                                transPlain = plainLines
+                        if (timed.length > 0) {
+                            const durDiff = player.duration > 0 && item.duration > 0 ? Math.abs(item.duration - player.duration) : 0
+                            // Skip synced variants from a completely different edit/length
+                            if (durDiff <= 12 && durDiff < bestTimedDiff) {
+                                bestTimedDiff = durDiff
+                                bestTimed = timed
+                            }
+                        } else if (bestPlain === null && plainLines.length > 0) {
+                            bestPlain = plainLines
                         }
+                    }
+                    if (bestTimed !== null) {
+                        if (kind === "romanized")
+                            romSynced = bestTimed
+                        else
+                            transSynced = bestTimed
                         done(true)
                         return
+                    }
+                    if (bestPlain !== null) {
+                        const countOk = synced.length === 0
+                            || (bestPlain.length >= synced.length * 0.65 && bestPlain.length <= synced.length * 1.45)
+                        if (kind === "romanized") {
+                            if (synced.length > 0)
+                                romSynced = alignTimed(synced, bestPlain, true)
+                            else
+                                romPlain = bestPlain
+                            done(true)
+                            return
+                        } else if (countOk) {
+                            if (synced.length > 0)
+                                transSynced = alignTimed(synced, bestPlain, false)
+                            else
+                                transPlain = bestPlain
+                            done(true)
+                            return
+                        }
                     }
                 } catch (e) {
                 }
             }
-            fetchGeniusVariant(kind, done)
+            fetchGeniusVariant(kind, id, done)
         })
     }
 
-    function fetchGeniusVariant(kind: string, done: var) {
+    function fetchGeniusVariant(kind: string, id: int, done: var) {
+        if (id !== requestId)
+            return
+        if (Date.now() < geniusBlockedUntil) {
+            done(false)
+            return
+        }
         const langName = settings.targetLang === "en" ? "English" : settings.targetLang
         const suffix = kind === "romanized" ? "romanized" : `${langName} Translation`
         const title = cleanTitle(player.title)
         const artist = cleanArtist(player.artist)
         const queries = [`${artist} ${title} ${suffix}`, `${title} ${suffix}`]
         const attempt = index => {
+            if (id !== requestId)
+                return
             if (index >= queries.length) {
                 done(false)
                 return
             }
             get(`https://genius.com/api/search?q=${encodeURIComponent(queries[index])}`, (status, text) => {
+                if (id !== requestId)
+                    return
+                if (status === 403 || status === 429) {
+                    geniusBlockedUntil = Date.now() + 10 * 60 * 1000
+                    done(false)
+                    return
+                }
                 let url = ""
                 if (status === 200) {
                     try {
@@ -641,6 +698,8 @@ Item {
                     return
                 }
                 get(url, (pageStatus, html) => {
+                    if (id !== requestId)
+                        return
                     const lines = pageStatus === 200 ? geniusPlain(html) : []
                     if (lines.length === 0) {
                         done(false)
@@ -651,13 +710,21 @@ Item {
                             romSynced = alignTimed(synced, lines, true)
                         else
                             romPlain = lines
+                        done(true)
                     } else {
-                        if (synced.length > 0)
+                        // Only accept plain Genius translation over synced lyrics when line structure matches;
+                        // otherwise let line-by-line translation preserve exact synced LRC timestamps
+                        if (synced.length > 0) {
+                            if (lines.length < synced.length * 0.65 || lines.length > synced.length * 1.45) {
+                                done(false)
+                                return
+                            }
                             transSynced = alignTimed(synced, lines, false)
-                        else
+                        } else {
                             transPlain = lines
+                        }
+                        done(true)
                     }
-                    done(true)
                 }, settings.browserUserAgent)
             }, settings.browserUserAgent)
         }
@@ -668,17 +735,39 @@ Item {
         if (romFetched)
             return
         const lines = lineTexts()
-        if (lines.length === 0 || detectScript(lines[0]) === "en")
+        if (lines.length === 0 || sourceLang() === "en")
             return
+        const id = requestId
         romFetched = true
-        fetchVariant("romanized", ok => {
+        fetchVariant("romanized", id, ok => {
+            if (id !== requestId)
+                return
             if (!ok)
                 romFetched = false
         })
     }
 
-    // One line through Google's endpoint first (better quality), MyMemory as fallback; results are session-cached
+    // One line through Google's endpoint first (with automatic cooldown on 429/403), MyMemory as fallback
     function translateLine(line: string, src: string, done: var) {
+        const useMyMemory = () => {
+            const email = settings.translateEmail !== "" ? `&email=${encodeURIComponent(settings.translateEmail)}` : ""
+            get(`https://api.mymemory.translated.net/get?q=${encodeURIComponent(line)}&langpair=${src}|${settings.targetLang}${email}`, (status2, text2) => {
+                let result = line
+                if (status2 === 200) {
+                    try {
+                        const translated = JSON.parse(text2).responseData.translatedText
+                        if (translated && !/INVALID|QUERY LENGTH|NO QUERY|MYMEMORY WARNING/i.test(translated))
+                            result = translated
+                    } catch (e) {
+                    }
+                }
+                done(result)
+            })
+        }
+        if (Date.now() < googleBlockedUntil) {
+            useMyMemory()
+            return
+        }
         get(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=${src}&tl=${settings.targetLang}&dt=t&q=${encodeURIComponent(line)}`, (status, text) => {
             if (status === 200) {
                 try {
@@ -693,24 +782,16 @@ Item {
                     }
                 } catch (e) {
                 }
+            } else if (status === 429 || status === 403) {
+                googleBlockedUntil = Date.now() + 10 * 60 * 1000
             }
-            const email = settings.translateEmail !== "" ? `&email=${encodeURIComponent(settings.translateEmail)}` : ""
-            get(`https://api.mymemory.translated.net/get?q=${encodeURIComponent(line)}&langpair=${src}|${settings.targetLang}${email}`, (status2, text2) => {
-                let result = line
-                if (status2 === 200) {
-                    try {
-                        const translated = JSON.parse(text2).responseData.translatedText
-                        if (translated && !/INVALID|QUERY LENGTH|NO QUERY|MYMEMORY WARNING/i.test(translated))
-                            result = translated
-                    } catch (e) {
-                    }
-                }
-                done(result)
-            })
+            useMyMemory()
         })
     }
 
-    function translateViaMyMemory() {
+    function translateViaMyMemory(id: int) {
+        if (id !== requestId)
+            return
         const lines = lineTexts()
         const src = sourceLang()
         translations = lines.map(() => "")
@@ -720,35 +801,58 @@ Item {
             translating = false
             return
         }
-        let i = 0
+        // Start from the currently playing line so the visible line translates first,
+        // and deduplicate identical lines (choruses) so each unique line is requested once
+        const start = Math.max(0, Math.min(lines.length - 1, currentIndex))
+        const order = []
+        for (let k = start; k < lines.length; k++)
+            order.push(k)
+        for (let k = 0; k < start; k++)
+            order.push(k)
+
+        const filled = translations.slice()
+        const queue = []
+        const queuedIndices = ({})
+        for (const idx of order) {
+            const line = lines[idx]
+            const cacheKey = `${src}|${settings.targetLang}|${line}`
+            if (translationCache[cacheKey]) {
+                filled[idx] = translationCache[cacheKey]
+            } else if (settings.targetLang === "en" && detectScript(line) === "en") {
+                filled[idx] = line
+            } else {
+                if (!queuedIndices[cacheKey]) {
+                    queuedIndices[cacheKey] = []
+                    queue.push({ key: cacheKey, line: line })
+                }
+                queuedIndices[cacheKey].push(idx)
+            }
+        }
+        translations = filled
+
+        let pos = 0
         const step = () => {
-            if (i >= lines.length) {
+            if (id !== requestId)
+                return
+            if (pos >= queue.length) {
                 translating = false
                 return
             }
-            const line = lines[i]
-            const cacheKey = `${src}|${settings.targetLang}|${line}`
-            const put = (value) => {
+            const job = queue[pos++]
+            translateLine(job.line, src, translated => {
+                if (id !== requestId)
+                    return
+                if (translated !== job.line) {
+                    const cache = Object.assign({}, translationCache)
+                    cache[job.key] = translated
+                    translationCache = cache
+                }
                 const copy = translations.slice()
-                copy[i] = value
+                for (const idx of queuedIndices[job.key])
+                    copy[idx] = translated
                 translations = copy
-                i++
                 step()
-            }
-            if (translationCache[cacheKey]) {
-                put(translationCache[cacheKey])
-            } else if (settings.targetLang === "en" && detectScript(line) === "en") {
-                put(line)
-            } else {
-                translateLine(line, src, translated => {
-                    if (translated !== line) {
-                        const cache = Object.assign({}, translationCache)
-                        cache[cacheKey] = translated
-                        translationCache = cache
-                    }
-                    put(translated)
-                })
-            }
+            })
         }
         step()
     }
@@ -762,13 +866,16 @@ Item {
             translatedFetched = true
             return
         }
+        const id = requestId
         translating = true
-        fetchVariant("translated", ok => {
+        fetchVariant("translated", id, ok => {
+            if (id !== requestId)
+                return
             if (ok) {
                 translatedFetched = true
                 translating = false
             } else {
-                translateViaMyMemory()
+                translateViaMyMemory(id)
             }
         })
     }
@@ -779,14 +886,25 @@ Item {
 
     function parseLrc(text: string): var {
         const out = []
-        const stamps = /\[(\d+):([\d.]+)\]/g
-        let match = stamps.exec(text)
-        while (match !== null) {
-            const time = parseFloat(match[1]) * 60 + parseFloat(match[2])
-            const rest = text.slice(stamps.lastIndex).split("\n")[0].trim()
-            if (rest !== "")
-                out.push({ time: time, text: rest })
-            match = stamps.exec(text)
+        let offsetSec = 0
+        const offsetMatch = text.match(/\[offset:\s*([+-]?\d+)\s*\]/i)
+        if (offsetMatch)
+            offsetSec = parseInt(offsetMatch[1], 10) / 1000
+        for (const rawLine of text.split(/\r?\n/)) {
+            const stamps = /\[(\d+):([\d.]+)\]/g
+            const times = []
+            let match = stamps.exec(rawLine)
+            while (match !== null) {
+                times.push(parseFloat(match[1]) * 60 + parseFloat(match[2]))
+                match = stamps.exec(rawLine)
+            }
+            if (times.length === 0)
+                continue
+            const body = rawLine.replace(/\[\d+:[\d.]+\]/g, "").trim()
+            if (body === "")
+                continue
+            for (const t of times)
+                out.push({ time: Math.max(0, t - offsetSec), text: body })
         }
         out.sort((a, b) => a.time - b.time)
         return out
@@ -813,8 +931,9 @@ Item {
                 try {
                     const lines = splitPlain(JSON.parse(text).lyrics || "")
                     if (lines.length > 0) {
-                        plain = lines
                         fetchState = "ok"
+                        plain = lines
+                        syncFromPlayer(false)
                         return
                     }
                 } catch (e) {
@@ -824,10 +943,27 @@ Item {
         })
     }
 
-    // The search hit to use: synced beats plain, and a hit near the track's length beats a far one
+    function sampleScript(item: var): string {
+        const text = `${item.syncedLyrics || item.plainLyrics || ""}`
+        for (const raw of text.split(/\r?\n/)) {
+            const clean = raw.replace(/^(\[\d+:[\d.]+\])+\s*/, "").trim()
+            if (clean === "")
+                continue
+            const s = detectScript(clean)
+            if (s !== "en")
+                return s
+        }
+        return "en"
+    }
+
+    // The search hit to use: synced beats plain, native-script beats romaji/translation uploads
+    // when both exist at matching length, and a hit near the track's length beats a far one.
+    // When a matching synced Latin/romaji sibling is in the same results, cache it for Romanized mode.
     function pickBest(results: var): var {
         let best = null
         let bestScore = -1
+        let bestRomaji = null
+        let bestRomajiScore = -1
         for (const item of results) {
             if (item.instrumental)
                 continue
@@ -835,12 +971,42 @@ Item {
             const hasPlain = (item.plainLyrics || "").trim() !== ""
             if (!hasSync && !hasPlain)
                 continue
+            const name = `${item.trackName || item.name || ""}`.toLowerCase()
+            const isVariantTag = name.includes("romanized") || name.includes("romaji") || name.includes("translation")
+            const script = sampleScript(item)
             let score = hasSync ? 100 : 10
             if (player.duration > 0 && item.duration > 0)
                 score -= Math.min(60, Math.abs(item.duration - player.duration) * 2)
+            // Prefer true original native-script lyrics over romaji uploads so Translated mode detects source language
+            if (script !== "en")
+                score += 15
+            if (isVariantTag)
+                score -= 25
             if (score > bestScore) {
                 bestScore = score
                 best = item
+            }
+            if (hasSync && script === "en" && !name.includes("translation")) {
+                let rScore = 100
+                if (player.duration > 0 && item.duration > 0)
+                    rScore -= Math.min(60, Math.abs(item.duration - player.duration) * 2)
+                if (name.includes("romanized") || name.includes("romaji"))
+                    rScore += 10
+                if (rScore > bestRomajiScore) {
+                    bestRomajiScore = rScore
+                    bestRomaji = item
+                }
+            }
+        }
+        if (best !== null && bestRomaji !== null && sampleScript(best) !== "en") {
+            const bestDur = best.duration || player.duration || 0
+            const romDur = bestRomaji.duration || 0
+            if (bestDur === 0 || romDur === 0 || Math.abs(bestDur - romDur) <= 8) {
+                const timedRom = parseLrc(bestRomaji.syncedLyrics || "")
+                if (timedRom.length > 0) {
+                    romSynced = timedRom
+                    romFetched = true
+                }
             }
         }
         return best
@@ -861,17 +1027,76 @@ Item {
     function applyLyrics(best: var): bool {
         const timed = parseLrc(best.syncedLyrics || "")
         if (timed.length > 0) {
-            synced = timed
             fetchState = "ok"
+            synced = timed
+            syncFromPlayer(false)
             return true
         }
         const lines = splitPlain(best.plainLyrics || "")
         if (lines.length > 0) {
-            plain = lines
             fetchState = "ok"
+            plain = lines
+            syncFromPlayer(false)
             return true
         }
         return false
+    }
+
+    function setClock(sec: real) {
+        const clamped = player.duration > 0 ? Math.max(0, Math.min(player.duration, sec)) : Math.max(0, sec)
+        anchorSec = clamped
+        anchorMs = player.playing ? Date.now() : 0
+        elapsedSec = clamped
+    }
+
+    function advanceClock() {
+        if (!player.playing || !player.available)
+            return
+        const now = Date.now()
+        if (anchorMs <= 0) {
+            anchorSec = elapsedSec
+            anchorMs = now
+            return
+        }
+        const next = anchorSec + (now - anchorMs) / 1000
+        elapsedSec = player.duration > 0 ? Math.min(player.duration, next) : next
+    }
+
+    function syncFromPlayer(force: bool) {
+        if (!player.available)
+            return
+        const pos = player.position
+        if (!force && pos === lastSmtcPos)
+            return
+        if (!force && Date.now() - lastSeekAt < 700 && Math.abs(pos - lastSeekTarget) > 2.0)
+            return
+        const prevSmtc = lastSmtcPos
+        lastSmtcPos = pos
+        // Frozen-timeline player stuck at 0: keep our running wall clock
+        if (!force && pos === 0 && prevSmtc === 0)
+            return
+        if (force || !player.playing) {
+            setClock(pos)
+            return
+        }
+        advanceClock()
+        const diff = pos - elapsedSec
+        // Snap immediately when lagging behind SMTC (>0.25s) or on backward jumps/seeks (>0.5s ahead);
+        // gently close minor forward lag (0.08–0.25s) without jittering backward on delayed SMTC packets
+        if (diff > 0.25 || diff < -0.5)
+            setClock(pos)
+        else if (diff > 0.08)
+            setClock(elapsedSec + diff * 0.5)
+    }
+
+    function seekTo(target: real) {
+        manualScroll = false
+        resumeFollowTimer.stop()
+        lastSeekAt = Date.now()
+        lastSeekTarget = target
+        setClock(target)
+        player.seek(target)
+        follow(false)
     }
 
     function load() {
@@ -889,19 +1114,23 @@ Item {
         transSynced = []
         transPlain = []
         romFetched = false
-        elapsedSec = player.position
+        lastSeekAt = 0
+        const initPos = player.duration > 0 && player.position > player.duration ? 0 : player.position
         lastSmtcPos = player.position
+        setClock(initPos)
         const id = ++requestId
         const title = cleanTitle(player.title)
         const artist = cleanArtist(player.artist)
         const duration = Math.round(player.duration)
-        const attempts = [
-            { url: `https://lrclib.net/api/search?track_name=${encodeURIComponent(title)}&artist_name=${encodeURIComponent(artist)}&album_name=${encodeURIComponent(player.albumTitle)}`, many: true },
-            { url: `https://lrclib.net/api/search?track_name=${encodeURIComponent(title)}&artist_name=${encodeURIComponent(artist)}`, many: true },
-            { url: `https://lrclib.net/api/search?track_name=${encodeURIComponent(player.title)}&artist_name=${encodeURIComponent(artist)}`, many: true },
-            { url: `https://lrclib.net/api/get?track_name=${encodeURIComponent(title)}&artist_name=${encodeURIComponent(artist)}&album_name=${encodeURIComponent(player.albumTitle)}&duration=${duration}`, many: false },
-            { url: `https://lrclib.net/api/get?track_name=${encodeURIComponent(title)}&artist_name=${encodeURIComponent(artist)}&duration=${duration}`, many: false }
-        ]
+        const attempts = []
+        if (player.albumTitle !== "")
+            attempts.push({ url: `https://lrclib.net/api/search?track_name=${encodeURIComponent(title)}&artist_name=${encodeURIComponent(artist)}&album_name=${encodeURIComponent(player.albumTitle)}`, many: true })
+        attempts.push({ url: `https://lrclib.net/api/search?track_name=${encodeURIComponent(title)}&artist_name=${encodeURIComponent(artist)}`, many: true })
+        if (player.title !== title)
+            attempts.push({ url: `https://lrclib.net/api/search?track_name=${encodeURIComponent(player.title)}&artist_name=${encodeURIComponent(artist)}`, many: true })
+        if (player.albumTitle !== "")
+            attempts.push({ url: `https://lrclib.net/api/get?track_name=${encodeURIComponent(title)}&artist_name=${encodeURIComponent(artist)}&album_name=${encodeURIComponent(player.albumTitle)}&duration=${duration}`, many: false })
+        attempts.push({ url: `https://lrclib.net/api/get?track_name=${encodeURIComponent(title)}&artist_name=${encodeURIComponent(artist)}&duration=${duration}`, many: false })
         // Search first (exact-match lookup misses whenever album or duration differs a little),
         // then the exact lookup with looser fields, then the plain-text service as last resort
         function attempt(index: int) {
@@ -1038,6 +1267,17 @@ Item {
         resumeFollowTimer.stop()
         load()
     }
+    onIsPlayingChanged: {
+        if (isPlaying) {
+            anchorSec = elapsedSec
+            anchorMs = Date.now()
+            syncFromPlayer(false)
+        } else {
+            advanceClock()
+            anchorSec = elapsedSec
+            anchorMs = 0
+        }
+    }
     onShownChanged: if (!shown)
         popup.hide()
     onActiveIndexChanged: {
@@ -1047,14 +1287,22 @@ Item {
     onDisplayModeChanged: {
         manualScroll = false
         resumeFollowTimer.stop()
+        if (fetchState === "ok") {
+            if (displayMode === "translated")
+                fetchTranslations()
+            else if (displayMode === "romanized")
+                fetchRomanized()
+        }
         if (popup.visible)
             openCenterTimer.restart()
     }
     // Lines can arrive after the user already picked Romanized or Translated
     function whenLinesArrived() {
+        if (fetchState !== "ok")
+            return
         if (displayMode === "romanized")
             fetchRomanized()
-        else if (displayMode === "translated" && fetchState === "ok")
+        else if (displayMode === "translated")
             fetchTranslations()
         if (popup.visible && !manualScroll)
             openCenterTimer.restart()
@@ -1064,23 +1312,21 @@ Item {
     onPlainChanged: whenLinesArrived()
 
     Timer {
-        interval: 250
+        interval: 100
         repeat: true
         running: player.playing && player.available
         onTriggered: {
-            lyrics.elapsedSec += 0.25
-            const pos = player.position
-            if (pos > 0 && pos !== lyrics.lastSmtcPos && Math.abs(pos - lyrics.elapsedSec) > 2)
-                lyrics.elapsedSec = pos
-            lyrics.lastSmtcPos = pos
+            lyrics.advanceClock()
+            lyrics.syncFromPlayer(false)
         }
     }
 
     NowPlaying {
         id: player
 
-        // Position drives the current line; check often only while seen playing
-        positionInterval: lyrics.visible ? 250 : 1000
+        // Position drives the current line; poll tightly while shown/playing to minimize lag
+        positionInterval: lyrics.visible ? 150 : 1000
+        onPositionChanged: lyrics.syncFromPlayer(false)
     }
 
     Connections {
@@ -1568,9 +1814,12 @@ Item {
                                 anchors.leftMargin: 14
                                 anchors.rightMargin: 12
                                 anchors.verticalCenter: parent.verticalCenter
-                                text: lyrics.displayMode === "romanized" && lyrics.romPlain.length === 0 && lyrics.romSynced.length === 0 ? lyrics.romanizeLine(lyricRow.line)
-                                    : lyrics.displayMode === "translated" && lyrics.transPlain.length === 0 && lyrics.transSynced.length === 0 ? lyrics.displayLine(lyricRow.line, lyricRow.index)
-                                    : lyricRow.line
+                                text: {
+                                    void lyrics.translations
+                                    return lyrics.displayMode === "romanized" && lyrics.romPlain.length === 0 && lyrics.romSynced.length === 0 ? lyrics.romanizeLine(lyricRow.line)
+                                        : lyrics.displayMode === "translated" && lyrics.transPlain.length === 0 && lyrics.transSynced.length === 0 ? lyrics.displayLine(lyricRow.line, lyricRow.index)
+                                        : lyricRow.line
+                                }
                                 textFormat: Text.PlainText
                                 wrapMode: Text.Wrap
                                 lineHeight: 1.25
@@ -1602,13 +1851,8 @@ Item {
                                 hoverEnabled: true
                                 cursorShape: lyricRow.seekable ? Qt.PointingHandCursor : Qt.ArrowCursor
                                 onClicked: {
-                                    if (lyricRow.seekable) {
-                                        lyrics.manualScroll = false
-                                        resumeFollowTimer.stop()
-                                        lyrics.elapsedSec = lyricRow.modelData.time
-                                        player.seek(lyricRow.modelData.time)
-                                        lyrics.follow(false)
-                                    }
+                                    if (lyricRow.seekable)
+                                        lyrics.seekTo(lyricRow.modelData.time)
                                 }
                             }
                         }
@@ -1822,11 +2066,7 @@ Item {
                             onReleased: mouse => {
                                 const target = secAt(mouse.x)
                                 progressFooter.scrubbing = false
-                                lyrics.manualScroll = false
-                                resumeFollowTimer.stop()
-                                lyrics.elapsedSec = target
-                                player.seek(target)
-                                lyrics.follow(false)
+                                lyrics.seekTo(target)
                             }
                             onCanceled: progressFooter.scrubbing = false
                         }
