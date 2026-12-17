@@ -54,11 +54,11 @@ Item {
         chevronFont.family: theme.iconFontFamily
         chevronFont.pixelSize: 12 + theme.iconSizeAdjust
         property color outlineColor: Qt.alpha(theme.colors.text, 0.92)
-        // The bolt shown while charging (filled variant for clarity at small size)
+        // The bolt shown outside on the right while charging (filled variant for clarity at small size)
         property string chargingGlyph: theme.icons.bolt
         property font chargingFont
         chargingFont.family: theme.iconFillFontFamily
-        chargingFont.pixelSize: Math.round(bodyHeight * 0.65)
+        chargingFont.pixelSize: Math.round(bodyHeight * 0.72) + theme.iconSizeAdjust
         // Optically matched to the bar glyphs (which carry internal em-box padding)
         property int bodyHeight: Math.max(14, theme.bar.iconFont.pixelSize - 2)
         property int bodyWidth: Math.round(bodyHeight * 1.9)
@@ -214,7 +214,7 @@ Item {
     // Dark on the light fill once the fill reaches the middle where the number sits, white over the empty part
     readonly property color labelColor: charging || percent <= settings.lowPercent || percent < 50 ? settings.textColor : "#14161F"
 
-    implicitWidth: shown ? settings.bodyWidth + 8 : 0
+    implicitWidth: shown ? barRow.implicitWidth + (charging ? -1 : 1) : 0
     implicitHeight: shown ? settings.bodyHeight + 8 : 0
     visible: shown
 
@@ -460,46 +460,50 @@ Item {
         updateInterval: 5000
     }
 
-    Item {
-        anchors.centerIn: parent
-        width: batteryIcon.settings.bodyWidth + 3
-        height: batteryIcon.settings.bodyHeight
+    Row {
+        id: barRow
 
-        // Body outline
-        Rectangle {
-            id: body
+        anchors.left: parent.left
+        anchors.leftMargin: 1
+        anchors.verticalCenter: parent.verticalCenter
+        spacing: 2
 
-            anchors.right: parent.right
+        Item {
             anchors.verticalCenter: parent.verticalCenter
-            width: batteryIcon.settings.bodyWidth
+            width: batteryIcon.settings.bodyWidth + 3
             height: batteryIcon.settings.bodyHeight
-            radius: 5
-            color: "transparent"
-            border.width: 1.5
-            border.color: batteryIcon.settings.outlineColor
 
-            // Charge fill, growing from the left
+            // Body outline
             Rectangle {
-                anchors.left: parent.left
-                anchors.leftMargin: 2
+                id: body
+
+                anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
-                width: Math.max(0, (parent.width - 4) * batteryIcon.percent / 100)
-                height: parent.height - 4
-                radius: 3
-                color: batteryIcon.fillColor
+                width: batteryIcon.settings.bodyWidth
+                height: batteryIcon.settings.bodyHeight
+                radius: 5
+                color: "transparent"
+                border.width: 1.5
+                border.color: batteryIcon.settings.outlineColor
 
-                Behavior on width {
-                    NumberAnimation { duration: 300; easing.type: Easing.OutCubic }
-                }
-            }
-
-            // Percent inside the body, with the charging bolt beside it
-            Row {
-                anchors.centerIn: parent
-                spacing: 2
-
-                Label {
+                // Charge fill, growing from the left
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.leftMargin: 2
                     anchors.verticalCenter: parent.verticalCenter
+                    width: Math.max(0, (parent.width - 4) * batteryIcon.percent / 100)
+                    height: parent.height - 4
+                    radius: 3
+                    color: batteryIcon.fillColor
+
+                    Behavior on width {
+                        NumberAnimation { duration: 300; easing.type: Easing.OutCubic }
+                    }
+                }
+
+                // Percent centered inside the body
+                Label {
+                    anchors.centerIn: parent
                     height: batteryIcon.settings.bodyHeight - 4
                     verticalAlignment: Text.AlignVCenter
                     horizontalAlignment: Text.AlignHCenter
@@ -508,36 +512,40 @@ Item {
                     font.pixelSize: Math.round(batteryIcon.settings.bodyHeight * 0.68)
                     font.weight: 700
                 }
+            }
 
-                Label {
-                    anchors.verticalCenter: parent.verticalCenter
-                    height: batteryIcon.settings.bodyHeight - 4
-                    verticalAlignment: Text.AlignVCenter
-                    visible: batteryIcon.charging
-                    text: batteryIcon.settings.chargingGlyph
-                    color: batteryIcon.labelColor
-                    font: batteryIcon.settings.chargingFont
-
-                    SequentialAnimation on opacity {
-                        running: batteryIcon.charging
-                        loops: Animation.Infinite
-
-                        NumberAnimation { to: 0.25; duration: 600; easing.type: Easing.InOutQuad }
-                        NumberAnimation { to: 1; duration: 600; easing.type: Easing.InOutQuad }
-                    }
-                }
+            // Terminal nub on the left, joined to the body
+            Rectangle {
+                anchors.right: body.left
+                anchors.rightMargin: -1
+                anchors.verticalCenter: parent.verticalCenter
+                width: Math.max(2.5, batteryIcon.settings.bodyHeight * 0.18)
+                height: batteryIcon.settings.bodyHeight * 0.44
+                radius: width / 2
+                color: batteryIcon.settings.outlineColor
             }
         }
 
-        // Terminal nub on the left, joined to the body
-        Rectangle {
-            anchors.right: body.left
-            anchors.rightMargin: -1
+        // Charging indicator outside on the right of the battery body
+        Label {
             anchors.verticalCenter: parent.verticalCenter
-            width: Math.max(2.5, batteryIcon.settings.bodyHeight * 0.18)
-            height: batteryIcon.settings.bodyHeight * 0.44
-            radius: width / 2
-            color: batteryIcon.settings.outlineColor
+            visible: batteryIcon.charging
+            width: Math.round(batteryIcon.settings.chargingFont.pixelSize * 0.65)
+            height: batteryIcon.settings.bodyHeight
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+            text: batteryIcon.settings.chargingGlyph
+            color: batteryIcon.settings.textColor
+            font: batteryIcon.settings.chargingFont
+            opacity: 1
+
+            SequentialAnimation on opacity {
+                running: batteryIcon.charging
+                loops: Animation.Infinite
+
+                NumberAnimation { to: 0.25; duration: 600; easing.type: Easing.InOutQuad }
+                NumberAnimation { to: 1; duration: 600; easing.type: Easing.InOutQuad }
+            }
         }
     }
 
