@@ -141,6 +141,14 @@ Item {
     property string whDownloadMode: ""
     property string whStatusToast: ""
     property int savedRev: 0
+    // Batch queue state for multi-select actions (Wallhaven Save & Steam Workshop Subscribe/Unsubscribe)
+    property var whBatchSaveQueue: []
+    property int whBatchSaveTotal: 0
+    property int whBatchSaveDone: 0
+    property var weWsBatchQueue: []
+    property string weWsBatchAction: ""
+    property int weWsBatchTotal: 0
+    property int weWsBatchDone: 0
 
     // Wallpaper Engine live state & discovered catalog
     property bool weInstalled: false
@@ -608,6 +616,88 @@ Item {
         saveFavorites()
     }
 
+    function batchFavoriteItems(items: var, addFlag: bool) {
+        if (!items || items.length === 0)
+            return
+        const nextMap = Object.assign({}, favoriteMap)
+        const nextWh = Object.assign({}, favoriteWhMap)
+        let changed = 0
+        for (let i = 0; i < items.length; i++) {
+            const item = items[i]
+            if (!item || !item.id)
+                continue
+            const isWh = item.kind === "wallhaven"
+            const isWeWs = item.kind === "we_workshop"
+            const key = (isWh || isWeWs) ? String(item.id).toLowerCase() : normalizePath(item.id)
+            if (key === "")
+                continue
+            if (addFlag) {
+                if (!nextMap[key])
+                    changed++
+                nextMap[key] = true
+                if (isWh) {
+                    nextWh[key] = {
+                        kind: "wallhaven",
+                        id: item.id,
+                        whId: item.whId || "",
+                        norm: key,
+                        title: item.title || item.resolution || item.whId || "",
+                        resolution: item.resolution || "",
+                        rawResolution: item.rawResolution || "",
+                        path: item.path || item.fullUrl || "",
+                        fullUrl: item.fullUrl || item.path || "",
+                        thumbUrl: item.thumbUrl || "",
+                        url: item.url || "",
+                        category: item.category || "General",
+                        purity: item.purity || "sfw",
+                        fileType: item.fileType || "image/jpeg",
+                        fileSize: item.fileSize || 0,
+                        favorites: item.favorites || 0,
+                        views: item.views || 0,
+                        createdAt: item.createdAt || "",
+                        colors: toJsArray(item.colors),
+                        previewIsGif: false
+                    }
+                } else if (isWeWs) {
+                    nextWh[key] = {
+                        kind: "we_workshop",
+                        id: item.id,
+                        wsId: item.wsId || "",
+                        norm: key,
+                        title: item.title || "Workshop Wallpaper",
+                        description: item.description || "",
+                        resolution: item.resolution || "",
+                        path: item.fullUrl || item.previewUrl || "",
+                        fullUrl: item.fullUrl || item.previewUrl || "",
+                        thumbUrl: item.thumbUrl || item.previewUrl || "",
+                        url: item.url || ("https://steamcommunity.com/sharedfiles/filedetails/?id=" + (item.wsId || "")),
+                        weType: item.weType || "scene",
+                        rating: item.rating || "Everyone",
+                        fileSize: item.fileSize || 0,
+                        subscriptions: item.subscriptions || 0,
+                        favorites: item.favorites || 0,
+                        votesUp: item.votesUp || 0,
+                        votesDown: item.votesDown || 0,
+                        score: item.score || 0,
+                        tags: toJsArray(item.tags),
+                        folder: "Wallpaper Engine Workshop",
+                        previewIsGif: false
+                    }
+                }
+            } else if (nextMap[key]) {
+                delete nextMap[key]
+                delete nextWh[key]
+                changed++
+            }
+        }
+        favoriteMap = nextMap
+        favoriteWhMap = nextWh
+        saveFavorites()
+        showToast(addFlag
+            ? qsTr("Added %1 wallpapers to Favorites").arg(changed || items.length)
+            : qsTr("Removed %1 wallpapers from Favorites").arg(changed || items.length))
+    }
+
     function loadFolders() {
         try {
             const raw = FileStore.read(foldersPath)
@@ -790,6 +880,80 @@ Item {
         hiddenMap = ({})
         saveHidden()
         showToast(qsTr("Restored all hidden wallpapers"))
+    }
+
+    function batchHideItems(items: var) {
+        if (!items || items.length === 0)
+            return
+        const nextMap = Object.assign({}, hiddenMap)
+        const added = []
+        for (let i = 0; i < items.length; i++) {
+            const item = items[i]
+            if (!item || !item.id)
+                continue
+            const key = String(item.id).toLowerCase()
+            if (nextMap[key])
+                continue
+            nextMap[key] = true
+            added.push({
+                kind: item.kind,
+                id: item.id,
+                whId: item.whId || "",
+                wsId: item.wsId || "",
+                norm: item.norm || key,
+                title: item.title || "",
+                path: item.path || "",
+                previewPath: item.previewPath || "",
+                previewIsGif: !!item.previewIsGif,
+                thumbUrl: item.thumbUrl || "",
+                fullUrl: item.fullUrl || "",
+                url: item.url || "",
+                resolution: item.resolution || "",
+                category: item.category || "",
+                fileType: item.fileType || "",
+                fileSize: item.fileSize || 0,
+                favorites: item.favorites || 0,
+                subscriptions: item.subscriptions || 0,
+                views: item.views || 0,
+                createdAt: item.createdAt || "",
+                colors: toJsArray(item.colors),
+                tags: toJsArray(item.tags),
+                folder: item.folder || "",
+                openDir: item.openDir || "",
+                weType: item.weType || "",
+                weSource: item.weSource || "",
+                rating: item.rating || ""
+            })
+        }
+        if (added.length === 0)
+            return
+        hiddenItems = added.concat(hiddenItems)
+        hiddenMap = nextMap
+        saveHidden()
+        showToast(qsTr("Hidden %1 wallpapers").arg(added.length))
+    }
+
+    function batchUnhideItems(items: var) {
+        if (!items || items.length === 0)
+            return
+        const removeSet = {}
+        let count = 0
+        for (let i = 0; i < items.length; i++) {
+            const k = String(items[i]?.id || "").toLowerCase()
+            if (k !== "" && hiddenMap[k]) {
+                removeSet[k] = true
+                count++
+            }
+        }
+        if (count === 0)
+            return
+        const nextMap = Object.assign({}, hiddenMap)
+        for (const k in removeSet)
+            delete nextMap[k]
+        hiddenItems = hiddenItems.filter(it => !removeSet[String(it.id || "").toLowerCase()])
+        hiddenMap = nextMap
+        saveHidden()
+        showToast(qsTr("Restored %1 wallpapers").arg(count))
     }
 
     function addFolder(rawPath: string): string {
@@ -1155,6 +1319,111 @@ Item {
         showToast(mode === "save" ? qsTr("Saving wallpaper…") : qsTr("Downloading wallpaper…"))
         whDownloadProc.command = ["curl.exe", "-fsSL", "--create-dirs", "-o", dest, item.fullUrl]
         whDownloadProc.run()
+    }
+
+    function batchSaveWallhaven(items: var) {
+        const todo = []
+        for (let i = 0; i < (items ? items.length : 0); i++) {
+            const it = items[i]
+            if (it && it.kind === "wallhaven" && it.fullUrl && !FileStore.exists(whSavedPath(it)))
+                todo.push(it)
+        }
+        if (todo.length === 0) {
+            showToast(qsTr("All selected Wallhaven items are already saved"))
+            return
+        }
+        whBatchSaveQueue = whBatchSaveQueue.concat(todo)
+        whBatchSaveTotal = whBatchSaveDone + whBatchSaveQueue.length
+        if (!whDownloadProc.running)
+            drainWhBatchSave()
+    }
+
+    function drainWhBatchSave() {
+        if (whDownloadProc.running)
+            return
+        while (whBatchSaveQueue.length > 0) {
+            const next = whBatchSaveQueue[0]
+            whBatchSaveQueue = whBatchSaveQueue.slice(1)
+            const dest = whSavedPath(next)
+            if (FileStore.exists(dest)) {
+                whBatchSaveDone++
+                continue
+            }
+            whDownloading = true
+            whDownloadingId = next.whId
+            whDownloadMode = "save"
+            whDownloadProc.targetDest = dest
+            whDownloadProc.targetMode = "save"
+            whDownloadProc.targetScreen = -1
+            showToast(qsTr("Saving %1/%2 to Gallery…").arg(whBatchSaveDone + 1).arg(whBatchSaveTotal))
+            whDownloadProc.command = ["curl.exe", "-fsSL", "--create-dirs", "-o", dest, next.fullUrl]
+            whDownloadProc.run()
+            return
+        }
+        if (whBatchSaveTotal > 0) {
+            const done = whBatchSaveDone
+            whBatchSaveTotal = 0
+            whBatchSaveDone = 0
+            savedRev++
+            library.refresh()
+            refreshLocalMtimes()
+            showToast(qsTr("Saved %1 wallpapers to Gallery").arg(done))
+        }
+    }
+
+    function batchWeWorkshopAction(ids: var, action: string) {
+        const clean = []
+        const seen = {}
+        for (let i = 0; i < (ids ? ids.length : 0); i++) {
+            const id = String(ids[i] || "").trim()
+            if (id !== "" && !seen[id]) {
+                seen[id] = true
+                clean.push(id)
+            }
+        }
+        if (clean.length === 0 || weSteamBridgePath === "")
+            return
+        weWsBatchQueue = clean
+        weWsBatchAction = action
+        weWsBatchTotal = clean.length
+        weWsBatchDone = 0
+        if (!weWsActionProc.running)
+            drainWeWsBatch()
+    }
+
+    function drainWeWsBatch() {
+        if (weWsActionProc.running)
+            return
+        if (weWsBatchQueue.length === 0) {
+            if (weWsBatchTotal > 0) {
+                const act = weWsBatchAction
+                const cnt = weWsBatchDone
+                weWsBatchAction = ""
+                weWsBatchTotal = 0
+                weWsBatchDone = 0
+                showToast(act === "subscribe"
+                    ? qsTr("Subscribed to %1 Workshop wallpapers").arg(cnt)
+                    : qsTr("Unsubscribed from %1 Workshop wallpapers").arg(cnt))
+                weRescanDelayTimer.restart()
+            }
+            return
+        }
+        const id = weWsBatchQueue[0]
+        weWsBatchQueue = weWsBatchQueue.slice(1)
+        const act = weWsBatchAction
+        if (act === "unsubscribe") {
+            if (weWsAutoApplyId === id)
+                weWsAutoApplyId = ""
+            removeWeWsPollingId(id)
+        }
+        updateWeWsStateEntry(id, { busyAction: act })
+        weWsActionProc.actionType = act
+        weWsActionProc.targetId = id
+        weWsActionProc.command = [weSteamBridgePath, "--we-dir", weDir, act, id]
+        weWsActionProc.run()
+        showToast(act === "subscribe"
+            ? qsTr("Subscribing %1/%2…").arg(weWsBatchDone + 1).arg(weWsBatchTotal)
+            : qsTr("Unsubscribing %1/%2…").arg(weWsBatchDone + 1).arg(weWsBatchTotal))
     }
 
     function pruneWallhavenCache(keepPath: string) {
@@ -1918,7 +2187,12 @@ Item {
             wallpapers.whDownloading = false
             wallpapers.whDownloadingId = ""
             wallpapers.whDownloadMode = ""
-            wallpapers.showToast(qsTr("Download failed"))
+            if (wallpapers.whBatchSaveQueue.length > 0 || wallpapers.whBatchSaveTotal > 0) {
+                wallpapers.whBatchSaveDone++
+                wallpapers.drainWhBatchSave()
+            } else {
+                wallpapers.showToast(qsTr("Download failed"))
+            }
         }
         onFinished: {
             const dest = targetDest
@@ -1928,14 +2202,24 @@ Item {
             wallpapers.whDownloadingId = ""
             wallpapers.whDownloadMode = ""
             if (!FileStore.exists(dest)) {
-                wallpapers.showToast(qsTr("Download failed"))
+                if (wallpapers.whBatchSaveQueue.length > 0 || wallpapers.whBatchSaveTotal > 0) {
+                    wallpapers.whBatchSaveDone++
+                    wallpapers.drainWhBatchSave()
+                } else {
+                    wallpapers.showToast(qsTr("Download failed"))
+                }
                 return
             }
             if (mode === "save") {
                 wallpapers.savedRev++
-                library.refresh()
-                wallpapers.refreshLocalMtimes()
-                wallpapers.showToast(qsTr("Saved to Gallery"))
+                if (wallpapers.whBatchSaveTotal > 0) {
+                    wallpapers.whBatchSaveDone++
+                    wallpapers.drainWhBatchSave()
+                } else {
+                    library.refresh()
+                    wallpapers.refreshLocalMtimes()
+                    wallpapers.showToast(qsTr("Saved to Gallery"))
+                }
             } else {
                 wallpapers.applyLocalStaticFile(dest, scr)
             }
@@ -2211,13 +2495,23 @@ Item {
         timeout: 22000
         onFailed: {
             wallpapers.updateWeWsStateEntry(targetId, { busyAction: "" })
-            wallpapers.showToast(qsTr("Steam Workshop action failed — ensure Steam is running"))
+            if (wallpapers.weWsBatchTotal > 0) {
+                wallpapers.weWsBatchDone++
+                wallpapers.drainWeWsBatch()
+            } else {
+                wallpapers.showToast(qsTr("Steam Workshop action failed — ensure Steam is running"))
+            }
         }
         onFinished: {
             const d = weWsActionProc.data
             if (!d || !d.ok) {
                 wallpapers.updateWeWsStateEntry(targetId, { busyAction: "" })
-                wallpapers.showToast((d && d.error) ? d.error : qsTr("Steam Workshop action failed"))
+                if (wallpapers.weWsBatchTotal > 0) {
+                    wallpapers.weWsBatchDone++
+                    wallpapers.drainWeWsBatch()
+                } else {
+                    wallpapers.showToast((d && d.error) ? d.error : qsTr("Steam Workshop action failed"))
+                }
                 return
             }
             const id = String(d.id || targetId)
@@ -2233,6 +2527,13 @@ Item {
                 installFolder: d.installFolder || "",
                 busyAction: ""
             })
+            if (wallpapers.weWsBatchTotal > 0) {
+                if (actionType === "subscribe" && (!d.installed || d.needsUpdate || d.downloading || d.downloadPending))
+                    wallpapers.addWeWsPollingId(id)
+                wallpapers.weWsBatchDone++
+                wallpapers.drainWeWsBatch()
+                return
+            }
             if (actionType === "subscribe") {
                 if (d.installed && !d.needsUpdate && !d.downloading && !d.downloadPending) {
                     wallpapers.showToast(qsTr("Subscribed & ready"))
@@ -3231,6 +3532,147 @@ Item {
             }
         }
 
+        property bool multiSelectMode: false
+        property var multiSelectedMap: ({})
+        property int multiSelectedRev: 0
+        property int lastAnchorIndex: -1
+
+        readonly property var multiSelectedItems: {
+            void multiSelectedRev
+            const list = activeItems
+            const sel = []
+            for (let i = 0; i < list.length; i++) {
+                const it = list[i]
+                if (it && it.id && multiSelectedMap[String(it.id).toLowerCase()])
+                    sel.push(it)
+            }
+            return sel
+        }
+
+        readonly property int multiSelectedCount: multiSelectedItems.length
+
+        readonly property var multiSelectedSummary: {
+            void wallpapers.favoriteMap
+            void wallpapers.savedRev
+            void wallpapers.weWsStateRev
+            void wallpapers.stateRev
+            const items = multiSelectedItems
+            let favCount = 0
+            const whUnsaved = []
+            const wsUnsubIds = []
+            const wsSubIds = []
+            const seenUnsub = {}
+            const seenSub = {}
+            for (let i = 0; i < items.length; i++) {
+                const it = items[i]
+                if (!it)
+                    continue
+                if (wallpapers.isFavorite(it.id))
+                    favCount++
+                if (it.kind === "wallhaven" && it.fullUrl && !wallpapers.isWhSaved(it))
+                    whUnsaved.push(it)
+                if (it.kind === "we_workshop" && it.wsId) {
+                    const st = wallpapers.weWorkshopState(it.wsId)
+                    if (st.subscribed) {
+                        if (!seenSub[it.wsId]) {
+                            seenSub[it.wsId] = true
+                            wsSubIds.push(it.wsId)
+                        }
+                    } else if (!seenUnsub[it.wsId]) {
+                        seenUnsub[it.wsId] = true
+                        wsUnsubIds.push(it.wsId)
+                    }
+                } else if (it.kind === "we" && it.weSource === "workshop" && (it.workshopId || "") !== "") {
+                    const wid = String(it.workshopId)
+                    if (!seenSub[wid]) {
+                        seenSub[wid] = true
+                        wsSubIds.push(wid)
+                    }
+                }
+            }
+            return {
+                favCount: favCount,
+                allFav: items.length > 0 && favCount === items.length,
+                whUnsaved: whUnsaved,
+                wsUnsubIds: wsUnsubIds,
+                wsSubIds: wsSubIds
+            }
+        }
+
+        function isMultiSelected(id: string): bool {
+            const k = String(id || "").toLowerCase()
+            return k !== "" && !!multiSelectedMap[k]
+        }
+
+        function clearMultiSelect() {
+            const hadAny = multiSelectMode || Object.keys(multiSelectedMap).length > 0
+            multiSelectMode = false
+            multiSelectedMap = ({})
+            lastAnchorIndex = -1
+            if (hadAny)
+                multiSelectedRev++
+        }
+
+        function toggleMultiSelectId(id: string) {
+            const k = String(id || "").toLowerCase()
+            if (k === "")
+                return
+            const next = Object.assign({}, multiSelectedMap)
+            if (next[k]) {
+                delete next[k]
+            } else {
+                next[k] = true
+                multiSelectMode = true
+            }
+            multiSelectedMap = next
+            multiSelectedRev++
+            if (Object.keys(next).length === 0)
+                multiSelectMode = false
+        }
+
+        function toggleMultiSelectIndex(idx: int) {
+            if (idx < 0 || idx >= activeItems.length)
+                return
+            const it = activeItems[idx]
+            if (!it || !it.id)
+                return
+            lastAnchorIndex = idx
+            toggleMultiSelectId(it.id)
+        }
+
+        function selectRangeTo(idx: int) {
+            if (activeItems.length === 0 || idx < 0 || idx >= activeItems.length)
+                return
+            const anchor = lastAnchorIndex >= 0 && lastAnchorIndex < activeItems.length
+                ? lastAnchorIndex
+                : (selectedIndex >= 0 ? selectedIndex : idx)
+            const lo = Math.min(anchor, idx)
+            const hi = Math.max(anchor, idx)
+            const next = Object.assign({}, multiSelectedMap)
+            for (let i = lo; i <= hi; i++) {
+                const it = activeItems[i]
+                if (it && it.id)
+                    next[String(it.id).toLowerCase()] = true
+            }
+            multiSelectedMap = next
+            multiSelectMode = true
+            multiSelectedRev++
+        }
+
+        function selectAllVisible() {
+            if (activeItems.length === 0)
+                return
+            const next = {}
+            for (let i = 0; i < activeItems.length; i++) {
+                const it = activeItems[i]
+                if (it && it.id)
+                    next[String(it.id).toLowerCase()] = true
+            }
+            multiSelectedMap = next
+            multiSelectMode = true
+            multiSelectedRev++
+        }
+
         function switchWeSubTab(sub: string) {
             if (wallpapers.weSubTab === sub)
                 return
@@ -3239,6 +3681,7 @@ Item {
             selectedId = ""
             weSettingsOpen = false
             weColorPickerKey = ""
+            clearMultiSelect()
             if (sub === "workshop") {
                 searchInput.text = wallpapers.weWsQuery
                 if (wallpapers.weWsItems.length === 0 && !wallpapers.weWsLoading)
@@ -3272,6 +3715,7 @@ Item {
             weSettingsOpen = false
             weColorPickerKey = ""
             selectedId = ""
+            clearMultiSelect()
             if (activeTab === "wallhaven") {
                 searchInput.text = wallpapers.whQuery
                 if (wallpapers.whItems.length === 0 && !wallpapers.whLoading)
@@ -3441,6 +3885,7 @@ Item {
             if (closing)
                 return
             closing = true
+            clearMultiSelect()
             outsideClickTimer.stop()
             fadeIn.stop()
             fadeOut.start()
@@ -3697,6 +4142,8 @@ Item {
                     } else if (window.weSettingsOpen) {
                         window.weSettingsOpen = false
                         window.weColorPickerKey = ""
+                    } else if (window.multiSelectMode || window.multiSelectedCount > 0) {
+                        window.clearMultiSelect()
                     } else if (searchInput.text !== "") {
                         searchInput.text = ""
                         if (window.activeTab === "wallhaven") {
@@ -3737,6 +4184,11 @@ Item {
                         event.accepted = true
                         return
                     }
+                    if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_A && !searchInput.activeFocus) {
+                        window.selectAllVisible()
+                        event.accepted = true
+                        return
+                    }
                     if (event.key === Qt.Key_Slash) {
                         searchInput.forceActiveFocus()
                         searchInput.selectAll()
@@ -3748,15 +4200,33 @@ Item {
                         event.accepted = true
                         return
                     }
-                    if (event.key === Qt.Key_S && window.selectedItem && window.selectedItem.kind === "wallhaven") {
-                        wallpapers.downloadWallhaven(window.selectedItem, "save", -1)
-                        event.accepted = true
-                        return
+                    if (event.key === Qt.Key_S) {
+                        if (window.multiSelectedCount > 0 && window.multiSelectedSummary.whUnsaved.length > 0) {
+                            wallpapers.batchSaveWallhaven(window.multiSelectedSummary.whUnsaved)
+                            window.clearMultiSelect()
+                            event.accepted = true
+                            return
+                        }
+                        if (window.selectedItem && window.selectedItem.kind === "wallhaven") {
+                            wallpapers.downloadWallhaven(window.selectedItem, "save", -1)
+                            event.accepted = true
+                            return
+                        }
                     }
-                    if (event.key === Qt.Key_F && window.selectedItem && window.activeTab !== "hidden") {
-                        wallpapers.toggleFavoriteItem(window.selectedItem)
-                        event.accepted = true
-                        return
+                    if (event.key === Qt.Key_F && window.activeTab !== "hidden") {
+                        if (window.multiSelectedCount > 0) {
+                            const addFav = !(window.activeTab === "favorites" || window.multiSelectedSummary.allFav)
+                            wallpapers.batchFavoriteItems(window.multiSelectedItems, addFav)
+                            if (!addFav && window.activeTab === "favorites")
+                                window.clearMultiSelect()
+                            event.accepted = true
+                            return
+                        }
+                        if (window.selectedItem) {
+                            wallpapers.toggleFavoriteItem(window.selectedItem)
+                            event.accepted = true
+                            return
+                        }
                     }
                     const cols = thumbGrid.cols
                     const cur = Math.max(0, window.selectedIndex)
@@ -4040,6 +4510,25 @@ Item {
                                             }
                                         }
                                     }
+                                }
+                            }
+
+                            ActionPill {
+                                visible: window.activeTab !== "styles"
+                                implicitHeight: 28
+                                subtle: true
+                                active: window.multiSelectMode || window.multiSelectedCount > 0
+                                glyph: wallpapers.theme.icons.check
+                                label: window.multiSelectedCount > 0
+                                    ? qsTr("%1 selected").arg(window.multiSelectedCount)
+                                    : qsTr("Select")
+                                onTapped: {
+                                    window.openDropdown = ""
+                                    if (window.multiSelectMode || window.multiSelectedCount > 0)
+                                        window.clearMultiSelect()
+                                    else
+                                        window.multiSelectMode = true
+                                    keyScope.forceActiveFocus()
                                 }
                             }
 
@@ -7532,6 +8021,141 @@ Item {
                                         }
                                     }
 
+                                    // ── INLINE MULTI-SELECT BULK ACTION BAR ──
+                                    Rectangle {
+                                        id: bulkActionBar
+
+                                        visible: window.activeTab !== "styles" && (window.multiSelectMode || window.multiSelectedCount > 0)
+                                        Layout.fillWidth: true
+                                        implicitHeight: bulkRow.implicitHeight + 12
+                                        radius: 10
+                                        color: Qt.alpha(wallpapers.settings.accentColor, wallpapers.dark ? 0.14 : 0.10)
+                                        border.width: 1
+                                        border.color: Qt.alpha(wallpapers.settings.accentColor, 0.36)
+
+                                        RowLayout {
+                                            id: bulkRow
+
+                                            anchors.left: parent.left
+                                            anchors.right: parent.right
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            anchors.leftMargin: 10
+                                            anchors.rightMargin: 8
+                                            spacing: 8
+
+                                            Text {
+                                                text: window.multiSelectedCount > 0
+                                                    ? qsTr("%1 selected").arg(window.multiSelectedCount)
+                                                    : qsTr("Click cards to select")
+                                                color: wallpapers.settings.textColor
+                                                font.family: wallpapers.settings.popupSmallFont.family
+                                                font.pixelSize: 12
+                                                font.weight: 700
+                                                font.variableAxes: wallpapers.settings.popupSmallFont.variableAxes
+                                            }
+
+                                            ActionPill {
+                                                implicitHeight: 24
+                                                subtle: true
+                                                label: window.multiSelectedCount > 0 && window.multiSelectedCount === window.activeItems.length
+                                                    ? qsTr("Clear")
+                                                    : qsTr("All (%1)").arg(window.activeItems.length)
+                                                enabledBtn: window.activeItems.length > 0
+                                                onTapped: {
+                                                    if (window.multiSelectedCount > 0 && window.multiSelectedCount === window.activeItems.length)
+                                                        window.clearMultiSelect()
+                                                    else
+                                                        window.selectAllVisible()
+                                                }
+                                            }
+
+                                            Flow {
+                                                Layout.fillWidth: true
+                                                spacing: 5
+
+                                                ActionPill {
+                                                    visible: window.multiSelectedCount > 0 && window.activeTab !== "hidden"
+                                                    implicitHeight: 26
+                                                    glyph: wallpapers.theme.icons.star
+                                                    label: (window.activeTab === "favorites" || window.multiSelectedSummary.allFav)
+                                                        ? qsTr("Unfavorite")
+                                                        : qsTr("Favorite")
+                                                    onTapped: {
+                                                        const addFav = !(window.activeTab === "favorites" || window.multiSelectedSummary.allFav)
+                                                        wallpapers.batchFavoriteItems(window.multiSelectedItems, addFav)
+                                                        if (!addFav && window.activeTab === "favorites")
+                                                            window.clearMultiSelect()
+                                                    }
+                                                }
+
+                                                ActionPill {
+                                                    visible: window.multiSelectedSummary.whUnsaved.length > 0
+                                                    implicitHeight: 26
+                                                    primary: window.activeTab === "wallhaven"
+                                                    glyph: wallpapers.theme.icons.download
+                                                    label: qsTr("Save (%1)").arg(window.multiSelectedSummary.whUnsaved.length)
+                                                    onTapped: {
+                                                        wallpapers.batchSaveWallhaven(window.multiSelectedSummary.whUnsaved)
+                                                        window.clearMultiSelect()
+                                                    }
+                                                }
+
+                                                ActionPill {
+                                                    visible: window.multiSelectedSummary.wsUnsubIds.length > 0
+                                                    implicitHeight: 26
+                                                    primary: window.activeTab === "we" && wallpapers.weSubTab === "workshop"
+                                                    glyph: wallpapers.theme.icons.download
+                                                    label: qsTr("Subscribe (%1)").arg(window.multiSelectedSummary.wsUnsubIds.length)
+                                                    onTapped: {
+                                                        wallpapers.batchWeWorkshopAction(window.multiSelectedSummary.wsUnsubIds, "subscribe")
+                                                        window.clearMultiSelect()
+                                                    }
+                                                }
+
+                                                ActionPill {
+                                                    visible: window.multiSelectedSummary.wsSubIds.length > 0
+                                                    implicitHeight: 26
+                                                    glyph: wallpapers.theme.icons.trash
+                                                    label: qsTr("Unsubscribe (%1)").arg(window.multiSelectedSummary.wsSubIds.length)
+                                                    onTapped: {
+                                                        wallpapers.batchWeWorkshopAction(window.multiSelectedSummary.wsSubIds, "unsubscribe")
+                                                        window.clearMultiSelect()
+                                                    }
+                                                }
+
+                                                ActionPill {
+                                                    visible: window.multiSelectedCount > 0 && window.activeTab !== "hidden"
+                                                    implicitHeight: 26
+                                                    glyph: wallpapers.theme.icons.eyeOff
+                                                    label: qsTr("Hide")
+                                                    onTapped: {
+                                                        wallpapers.batchHideItems(window.multiSelectedItems)
+                                                        window.clearMultiSelect()
+                                                    }
+                                                }
+
+                                                ActionPill {
+                                                    visible: window.multiSelectedCount > 0 && window.activeTab === "hidden"
+                                                    implicitHeight: 26
+                                                    primary: true
+                                                    glyph: wallpapers.theme.icons.eye
+                                                    label: qsTr("Restore")
+                                                    onTapped: {
+                                                        wallpapers.batchUnhideItems(window.multiSelectedItems)
+                                                        window.clearMultiSelect()
+                                                    }
+                                                }
+                                            }
+
+                                            ToolIconButton {
+                                                btnSize: 24
+                                                glyph: wallpapers.theme.icons.close
+                                                tip: qsTr("Exit multi-select (Esc)")
+                                                onTapped: window.clearMultiSelect()
+                                            }
+                                        }
+                                    }
+
                                     // ── 5-COLUMN VIRTUALIZED THUMBNAIL GRID ──
                                     GridView {
                                         id: thumbGrid
@@ -7628,7 +8252,13 @@ Item {
                                                 void wallpapers.favoriteMap
                                                 return wallpapers.isFavorite(modelData.id)
                                             }
-                                            readonly property bool hovered: cardPointerHover.hovered || cardHover.containsMouse || cardFavMouse.containsMouse
+                                            readonly property bool isMultiSel: {
+                                                void window.multiSelectedRev
+                                                return window.isMultiSelected(modelData.id)
+                                            }
+                                            readonly property bool wsDownloading: isWeWs && wsState !== null
+                                                && (wsState.downloading || wsState.downloadPending || wsState.busyAction === "subscribe")
+                                            readonly property bool hovered: cardPointerHover.hovered || cardHover.containsMouse || cardFavMouse.containsMouse || cardCheckMouse.containsMouse
 
                                             width: thumbGrid.cellWidth
                                             height: thumbGrid.cellHeight
@@ -7654,15 +8284,19 @@ Item {
                                                     cornerRadius: wallpapers.settings.cornerRadius
                                                 }
 
-                                                // Selection / Hover border overlay
+                                                // Selection / Multi-select / Hover border overlay
                                                 Rectangle {
                                                     anchors.fill: parent
                                                     radius: wallpapers.settings.cornerRadius
-                                                    color: "transparent"
-                                                    border.width: cardCell.selected ? 2 : cardCell.hovered ? 1 : 0
-                                                    border.color: cardCell.selected
+                                                    color: cardCell.isMultiSel
+                                                        ? Qt.alpha(wallpapers.settings.accentColor, 0.18)
+                                                        : "transparent"
+                                                    border.width: (cardCell.isMultiSel || cardCell.selected) ? 2 : cardCell.hovered ? 1 : 0
+                                                    border.color: cardCell.isMultiSel
                                                         ? wallpapers.settings.accentColor
-                                                        : Qt.alpha("#FFFFFF", 0.42)
+                                                        : cardCell.selected
+                                                            ? (window.multiSelectedCount > 0 ? Qt.alpha("#FFFFFF", 0.72) : wallpapers.settings.accentColor)
+                                                            : Qt.alpha("#FFFFFF", 0.42)
                                                 }
 
                                                 // Wallpaper Engine / Workshop type chip
@@ -7773,16 +8407,97 @@ Item {
                                                     cursorShape: Qt.PointingHandCursor
                                                     onClicked: mouse => {
                                                         window.openDropdown = ""
-                                                        window.selectIndex(cardCell.index)
                                                         keyScope.forceActiveFocus()
                                                         if (mouse.button === Qt.RightButton) {
+                                                            window.selectIndex(cardCell.index)
                                                             const pt = cardFrame.mapToGlobal(mouse.x, mouse.y)
                                                             window.openItemMenu(cardCell.modelData, pt)
+                                                            return
+                                                        }
+                                                        if (mouse.modifiers & Qt.ShiftModifier) {
+                                                            window.selectRangeTo(cardCell.index)
+                                                            window.selectIndex(cardCell.index)
+                                                        } else if ((mouse.modifiers & Qt.ControlModifier) || window.multiSelectMode) {
+                                                            window.toggleMultiSelectIndex(cardCell.index)
+                                                            window.selectIndex(cardCell.index)
+                                                        } else {
+                                                            if (window.multiSelectedCount > 0)
+                                                                window.clearMultiSelect()
+                                                            window.selectIndex(cardCell.index)
+                                                            window.lastAnchorIndex = cardCell.index
                                                         }
                                                     }
                                                     onDoubleClicked: mouse => {
-                                                        if (mouse.button === Qt.LeftButton)
+                                                        if (mouse.button === Qt.LeftButton && !window.multiSelectMode
+                                                            && !(mouse.modifiers & (Qt.ControlModifier | Qt.ShiftModifier)))
                                                             window.applyItem(cardCell.modelData, -1)
+                                                    }
+                                                }
+
+                                                // Interactive Multi-select checkbox circle (bottom-left: visible on hover, in select mode, or when checked)
+                                                Rectangle {
+                                                    id: cardCheckBtn
+
+                                                    opacity: cardCell.isMultiSel ? 1
+                                                        : window.multiSelectMode ? (cardCell.hovered ? 0.96 : 0.72)
+                                                        : cardCell.hovered ? 0.90 : 0
+                                                    anchors.left: parent.left
+                                                    anchors.bottom: parent.bottom
+                                                    anchors.leftMargin: 5
+                                                    anchors.bottomMargin: cardCell.wsDownloading ? 22 : 5
+                                                    width: 20
+                                                    height: 20
+                                                    radius: 10
+                                                    z: 3
+                                                    color: cardCell.isMultiSel
+                                                        ? wallpapers.settings.accentColor
+                                                        : (cardCheckMouse.containsMouse ? Qt.alpha("#0B0D14", 0.88) : Qt.alpha("#0B0D14", 0.62))
+                                                    border.width: cardCell.isMultiSel ? 0 : 1.5
+                                                    border.color: cardCheckMouse.containsMouse
+                                                        ? wallpapers.settings.accentColor
+                                                        : Qt.alpha("#FFFFFF", 0.78)
+                                                    scale: cardCheckMouse.pressed ? 0.88 : (cardCheckMouse.containsMouse ? 1.10 : 1.0)
+
+                                                    Behavior on opacity {
+                                                        NumberAnimation { duration: 120; easing.type: Easing.OutCubic }
+                                                    }
+                                                    Behavior on scale {
+                                                        NumberAnimation { duration: 110; easing.type: Easing.OutCubic }
+                                                    }
+                                                    Behavior on color {
+                                                        ColorAnimation { duration: 100 }
+                                                    }
+
+                                                    Text {
+                                                        visible: cardCell.isMultiSel
+                                                        anchors.centerIn: parent
+                                                        text: wallpapers.theme.icons.check
+                                                        color: wallpapers.settings.textOnAccentColor
+                                                        font.family: wallpapers.theme.iconFontFamily
+                                                        font.pixelSize: 11 + wallpapers.theme.iconSizeAdjust
+                                                    }
+
+                                                    MouseArea {
+                                                        id: cardCheckMouse
+
+                                                        anchors.fill: parent
+                                                        hoverEnabled: true
+                                                        enabled: cardCell.isMultiSel || window.multiSelectMode || cardPointerHover.hovered
+                                                        preventStealing: true
+                                                        cursorShape: Qt.PointingHandCursor
+                                                        onClicked: mouse => {
+                                                            mouse.accepted = true
+                                                            window.openDropdown = ""
+                                                            keyScope.forceActiveFocus()
+                                                            if (mouse.modifiers & Qt.ShiftModifier)
+                                                                window.selectRangeTo(cardCell.index)
+                                                            else
+                                                                window.toggleMultiSelectIndex(cardCell.index)
+                                                            window.selectIndex(cardCell.index)
+                                                        }
+                                                        onDoubleClicked: mouse => {
+                                                            mouse.accepted = true
+                                                        }
                                                     }
                                                 }
 
@@ -8983,6 +9698,7 @@ Item {
                                     model: [
                                         { key: "Arrows", desc: qsTr("browse") },
                                         { key: "Enter", desc: qsTr("set") },
+                                        { key: "Ctrl+Click", desc: qsTr("multi") },
                                         { key: "F", desc: qsTr("fav") },
                                         { key: "S", desc: qsTr("save") },
                                         { key: "Space", desc: qsTr("full screen") },
@@ -9246,6 +9962,15 @@ Item {
                             onChosen: {
                                 ctxMenu.close()
                                 wallpapers.openInExplorer(ctxMenu.item.openDir)
+                            }
+                        }
+
+                        CtxRow {
+                            label: window.isMultiSelected(ctxMenu.item.id) ? qsTr("Deselect") : qsTr("Select Multiple")
+                            glyph: wallpapers.theme.icons.check
+                            onChosen: {
+                                ctxMenu.close()
+                                window.toggleMultiSelectId(ctxMenu.item.id)
                             }
                         }
 

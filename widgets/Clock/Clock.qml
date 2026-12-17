@@ -664,7 +664,6 @@ Label {
 
                             Rectangle {
                                 anchors.centerIn: parent
-                                anchors.verticalCenterOffset: -2
                                 width: 26
                                 height: 26
                                 radius: 13
@@ -675,7 +674,6 @@ Label {
 
                             Rectangle {
                                 anchors.centerIn: parent
-                                anchors.verticalCenterOffset: -2
                                 width: 26
                                 height: 26
                                 radius: 13
@@ -688,7 +686,6 @@ Label {
 
                             Rectangle {
                                 anchors.centerIn: parent
-                                anchors.verticalCenterOffset: -2
                                 width: 24
                                 height: 24
                                 radius: 12
