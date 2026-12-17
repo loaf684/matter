@@ -32,11 +32,11 @@ Item {
         property bool animation: true
         property int animationDuration: 200
         // Icon size
-        property int iconSize: 18
+        property int iconSize: 21
         // macOS Dock magnification: icons grow as the pointer nears them, neighbours by falloff
         property bool magnification: true
         // The hovered icon's size is this many times iconSize; the next ones in less
-        property real magnificationFactor: 1.40
+        property real magnificationFactor: 1.30
         // Falloff width in pixels along the bar: smooth wave across immediate neighbours
         property real magnificationRange: 38
         // Only windows on the bar's own screen
@@ -59,7 +59,7 @@ Item {
         property bool hideWhenEmpty: true
         property int spacing: 4
         // Space before and after a button's icon and title, or above and below its icon on a vertical bar
-        property int buttonPadding: 8
+        property int buttonPadding: 7
         // Space between a button and the bar's top and bottom edges, or its sides on a vertical bar; the button's
         // height is the bar's less this at both edges
         property int buttonMargin: 2
