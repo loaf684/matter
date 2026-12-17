@@ -526,7 +526,7 @@ Item {
             }
         }
 
-        // Charging indicator outside on the right of the battery body
+        // Charging indicator outside on the right of the battery body (static to avoid continuous 120Hz bar repaints)
         Label {
             anchors.verticalCenter: parent.verticalCenter
             visible: batteryIcon.charging
@@ -537,15 +537,7 @@ Item {
             text: batteryIcon.settings.chargingGlyph
             color: batteryIcon.settings.textColor
             font: batteryIcon.settings.chargingFont
-            opacity: 1
-
-            SequentialAnimation on opacity {
-                running: batteryIcon.charging
-                loops: Animation.Infinite
-
-                NumberAnimation { to: 0.25; duration: 600; easing.type: Easing.InOutQuad }
-                NumberAnimation { to: 1; duration: 600; easing.type: Easing.InOutQuad }
-            }
+            opacity: 0.92
         }
     }
 

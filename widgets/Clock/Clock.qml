@@ -116,22 +116,22 @@ Label {
         const xhr = new XMLHttpRequest()
         xhr.open("GET", `https://tanggalmerah.upset.dev/api/holidays?year=${year}`)
         xhr.onreadystatechange = () => {
-            if (xhr.readyState !== XMLHttpRequest.DONE)
+            if (xhr.readyState !== XMLHttpRequest.DONE || !clock)
                 return
             if (xhr.status !== 200) {
-                delete holidayYearsFetched[year]
+                delete clock.holidayYearsFetched[year]
                 return
             }
             try {
                 const parsed = JSON.parse(xhr.responseText)
-                if (!parsed.success)
+                if (!parsed.success || !clock)
                     return
-                const merged = Object.assign({}, holidays)
+                const merged = Object.assign({}, clock.holidays)
                 for (const item of parsed.data) {
-                    if (!(item.date in builtinHolidays))
+                    if (!(item.date in clock.builtinHolidays))
                         merged[item.date] = [item.name, item.type === "leave" ? 1 : 0]
                 }
-                holidays = merged
+                clock.holidays = merged
             } catch (e) {
             }
         }
@@ -148,9 +148,9 @@ Label {
         const xhr = new XMLHttpRequest()
         xhr.open("GET", "https://calendar.google.com/calendar/ical/en.indonesian%23holiday@group.v.calendar.google.com/public/basic.ics")
         xhr.onreadystatechange = () => {
-            if (xhr.readyState !== XMLHttpRequest.DONE || xhr.status !== 200)
+            if (xhr.readyState !== XMLHttpRequest.DONE || xhr.status !== 200 || !clock)
                 return
-            const merged = Object.assign({}, holidays)
+            const merged = Object.assign({}, clock.holidays)
             let date = null
             for (const rawLine of xhr.responseText.replace(/\r?\n[ \t]/g, "").split(/\r?\n/)) {
                 const line = rawLine.trim()

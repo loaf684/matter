@@ -31,8 +31,8 @@ Item {
         // Optional fallback Wallhaven API key (personal keys are stored locally in DataFolder/wallhaven.json, never in git)
         property string wallhavenApiKey: ""
 
-        property int pickerWidth: 2060
-        property int pickerHeight: 1080
+        property int pickerWidth: 2140
+        property int pickerHeight: 1320
         property int cornerRadius: 8
         property int animationDuration: 180
         property color accentColor: theme.colors.accent
@@ -150,6 +150,7 @@ Item {
     property bool wePaused: false
     property bool weMuted: false
     property string weDir: ""
+    property string weExePath: ""
     property string weSteamBridgePath: ""
     property string weConfigPath: ""
     property string weWorkshopCachePath: ""
@@ -1234,6 +1235,11 @@ Item {
             localMtimeRev++
             return
         }
+        if (weSteamBridgePath !== "" && FileStore.exists(weSteamBridgePath)) {
+            localMtimeProc.command = [weSteamBridgePath, "scan-mtimes", dirs.join("|")]
+            localMtimeProc.run()
+            return
+        }
         const script = widgetFile("wallpaper-engine.ps1")
         if (script === "")
             return
@@ -1517,14 +1523,19 @@ Item {
     function weSendControl(cmd: string) {
         if (!weInstalled || !cmd)
             return
-        const script = widgetFile("wallpaper-engine.ps1")
-        if (script === "")
-            return
         if (cmd === "pause") wePaused = true
         else if (cmd === "play") wePaused = false
         else if (cmd === "mute") weMuted = true
         else if (cmd === "unmute") weMuted = false
         weControlProc.lastCmd = cmd
+        if (weSteamBridgePath !== "" && weExePath !== "" && FileStore.exists(weSteamBridgePath)) {
+            weControlProc.command = [weSteamBridgePath, "--we-exe", weExePath, "control", cmd]
+            weControlProc.run()
+            return
+        }
+        const script = widgetFile("wallpaper-engine.ps1")
+        if (script === "")
+            return
         weControlProc.command = ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", script, "-Control", cmd]
         weControlProc.run()
     }
@@ -1660,11 +1671,16 @@ Item {
             wePropsApplyTimer.restart()
             return
         }
+        const payload = "b64:" + toBase64Utf8(JSON.stringify(wePendingPropsPatch))
+        wePendingPropsPatch = ({})
+        if (weSteamBridgePath !== "" && weExePath !== "" && FileStore.exists(weSteamBridgePath)) {
+            wePropsApplyProc.command = [weSteamBridgePath, "--we-exe", weExePath, "apply-props", payload]
+            wePropsApplyProc.run()
+            return
+        }
         const script = widgetFile("wallpaper-engine.ps1")
         if (script === "")
             return
-        const payload = "b64:" + toBase64Utf8(JSON.stringify(wePendingPropsPatch))
-        wePendingPropsPatch = ({})
         wePropsApplyProc.command = [
             "powershell", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
             "-File", script, "-ApplyProperties", payload
@@ -1801,17 +1817,16 @@ Item {
         library.refresh()
         scanWallpaperEngine()
         refreshLocalMtimes()
-        checkExternalWeChange()
-        if (whItems.length === 0 && !whLoading)
+        if (lastTab === "wallhaven" && whItems.length === 0 && !whLoading)
             fetchWallhaven(1, false)
         const screen = wallpapers.Screen
-        const w = Math.round(Math.min(settings.pickerWidth, Math.max(1060, screen.width - 32)))
-        const h = Math.round(Math.min(settings.pickerHeight, Math.max(620, screen.height - 64)))
+        const w = Math.round(Math.min(settings.pickerWidth, Math.max(1060, screen.width - 48)))
+        const h = Math.round(Math.min(settings.pickerHeight, Math.max(660, screen.height - 56)))
         opened = gallery.createObject(null, {
             screenName: screen.name,
             area: Qt.rect(
-                screen.virtualX + screen.width - w - 14,
-                screen.virtualY + 32 + Math.max(8, Math.round((screen.height - 32 - h) / 2)),
+                screen.virtualX + Math.round((screen.width - w) / 2),
+                screen.virtualY + 32 + Math.max(10, Math.round((screen.height - 32 - h) / 2)),
                 w,
                 h
             )
@@ -1960,6 +1975,7 @@ Item {
             wallpapers.weActive = !!d.active
             wallpapers.weSteamRunning = !!d.steamRunning
             wallpapers.weDir = d.weDir || ""
+            wallpapers.weExePath = d.exePath || ""
             wallpapers.weSteamBridgePath = d.steamBridgePath || ""
             wallpapers.weConfigPath = d.configPath || ""
             wallpapers.weWorkshopCachePath = d.workshopCachePath || ""
@@ -1972,8 +1988,12 @@ Item {
                 wallpapers.weGlobalSettings = Object.assign({}, wallpapers.weGlobalSettings, d.globalSettings)
             wallpapers.weItems = wallpapers.toJsArray(d.items)
             wallpapers.stateRev++
-            if (wallpapers.weConfigPath !== "")
-                wallpapers.lastSeenWeFile = wallpapers.extractWeSelectedFile(FileStore.read(wallpapers.weConfigPath))
+            if (wallpapers.weConfigPath !== "") {
+                const seenNow = wallpapers.extractWeSelectedFile(FileStore.read(wallpapers.weConfigPath))
+                if (wallpapers.lastSeenWeFile !== "" && seenNow !== "" && seenNow !== wallpapers.lastSeenWeFile)
+                    paletteSyncTimer.restart()
+                wallpapers.lastSeenWeFile = seenNow
+            }
             wallpapers.lastSeenWeSubSig = wallpapers.readWeSubscriptionSig()
             // If user opened Workshop sub-tab before bridge finished compiling, trigger fetch now
             if (wallpapers.weSubTab === "workshop" && wallpapers.weWsItems.length === 0 && !wallpapers.weWsLoading && wallpapers.weSteamBridgePath !== "" && wallpapers.opened)
@@ -2056,7 +2076,7 @@ Item {
     Timer {
         id: wePropsApplyTimer
 
-        interval: 130
+        interval: 65
         onTriggered: wallpapers.flushWePendingProperties()
     }
 
@@ -3655,10 +3675,12 @@ Item {
             border.width: 1
             border.color: wallpapers.settings.popupBorderColor
             opacity: window.reveal
+            scale: 0.985 + window.reveal * 0.015
+            transformOrigin: Item.Center
             clip: true
 
             transform: Translate {
-                x: (1 - window.reveal) * 28
+                y: (1 - window.reveal) * 14
             }
 
             FocusScope {
@@ -3736,7 +3758,7 @@ Item {
                         event.accepted = true
                         return
                     }
-                    const cols = 3
+                    const cols = thumbGrid.cols
                     const cur = Math.max(0, window.selectedIndex)
                     if (event.key === Qt.Key_Left) {
                         window.selectIndex(cur - 1)
@@ -4070,13 +4092,8 @@ Item {
                                     Rectangle {
                                         id: heroStage
 
-                                        readonly property bool selectedIsFav: {
-                                            void wallpapers.favoriteMap
-                                            return window.selectedItem ? wallpapers.isFavorite(window.selectedItem.id) : false
-                                        }
                                         readonly property bool stageHovered: heroPointerHover.hovered
                                             || heroHover.containsMouse
-                                            || heroFavMouse.containsMouse
                                             || heroFsMouse.containsMouse
 
                                         Layout.fillWidth: true
@@ -4091,20 +4108,23 @@ Item {
                                             id: heroPointerHover
                                         }
 
-                                        // Remote (Wallhaven & Steam Workshop) instant thumbnail base
+                                        // Remote (Wallhaven & Steam Workshop) instant thumbnail base (hides once full-res loads)
                                         Image {
                                             id: heroWhThumb
 
                                             anchors.fill: parent
-                                            visible: window.selectedItem !== null && (window.selectedItem.kind === "wallhaven" || window.selectedItem.kind === "we_workshop")
-                                            source: visible ? (window.selectedItem.thumbUrl || "") : ""
-                                            fillMode: Image.PreserveAspectCrop
+                                            visible: window.selectedItem !== null
+                                                && (window.selectedItem.kind === "wallhaven" || window.selectedItem.kind === "we_workshop")
+                                                && heroWhFull.status !== Image.Ready
+                                            source: (window.selectedItem !== null && (window.selectedItem.kind === "wallhaven" || window.selectedItem.kind === "we_workshop"))
+                                                ? (window.selectedItem.thumbUrl || "") : ""
+                                            fillMode: Image.PreserveAspectFit
                                             smooth: true
                                             asynchronous: true
                                             cache: true
                                         }
 
-                                        // Remote full-resolution crisp progressive upgrade
+                                        // Remote full-resolution crisp progressive upgrade (true aspect ratio, uncropped)
                                         Image {
                                             id: heroWhFull
 
@@ -4112,7 +4132,7 @@ Item {
                                             visible: window.selectedItem !== null && (window.selectedItem.kind === "wallhaven" || window.selectedItem.kind === "we_workshop")
                                             source: visible ? (window.selectedItem.fullUrl || "") : ""
                                             sourceSize: Qt.size(window.previewMaxDim, window.previewMaxDim)
-                                            fillMode: Image.PreserveAspectCrop
+                                            fillMode: Image.PreserveAspectFit
                                             smooth: true
                                             asynchronous: true
                                             cache: true
@@ -4123,7 +4143,7 @@ Item {
                                             }
                                         }
 
-                                        // Local Static & Wallpaper Engine static preview
+                                        // Local Static & Wallpaper Engine static preview (true aspect ratio, uncropped)
                                         Image {
                                             id: heroLocalImg
 
@@ -4134,19 +4154,19 @@ Item {
                                                 && !window.selectedItem.previewIsGif
                                             source: visible ? wallpapers.pathToFileUrl(window.selectedItem.previewPath || window.selectedItem.path) : ""
                                             sourceSize: Qt.size(window.previewMaxDim, window.previewMaxDim)
-                                            fillMode: Image.PreserveAspectCrop
+                                            fillMode: Image.PreserveAspectFit
                                             smooth: true
                                             asynchronous: true
                                         }
 
-                                        // Isolated animated GIF loader for Wallpaper Engine live previews
+                                        // Isolated animated GIF loader for Wallpaper Engine live previews (true aspect ratio, uncropped)
                                         Loader {
                                             anchors.fill: parent
                                             active: window.selectedItem !== null && !!window.selectedItem.previewIsGif
                                             sourceComponent: AnimatedImage {
                                                 anchors.fill: parent
                                                 source: window.selectedItem ? wallpapers.pathToFileUrl(window.selectedItem.previewPath || "") : ""
-                                                fillMode: Image.PreserveAspectCrop
+                                                fillMode: Image.PreserveAspectFit
                                                 playing: true
                                                 smooth: true
                                                 asynchronous: true
@@ -4173,7 +4193,8 @@ Item {
                                                     ? (wallpapers.whLoading ? qsTr("Loading Wallhaven…")
                                                         : wallpapers.whError !== "" ? wallpapers.whError : qsTr("No wallpapers match your filters"))
                                                     : window.activeTab === "we"
-                                                        ? (!wallpapers.weInstalled ? qsTr("Wallpaper Engine not detected")
+                                                        ? (wallpapers.weScanning ? qsTr("Scanning Wallpaper Engine…")
+                                                            : !wallpapers.weInstalled ? qsTr("Wallpaper Engine not detected")
                                                             : wallpapers.weSubTab === "workshop"
                                                                 ? (wallpapers.weWsLoading ? qsTr("Loading Steam Workshop…")
                                                                     : wallpapers.weWsError !== "" ? wallpapers.weWsError : qsTr("No Steam Workshop wallpapers match your filters"))
@@ -4319,7 +4340,7 @@ Item {
                                             }
                                         }
 
-                                        // Top-right Favorite & Fullscreen action buttons on hover
+                                        // Top-right Fullscreen action button on hover
                                         Row {
                                             anchors.right: parent.right
                                             anchors.top: parent.top
@@ -4327,64 +4348,6 @@ Item {
                                             spacing: 6
                                             z: 3
                                             visible: window.selectedItem !== null
-
-                                            // Hover Favorite star button on hero preview
-                                            Rectangle {
-                                                id: heroFavBtn
-
-                                                visible: window.activeTab !== "hidden"
-                                                opacity: heroStage.stageHovered ? 0.96 : 0
-                                                width: 30
-                                                height: 30
-                                                radius: 8
-                                                color: heroFavMouse.containsMouse
-                                                    ? Qt.alpha("#0B0D14", 0.88)
-                                                    : Qt.alpha("#0B0D14", 0.72)
-                                                border.width: 1
-                                                border.color: heroStage.selectedIsFav
-                                                    ? Qt.alpha(wallpapers.settings.favoriteColor, heroFavMouse.containsMouse ? 0.80 : 0.45)
-                                                    : Qt.alpha("#FFFFFF", heroFavMouse.containsMouse ? 0.34 : 0.16)
-                                                scale: heroFavMouse.pressed ? 0.92 : (heroFavMouse.containsMouse ? 1.06 : 1.0)
-
-                                                Behavior on opacity {
-                                                    NumberAnimation { duration: 130; easing.type: Easing.OutCubic }
-                                                }
-                                                Behavior on scale {
-                                                    NumberAnimation { duration: 110; easing.type: Easing.OutCubic }
-                                                }
-
-                                                Text {
-                                                    anchors.centerIn: parent
-                                                    text: wallpapers.theme.icons.star
-                                                    color: heroStage.selectedIsFav
-                                                        ? wallpapers.settings.favoriteColor
-                                                        : (heroFavMouse.containsMouse ? Qt.lighter(wallpapers.settings.favoriteColor, 1.15) : "#FFFFFF")
-                                                    font.family: heroStage.selectedIsFav
-                                                        ? wallpapers.theme.iconFillFontFamily
-                                                        : wallpapers.theme.iconFontFamily
-                                                    font.pixelSize: 15 + wallpapers.theme.iconSizeAdjust
-                                                }
-
-                                                MouseArea {
-                                                    id: heroFavMouse
-
-                                                    anchors.fill: parent
-                                                    hoverEnabled: true
-                                                    enabled: heroPointerHover.hovered
-                                                    preventStealing: true
-                                                    cursorShape: Qt.PointingHandCursor
-                                                    onClicked: mouse => {
-                                                        mouse.accepted = true
-                                                        window.openDropdown = ""
-                                                        if (window.selectedItem)
-                                                            wallpapers.toggleFavoriteItem(window.selectedItem)
-                                                    }
-                                                }
-
-                                                ToolTip.visible: heroFavMouse.containsMouse
-                                                ToolTip.delay: 350
-                                                ToolTip.text: heroStage.selectedIsFav ? qsTr("Remove from Favorites (F)") : qsTr("Add to Favorites (F)")
-                                            }
 
                                             // Fullscreen expand button on hover
                                             Rectangle {
@@ -4932,7 +4895,9 @@ Item {
 
                                             visible: window.weSettingsOpen && window.selectedWeProjectPath !== ""
                                             Layout.fillWidth: true
-                                            Layout.preferredHeight: visible ? Math.min(285, Math.max(120, wePropsContent.implicitHeight + 52)) : 0
+                                            Layout.preferredHeight: visible
+                                                ? Math.min(Math.min(430, Math.round(surface.height * 0.38)), Math.max(140, wePropsContent.implicitHeight + 56))
+                                                : 0
                                             radius: 10
                                             color: wallpapers.dark ? Qt.alpha("#0B0D14", 0.62) : Qt.alpha("#FFFFFF", 0.72)
                                             border.width: 1
@@ -5438,11 +5403,11 @@ Item {
                                 color: wallpapers.settings.dividerColor
                             }
 
-                            // ── RIGHT BROWSER COLUMN: FILTERS + 3-COLUMN GRID (~36%) ──
+                            // ── RIGHT BROWSER COLUMN: FILTERS + 5-COLUMN GRID (~43%) ──
                             Item {
                                 id: rightCol
 
-                                Layout.preferredWidth: Math.max(480, Math.min(720, Math.round(surface.width * 0.36)))
+                                Layout.preferredWidth: Math.max(580, Math.min(920, Math.round(surface.width * 0.43)))
                                 Layout.fillHeight: true
 
                                 ColumnLayout {
@@ -7567,12 +7532,12 @@ Item {
                                         }
                                     }
 
-                                    // ── 3-COLUMN VIRTUALIZED THUMBNAIL GRID ──
+                                    // ── 5-COLUMN VIRTUALIZED THUMBNAIL GRID ──
                                     GridView {
                                         id: thumbGrid
 
-                                        readonly property int cols: 3
-                                        readonly property int gap: 7
+                                        readonly property int cols: 5
+                                        readonly property int gap: 6
 
                                         Layout.fillWidth: true
                                         Layout.fillHeight: true
@@ -7705,11 +7670,11 @@ Item {
                                                     visible: cardCell.isWe || cardCell.isWeWs
                                                     anchors.left: parent.left
                                                     anchors.top: parent.top
-                                                    anchors.margins: 5
-                                                    height: 17
-                                                    width: weChipTxt.implicitWidth + 10
+                                                    anchors.margins: 4
+                                                    height: 15
+                                                    width: weChipTxt.implicitWidth + 8
                                                     radius: 4
-                                                    color: Qt.alpha("#0B0D14", 0.74)
+                                                    color: Qt.alpha("#0B0D14", 0.76)
 
                                                     Text {
                                                         id: weChipTxt
@@ -7718,7 +7683,7 @@ Item {
                                                         text: wallpapers.formatWeType(cardCell.modelData.weType)
                                                         color: wallpapers.settings.accentColor
                                                         font.family: wallpapers.settings.popupMicroFont.family
-                                                        font.pixelSize: 10
+                                                        font.pixelSize: 9
                                                         font.weight: 700
                                                         font.variableAxes: wallpapers.settings.popupMicroFont.variableAxes
                                                     }
@@ -7729,11 +7694,11 @@ Item {
                                                     visible: cardCell.isCurrent
                                                     anchors.right: parent.right
                                                     anchors.top: parent.top
-                                                    anchors.rightMargin: 5
-                                                    anchors.topMargin: 7
-                                                    width: 20
-                                                    height: 20
-                                                    radius: 10
+                                                    anchors.rightMargin: 4
+                                                    anchors.topMargin: 5
+                                                    width: 18
+                                                    height: 18
+                                                    radius: 9
                                                     color: wallpapers.settings.accentColor
 
                                                     Text {
@@ -7741,7 +7706,7 @@ Item {
                                                         text: wallpapers.theme.icons.check
                                                         color: wallpapers.settings.textOnAccentColor
                                                         font.family: wallpapers.theme.iconFontFamily
-                                                        font.pixelSize: 11 + wallpapers.theme.iconSizeAdjust
+                                                        font.pixelSize: 10 + wallpapers.theme.iconSizeAdjust
                                                     }
                                                 }
 
@@ -7829,11 +7794,11 @@ Item {
                                                     opacity: cardCell.isFav ? 1 : (cardCell.hovered ? 0.96 : 0)
                                                     anchors.right: parent.right
                                                     anchors.top: parent.top
-                                                    anchors.topMargin: 5
-                                                    anchors.rightMargin: cardCell.isCurrent ? 30 : 5
-                                                    width: 24
-                                                    height: 24
-                                                    radius: 12
+                                                    anchors.topMargin: 4
+                                                    anchors.rightMargin: cardCell.isCurrent ? 25 : 4
+                                                    width: 21
+                                                    height: 21
+                                                    radius: 10.5
                                                     z: 3
                                                     color: cardFavMouse.containsMouse
                                                         ? Qt.alpha("#0B0D14", 0.90)

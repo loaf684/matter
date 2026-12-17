@@ -1324,8 +1324,8 @@ Item {
     NowPlaying {
         id: player
 
-        // Position drives the current line; poll tightly while shown/playing to minimize lag
-        positionInterval: lyrics.visible ? 150 : 1000
+        // Poll tightly only while playing; relax when paused/idle to save CPU
+        positionInterval: (lyrics.visible && player.playing) ? 150 : 1500
         onPositionChanged: lyrics.syncFromPlayer(false)
     }
 

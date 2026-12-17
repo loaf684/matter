@@ -832,9 +832,12 @@ Item {
                     + (titled ? title.width + 6 : 0)
                 // This icon's magnification from the pointer's distance to its fixed place, 1 when away or off
                 readonly property real magnification: {
-                    if (!taskbar.settings.magnification || taskbar.draggedKey !== "")
+                    if (!taskbar.magnifying)
                         return 1
-                    const center = (taskbar.staticOffsets[key] ?? along) + taskbar.settings.buttonPadding + taskbar.settings.iconSize / 2
+                    const basePos = taskbar.staticOffsets[key]
+                    if (basePos === undefined)
+                        return 1
+                    const center = basePos + taskbar.settings.buttonPadding + taskbar.settings.iconSize / 2
                     const d = taskbar.pointerAlong - center
                     const range = taskbar.settings.magnificationRange
                     return 1 + (taskbar.settings.magnificationFactor - 1) * Math.exp(-(d * d) / (2 * range * range))

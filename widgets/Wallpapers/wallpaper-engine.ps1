@@ -264,6 +264,17 @@ function Test-WeDesktopWindowActive {
     if (-not (Get-Process -Name "wallpaper64", "wallpaper32" -ErrorAction SilentlyContinue)) {
         return $false
     }
+    # Fast path (~25ms): probe via already-compiled native we-steam-bridge.exe (avoids 1.4s Add-Type csc.exe compile)
+    $fastBridge = Join-Path $env:LOCALAPPDATA "YASB\data\Wallpapers\we-steam-bridge.exe"
+    if (Test-Path -LiteralPath $fastBridge) {
+        try {
+            $out = & $fastBridge probe-active 2>$null
+            if ($out) {
+                $p = $out | ConvertFrom-Json
+                if ($p -and $p.ok) { return [bool]$p.active }
+            }
+        } catch {}
+    }
     if (-not ("YasbWpeProbe" -as [type])) {
         Add-Type -TypeDefinition @"
 using System;

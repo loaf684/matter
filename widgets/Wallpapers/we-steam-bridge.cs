@@ -4,6 +4,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -79,6 +80,203 @@ namespace WeSteamBridge
 
         [DllImport("user32.dll")]
         private static extern IntPtr SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassNameW(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowTextW(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+        private static bool IsWpeLiveChild(IntPtr ch)
+        {
+            if (!IsWindowVisible(ch)) return false;
+            var cls = new StringBuilder(128);
+            var title = new StringBuilder(128);
+            GetClassNameW(ch, cls, cls.Capacity);
+            GetWindowTextW(ch, title, title.Capacity);
+            string c = cls.ToString();
+            string t = title.ToString();
+            if (c == "WPEUIFadeWindow" || c == "WPETrayWindow" || c == "WPEEventWindow") return false;
+            return t == "WPELiveWallpaper" || t == "WPEVideoWallpaper"
+                || c.StartsWith("WPEDesktop", StringComparison.OrdinalIgnoreCase)
+                || c.StartsWith("WPEVideo", StringComparison.OrdinalIgnoreCase)
+                || c.StartsWith("WPEApp", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static void RunProbeActive()
+        {
+            bool running = Process.GetProcessesByName("wallpaper64").Length > 0
+                || Process.GetProcessesByName("wallpaper32").Length > 0;
+            bool hasTray = FindWindowW("WPETrayWindow", null) != IntPtr.Zero;
+            bool found = false;
+            if (running)
+            {
+                EnumWindowsProc childCb = (ch, lp) =>
+                {
+                    if (IsWpeLiveChild(ch)) { found = true; return false; }
+                    return true;
+                };
+                IntPtr progman = FindWindowW("Progman", null);
+                if (progman != IntPtr.Zero) EnumChildWindows(progman, childCb, IntPtr.Zero);
+                if (!found)
+                {
+                    EnumWindows((hwnd, lp) =>
+                    {
+                        var cls = new StringBuilder(64);
+                        GetClassNameW(hwnd, cls, cls.Capacity);
+                        if (cls.ToString() == "WorkerW")
+                        {
+                            EnumChildWindows(hwnd, childCb, IntPtr.Zero);
+                            if (found) return false;
+                        }
+                        return true;
+                    }, IntPtr.Zero);
+                }
+            }
+            Console.WriteLine("{\"ok\":true,\"running\":" + (running ? "true" : "false")
+                + ",\"active\":" + (found ? "true" : "false")
+                + ",\"hasTray\":" + (hasTray ? "true" : "false") + "}");
+        }
+
+        private static void RunScanMtimes(string pipeDirs)
+        {
+            var epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            var exts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".avif", ".jfif"
+            };
+            var sb = new StringBuilder(4096);
+            sb.Append("{\"ok\":true,\"mtimes\":{");
+            bool first = true;
+            if (!string.IsNullOrEmpty(pipeDirs))
+            {
+                foreach (string raw in pipeDirs.Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string dir = raw.Trim();
+                    if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) continue;
+                    try
+                    {
+                        foreach (string f in Directory.EnumerateFiles(dir, "*.*", SearchOption.AllDirectories))
+                        {
+                            string ext = Path.GetExtension(f);
+                            if (string.IsNullOrEmpty(ext) || !exts.Contains(ext)) continue;
+                            try
+                            {
+                                string full = Path.GetFullPath(f).ToLowerInvariant();
+                                long sec = (long)(File.GetLastWriteTimeUtc(f) - epoch).TotalSeconds;
+                                if (!first) sb.Append(',');
+                                first = false;
+                                AppendJsonString(sb, full);
+                                sb.Append(':').Append(sec);
+                            }
+                            catch { }
+                        }
+                    }
+                    catch { }
+                }
+            }
+            sb.Append("}}");
+            Console.WriteLine(sb.ToString());
+        }
+
+        private static string DecodeB64OrRaw(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            string t = raw.Trim();
+            if (t.StartsWith("b64:", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    byte[] bytes = Convert.FromBase64String(t.Substring(4));
+                    return Encoding.UTF8.GetString(bytes).Trim();
+                }
+                catch { return ""; }
+            }
+            return t;
+        }
+
+        private static bool InvokeWeExe(string exePath, string rawArgs, int timeoutMs = 8000)
+        {
+            if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath)) return false;
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = exePath,
+                    Arguments = rawArgs,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using (var p = Process.Start(psi))
+                {
+                    if (p != null) { p.WaitForExit(timeoutMs); return true; }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static void RunApplyProps(string weExe, string rawPayload, int monitor)
+        {
+            string json = DecodeB64OrRaw(rawPayload);
+            if (string.IsNullOrEmpty(json) || !json.StartsWith("{"))
+            {
+                WriteError("Invalid properties JSON");
+                return;
+            }
+            string rawArgs = "-control applyProperties -properties RAW~(" + json + ")~END";
+            if (monitor >= 0) rawArgs += " -monitor " + monitor.ToString(CultureInfo.InvariantCulture);
+            bool ok = InvokeWeExe(weExe, rawArgs);
+            var sb = new StringBuilder();
+            sb.Append("{\"ok\":").Append(ok ? "true" : "false").Append(",\"applied\":");
+            AppendJsonString(sb, json);
+            sb.Append("}");
+            Console.WriteLine(sb.ToString());
+        }
+
+        private static void RunWeControl(string weExe, string ctlCmd, int monitor)
+        {
+            if (string.IsNullOrEmpty(weExe) || !File.Exists(weExe))
+            {
+                WriteError("Wallpaper Engine executable not found");
+                return;
+            }
+            string c = (ctlCmd ?? "").Trim().ToLowerInvariant();
+            if (c == "openui")
+            {
+                try { Process.Start(weExe); } catch { }
+                Console.WriteLine("{\"ok\":true,\"control\":\"openUI\"}");
+                return;
+            }
+            var allowed = new Dictionary<string, string>
+            {
+                { "pause", "pause" }, { "play", "play" }, { "stop", "stop" },
+                { "mute", "mute" }, { "unmute", "unmute" },
+                { "nextwallpaper", "nextWallpaper" },
+                { "hideicons", "hideIcons" }, { "showicons", "showIcons" }
+            };
+            string real;
+            if (!allowed.TryGetValue(c, out real))
+            {
+                WriteError("Unknown control command: " + ctlCmd);
+                return;
+            }
+            string rawArgs = "-control " + real;
+            if (monitor >= 0 && real == "nextWallpaper")
+                rawArgs += " -monitor " + monitor.ToString(CultureInfo.InvariantCulture);
+            bool ok = InvokeWeExe(weExe, rawArgs);
+            Console.WriteLine("{\"ok\":" + (ok ? "true" : "false") + ",\"control\":\"" + real + "\"}");
+        }
 
         private static void RunWatchOutside(string windowTitle)
         {
@@ -828,6 +1026,8 @@ namespace WeSteamBridge
             Console.OutputEncoding = new UTF8Encoding(false);
 
             string weDir = "";
+            string weExe = "";
+            int monitor = -1;
             string cmd = "";
             string sort = "trend";
             uint page = 1;
@@ -844,6 +1044,8 @@ namespace WeSteamBridge
             {
                 string a = args[i];
                 if (a == "--we-dir" && i + 1 < args.Length) weDir = args[++i];
+                else if (a == "--we-exe" && i + 1 < args.Length) weExe = args[++i];
+                else if (a == "--monitor" && i + 1 < args.Length) int.TryParse(args[++i], out monitor);
                 else if (a == "--sort" && i + 1 < args.Length) sort = args[++i].ToLowerInvariant();
                 else if (a == "--page" && i + 1 < args.Length) uint.TryParse(args[++i], out page);
                 else if (a == "--trend-days" && i + 1 < args.Length) uint.TryParse(args[++i], out trendDays);
@@ -859,15 +1061,40 @@ namespace WeSteamBridge
 
             if (string.IsNullOrEmpty(weDir))
                 weDir = @"C:\Program Files (x86)\Steam\steamapps\common\wallpaper_engine";
+            if (string.IsNullOrEmpty(weExe))
+            {
+                string x64 = Path.Combine(weDir, "wallpaper64.exe");
+                weExe = File.Exists(x64) ? x64 : Path.Combine(weDir, "wallpaper32.exe");
+            }
             if (string.IsNullOrEmpty(cmd))
                 cmd = "query";
             if (page < 1) page = 1;
 
-            // Lightweight non-Steam outside-click watcher for the Matter Wallpapers window
+            // Fast non-Steam utility commands (zero SteamAPI overhead, ~30ms startup)
             if (cmd == "watch-outside")
             {
                 string title = positional.Count > 0 ? positional[0] : "MatterWallpapersManager";
                 RunWatchOutside(title);
+                return 0;
+            }
+            if (cmd == "probe-active")
+            {
+                RunProbeActive();
+                return 0;
+            }
+            if (cmd == "scan-mtimes")
+            {
+                RunScanMtimes(positional.Count > 0 ? positional[0] : "");
+                return 0;
+            }
+            if (cmd == "apply-props")
+            {
+                RunApplyProps(weExe, positional.Count > 0 ? positional[0] : "", monitor);
+                return 0;
+            }
+            if (cmd == "control")
+            {
+                RunWeControl(weExe, positional.Count > 0 ? positional[0] : "", monitor);
                 return 0;
             }
 
