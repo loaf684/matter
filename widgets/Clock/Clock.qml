@@ -255,6 +255,7 @@ Label {
     property bool timerRunning: false
     property bool timerFinished: false
     property real timerEndMs: 0
+    property real timerWheelAccum: 0
 
     function formatDuration(sec: int): string {
         const total = Math.max(0, sec)
@@ -290,6 +291,24 @@ Label {
             timerPresetSec = timerRemainingSec
         }
         refresh()
+    }
+
+    function timerWheelStepSec(event: var): int {
+        return (event.modifiers & Qt.ShiftModifier) ? 300 : 60
+    }
+
+    function timerWheelAdjust(dy: int, stepSec: int) {
+        if (timerEditing || dy === 0)
+            return
+        timerWheelAccum += dy
+        while (timerWheelAccum >= 120) {
+            adjustTimer(stepSec)
+            timerWheelAccum -= 120
+        }
+        while (timerWheelAccum <= -120) {
+            adjustTimer(-stepSec)
+            timerWheelAccum += 120
+        }
     }
 
     function applyTimerEdit() {
@@ -750,6 +769,8 @@ Label {
                 reveal = 0
                 clock.timerEditing = false
                 clock.timerEditDirty = false
+            }
+            if (!visible) {
                 // Dismissing the popup silences a finished timer's alarm
                 if (clock.timerFinished)
                     clock.stopRing()
@@ -773,6 +794,19 @@ Label {
                 y: 12
                 width: timerPopup.width - 32
                 spacing: 10
+
+                // Mouse wheel adjusts the duration anywhere in the popup,
+                // same ±60s step as the chevrons (Shift = ±5 minutes);
+                // deltas accumulate so smooth trackpad scrolling steps
+                // once per notch-worth instead of firing per micro-event
+                WheelHandler {
+                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                    onWheel: event => {
+                        const dy = event.angleDelta.y !== 0 ? event.angleDelta.y : event.pixelDelta.y * 2
+                        clock.timerWheelAdjust(dy, clock.timerWheelStepSec(event))
+                        event.accepted = true
+                    }
+                }
 
                 RowLayout {
                     Text {
@@ -859,6 +893,15 @@ Label {
                     Item {
                         width: 136
                         height: 48
+
+                        WheelHandler {
+                            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                            onWheel: event => {
+                                const dy = event.angleDelta.y !== 0 ? event.angleDelta.y : event.pixelDelta.y * 2
+                                clock.timerWheelAdjust(dy, clock.timerWheelStepSec(event))
+                                event.accepted = true
+                            }
+                        }
 
                         Text {
                             anchors.centerIn: parent

@@ -337,6 +337,9 @@ Item {
             dimmer = Math.max(0, Math.min(100, saved))
         if (dimmer > 0)
             applyGamma(dimmer)
+        // Sync the Night Light toggle with the registry at boot instead of
+        // only when the popup opens (same class as the dimmer restore above)
+        queryNight()
     }
 
     Component.onDestruction: popup.hide()

@@ -11,7 +11,7 @@
 # Modes:
 #   -Scan                             Print JSON catalog + bridge path + WE status + global settings
 #   -Apply <project.json>             Open wallpaper in WE (-Monitor -1 for all, >=0 for specific)
-#                                     Optional -Preview <path> and -RunMatugen
+#                                     Optional -Preview <path>, -RunMatugen, -Paused (keep paused), -Muted (keep muted)
 #   -Close [-Monitor <int>]           Close active WE wallpaper(s) without exiting WE
 #   -GetProperties <project.json>     Read custom + built-in properties and current values
 #   -ApplyProperties <json>           Apply properties live via -control applyProperties
@@ -25,6 +25,8 @@ param(
     [int]$ScreenCount = 1,
     [string]$Preview = "",
     [switch]$RunMatugen,
+    [switch]$Paused,
+    [switch]$Muted,
     [switch]$Close,
     [string]$GetProperties = "",
     [string]$ApplyProperties = "",
@@ -1070,7 +1072,18 @@ if ($Apply) {
         & $we.Exe -control openWallpaper -file $target 2>$null
     }
     Start-Sleep -Milliseconds 300
-    & $we.Exe -control play 2>$null
+    # Universal pause: switch to the new wallpaper but keep WE paused when the
+    # user's persisted pause preference is on.
+    if ($Paused) {
+        & $we.Exe -control pause 2>$null
+    } else {
+        & $we.Exe -control play 2>$null
+    }
+    if ($Muted) {
+        & $we.Exe -control mute 2>$null
+    } else {
+        & $we.Exe -control unmute 2>$null
+    }
 
     # Resolve preview for Matugen
     $previewToUse = if ($Preview -and (Test-Path -LiteralPath $Preview)) {

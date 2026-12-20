@@ -105,6 +105,7 @@ Item {
     property var addedFolders: []
     property var removedFolders: []
     property bool includeWeDefaults: false
+    property bool closePreviewOnApply: true
     property string sortMode: "default"
     property var localMtimeMap: ({})
     property int localMtimeRev: 0
@@ -136,6 +137,7 @@ Item {
     property bool whLoading: false
     property string whError: ""
     property int whRequestId: 0
+    property string whLoadedSig: ""
     property var whDetailCache: ({})
     property int whDetailRev: 0
     property bool whDownloading: false
@@ -151,6 +153,67 @@ Item {
     property string weWsBatchAction: ""
     property int weWsBatchTotal: 0
     property int weWsBatchDone: 0
+    // Unified live Download Queue model (Steam Workshop subscribes/downloads + Wallhaven saves/downloads)
+    property var dlQueue: []
+    property int dlQueueRev: 0
+    property var weWsMetaCache: ({})
+
+    readonly property int dlActiveCount: {
+        void dlQueueRev
+        let n = 0
+        for (let i = 0; i < dlQueue.length; i++) {
+            const st = dlQueue[i].status
+            if (st === "queued" || st === "subscribing" || st === "pending" || st === "downloading")
+                n++
+        }
+        return n
+    }
+
+    readonly property int dlDoneCount: {
+        void dlQueueRev
+        let n = 0
+        for (let i = 0; i < dlQueue.length; i++) {
+            if (dlQueue[i].status === "done")
+                n++
+        }
+        return n
+    }
+
+    readonly property int dlErrorCount: {
+        void dlQueueRev
+        let n = 0
+        for (let i = 0; i < dlQueue.length; i++) {
+            if (dlQueue[i].status === "error")
+                n++
+        }
+        return n
+    }
+
+    readonly property int dlTotalCount: {
+        void dlQueueRev
+        return dlQueue.length
+    }
+
+    readonly property real dlOverallProgress: {
+        void dlQueueRev
+        if (dlQueue.length === 0)
+            return 0
+        let sum = 0
+        let cnt = 0
+        for (let i = 0; i < dlQueue.length; i++) {
+            const it = dlQueue[i]
+            if (it.status === "error")
+                continue
+            cnt++
+            if (it.status === "done")
+                sum += 1.0
+            else if (it.status === "downloading")
+                sum += Math.max(0.04, Math.min(1.0, it.progress || 0))
+            else if (it.status === "subscribing" || it.status === "pending")
+                sum += Math.max(0.02, Math.min(1.0, it.progress || 0))
+        }
+        return cnt > 0 ? Math.max(0, Math.min(1, sum / cnt)) : 0
+    }
 
     // Wallpaper Engine live state & discovered catalog
     property bool weInstalled: false
@@ -173,6 +236,10 @@ Item {
     property bool weScanning: false
     property string lastSeenWeFile: ""
     property string lastSeenWeSubSig: ""
+    property string weSeenActivePath: ""
+    property bool weBootSettled: false
+    property int weBootScanRetries: 0
+    property var weControlQueue: []
     property var pendingWeApply: null
     property int stateRev: 0
 
@@ -195,10 +262,12 @@ Item {
     property bool weWsLoading: false
     property string weWsError: ""
     property int weWsReqId: 0
+    property string weWsLoadedSig: ""
     property var weWsStateMap: ({})
     property int weWsStateRev: 0
     property var weWsPollingIds: []
     property string weWsAutoApplyId: ""
+    property bool weClosePreviewAfterApply: false
     // Steam Workshop "Browse all by author (N)" state & cache
     property string weWsAuthorId: ""
     property string weWsAuthorName: ""
@@ -206,17 +275,26 @@ Item {
     property int weAuthorRev: 0
     property var weAuthorPending: null
     property bool weAuthorAutoBrowsePending: false
+    // Favorite Wallpaper Engine Authors (persisted to DataFolder/favorite_authors.json)
+    property var favoriteAuthors: []
+    property var favoriteAuthorMap: ({})
+    property int favoriteAuthorRev: 0
+    // Favorite Wallhaven Uploaders (persisted to DataFolder/favorite_uploaders.json)
+    property var favoriteUploaders: []
+    property var favoriteUploaderMap: ({})
+    property int favoriteUploaderRev: 0
 
     // Wallpaper Engine Per-Wallpaper Live Properties state
     property string wePropsProjectPath: ""
     property bool wePropsLoading: false
-    property bool wePropsIsActive: false
     property var wePropsCustom: []
     property var wePropsBuiltin: []
     property var wePropsValues: ({})
     property int wePropsRev: 0
     property var wePendingPropsPatch: ({})
     property var wePropsOverrides: ({})
+    property string wePropsLoadedFor: ""
+    property string wePropsPendingPath: ""
 
     // Wallpaper Engine Global Settings (config.json -> general.user)
     property var weGlobalSettings: ({
@@ -244,16 +322,42 @@ Item {
     property var tabSelectedId: ({})
 
     signal resetTabScrollRequested(string tabKey)
+    signal whQueryLoaded(string sig)
+    signal weWsQueryLoaded(string sig)
 
-    function tabStateKey(tab: string, weSub: string): string {
-        return tab === "we" ? ("we:" + (weSub || "installed")) : String(tab || "we")
+    function tabStateKey(tab: string, weSub: string, hiddenFilter: string): string {
+        if (tab === "we")
+            return "we:" + (weSub || "installed")
+        if (tab === "hidden")
+            return "hidden:" + (hiddenFilter || "all")
+        return String(tab || "we")
+    }
+
+    function whQuerySig(): string {
+        return [
+            whSorting, whOrder, whSorting === "toplist" ? whTopRange : "",
+            whCategories, whPurity, whAtleast, whExactRes ? "1" : "0",
+            whRatios, whColor, whAiFilter ? "1" : "0", whQuery.trim()
+        ].join("|")
+    }
+
+    function weWsQuerySig(): string {
+        return [
+            weWsAuthorId, weWsSort, weWsAuthorId === "" && weWsSort === "trend" ? weWsTrendDays : 0,
+            weWsAuthorId === "" ? weWsQuery.trim() : "",
+            weWsType, weWsResolution, weWsGenre, weWsRating,
+            weWsApprovedOnly ? "1" : "0", weWsAudioOnly ? "1" : "0", weWsCustomizableOnly ? "1" : "0"
+        ].join("|")
     }
 
     readonly property DataFolder dataStore: DataFolder {}
     readonly property string favoritesPath: dataStore.file("favorites.json")
+    readonly property string favoriteAuthorsPath: dataStore.file("favorite_authors.json")
+    readonly property string favoriteUploadersPath: dataStore.file("favorite_uploaders.json")
     readonly property string foldersPath: dataStore.file("folders.json")
     readonly property string wallhavenCfgPath: dataStore.file("wallhaven.json")
     readonly property string hiddenPath: dataStore.file("hidden.json")
+    readonly property string wePlaybackStatePath: dataStore.file("we_playback_state.json")
     readonly property string whCacheDir: dataStore.file("wallhaven_cache")
     readonly property string wePropsOverridesPath: dataStore.file("we_props_overrides.json")
 
@@ -825,6 +929,8 @@ Item {
                 removedFolders = parsed.removed.filter(x => typeof x === "string" && x.trim() !== "").map(x => normalizePath(x))
             if (typeof parsed.includeWeDefaults === "boolean")
                 includeWeDefaults = parsed.includeWeDefaults
+            if (typeof parsed.closePreviewOnApply === "boolean")
+                closePreviewOnApply = parsed.closePreviewOnApply
             if (typeof parsed.transition === "string")
                 activeTransition = parsed.transition
             if (typeof parsed.transitionDuration === "number")
@@ -837,6 +943,7 @@ Item {
             added: addedFolders,
             removed: removedFolders,
             includeWeDefaults: includeWeDefaults,
+            closePreviewOnApply: closePreviewOnApply,
             transition: activeTransition,
             transitionDuration: activeTransitionDuration
         }))
@@ -917,7 +1024,7 @@ Item {
                 }
             }
             hiddenItems = valid
-            hiddenMap = map
+            hiddenMap = buildHiddenMap(valid)
         } catch (e) {}
     }
 
@@ -926,14 +1033,118 @@ Item {
     }
 
     function isHidden(id: string): bool {
-        return !!hiddenMap[String(id || "").toLowerCase()]
+        const raw = String(id || "").toLowerCase()
+        if (raw === "")
+            return false
+        if (hiddenMap[raw])
+            return true
+        const norm = normalizePath(id)
+        if (hiddenMap[norm])
+            return true
+        const canon = canonicalFavKeyFromId(id)
+        return canon !== "" && !!hiddenMap[canon]
+    }
+
+    // Which source tab "owns" a hidden item: "wallhaven" | "we" | "gallery"
+    function hiddenScopeOfItem(item: var): string {
+        if (!item)
+            return "gallery"
+        const kind = String(item.kind || "")
+        if (kind === "wallhaven")
+            return "wallhaven"
+        if (kind === "we" || kind === "we_workshop")
+            return "we"
+        if (kind === "static")
+            return "gallery"
+        if ((item.whId || "") !== "" || String(item.id || "").toLowerCase().startsWith("wh:"))
+            return "wallhaven"
+        if ((item.wsId || "") !== "" || (item.workshopId || "") !== "" || String(item.id || "").toLowerCase().startsWith("wews:"))
+            return "we"
+        return "gallery"
+    }
+
+    // Every key under which this item can be known (raw id, norm, canonical wh:/wews:, path-derived canonical).
+    // Hiding any alias must hide all of them (e.g. installed WE path ≡ wews:<id>, saved wallhaven-*.jpg ≡ wh:<id>),
+    // otherwise the snapshot resurfaces in Favorites under its canonical key.
+    function hiddenAliasKeys(item: var): var {
+        const seen = {}
+        const out = []
+        function add(v) {
+            const k = String(v || "").trim().toLowerCase()
+            if (k !== "" && !seen[k]) {
+                seen[k] = true
+                out.push(k)
+            }
+        }
+        if (!item)
+            return out
+        add(item.id)
+        add(item.norm)
+        if (item.norm)
+            add(normalizePath(item.norm))
+        add(canonicalFavKeyForItem(item))
+        add(canonicalFavKeyFromId(item.id || ""))
+        add(canonicalFavKeyFromId(item.path || ""))
+        if ((item.whId || "") !== "")
+            add("wh:" + String(item.whId).trim().toLowerCase())
+        const wsId = String(item.wsId || item.workshopId || "").trim()
+        if (wsId !== "")
+            add("wews:" + wsId.toLowerCase())
+        return out
+    }
+
+    function buildHiddenMap(list: var): var {
+        const map = {}
+        const entries = list || []
+        for (let i = 0; i < entries.length; i++) {
+            const keys = hiddenAliasKeys(entries[i])
+            for (let j = 0; j < keys.length; j++)
+                map[keys[j]] = true
+        }
+        return map
+    }
+
+    function rebuildHiddenMap() {
+        hiddenMap = buildHiddenMap(hiddenItems)
+    }
+
+    function isHiddenItem(item: var): bool {
+        if (!item)
+            return false
+        const keys = hiddenAliasKeys(item)
+        for (let i = 0; i < keys.length; i++) {
+            if (hiddenMap[keys[i]])
+                return true
+        }
+        return false
+    }
+
+    // WE -control mute/pause state is runtime-only (WE config.json keeps no muted flag),
+    // so YASB persists its own mirror. The mirror is pushed back to WE on boot
+    // scan settle and on every wallpaper switch (see scheduleWeRestore / -Muted);
+    // without that, a WE autostart boots unmuted/unpaused while icons look right.
+    function loadWePlaybackState() {
+        try {
+            const raw = FileStore.read(wePlaybackStatePath)
+            if (!raw)
+                return
+            const parsed = JSON.parse(raw)
+            if (parsed && typeof parsed === "object") {
+                weMuted = !!parsed.muted
+                wePaused = !!parsed.paused
+            }
+        } catch (e) {}
+    }
+
+    function saveWePlaybackState() {
+        FileStore.write(wePlaybackStatePath, JSON.stringify({ muted: weMuted, paused: wePaused }))
     }
 
     function hideItem(item: var) {
         if (!item || !item.id)
             return
         const key = String(item.id).toLowerCase()
-        if (hiddenMap[key])
+        if (isHiddenItem(item))
             return
         const snap = {
             kind: item.kind,
@@ -962,13 +1173,11 @@ Item {
             openDir: item.openDir || "",
             weType: item.weType || "",
             weSource: item.weSource || "",
+            workshopId: item.workshopId || "",
             rating: item.rating || ""
         }
-        const nextList = [snap].concat(hiddenItems)
-        const nextMap = Object.assign({}, hiddenMap)
-        nextMap[key] = true
-        hiddenItems = nextList
-        hiddenMap = nextMap
+        hiddenItems = [snap].concat(hiddenItems)
+        rebuildHiddenMap()
         saveHidden()
         showToast(qsTr("Hidden wallpaper"))
     }
@@ -977,11 +1186,8 @@ Item {
         const key = String(id || "").toLowerCase()
         if (!hiddenMap[key])
             return
-        const nextList = hiddenItems.filter(it => String(it.id || "").toLowerCase() !== key)
-        const nextMap = Object.assign({}, hiddenMap)
-        delete nextMap[key]
-        hiddenItems = nextList
-        hiddenMap = nextMap
+        hiddenItems = hiddenItems.filter(it => String(it.id || "").toLowerCase() !== key)
+        rebuildHiddenMap()
         saveHidden()
         showToast(qsTr("Restored wallpaper"))
     }
@@ -990,7 +1196,7 @@ Item {
         if (hiddenItems.length === 0)
             return
         hiddenItems = []
-        hiddenMap = ({})
+        rebuildHiddenMap()
         saveHidden()
         showToast(qsTr("Restored all hidden wallpapers"))
     }
@@ -998,16 +1204,16 @@ Item {
     function batchHideItems(items: var) {
         if (!items || items.length === 0)
             return
-        const nextMap = Object.assign({}, hiddenMap)
+        const queuedKeys = {}
         const added = []
         for (let i = 0; i < items.length; i++) {
             const item = items[i]
             if (!item || !item.id)
                 continue
             const key = String(item.id).toLowerCase()
-            if (nextMap[key])
+            if (queuedKeys[key] || isHiddenItem(item))
                 continue
-            nextMap[key] = true
+            queuedKeys[key] = true
             added.push({
                 kind: item.kind,
                 id: item.id,
@@ -1035,13 +1241,14 @@ Item {
                 openDir: item.openDir || "",
                 weType: item.weType || "",
                 weSource: item.weSource || "",
+                workshopId: item.workshopId || "",
                 rating: item.rating || ""
             })
         }
         if (added.length === 0)
             return
         hiddenItems = added.concat(hiddenItems)
-        hiddenMap = nextMap
+        rebuildHiddenMap()
         saveHidden()
         showToast(qsTr("Hidden %1 wallpapers").arg(added.length))
     }
@@ -1060,11 +1267,8 @@ Item {
         }
         if (count === 0)
             return
-        const nextMap = Object.assign({}, hiddenMap)
-        for (const k in removeSet)
-            delete nextMap[k]
         hiddenItems = hiddenItems.filter(it => !removeSet[String(it.id || "").toLowerCase()])
-        hiddenMap = nextMap
+        rebuildHiddenMap()
         saveHidden()
         showToast(qsTr("Restored %1 wallpapers").arg(count))
     }
@@ -1127,6 +1331,13 @@ Item {
         if (includeWeDefaults === enabled)
             return
         includeWeDefaults = enabled
+        saveFolders()
+    }
+
+    function setClosePreviewOnApply(enabled: bool) {
+        if (closePreviewOnApply === enabled)
+            return
+        closePreviewOnApply = enabled
         saveFolders()
     }
 
@@ -1243,6 +1454,7 @@ Item {
 
     function fetchWallhaven(page: int, append: bool) {
         const reqId = ++whRequestId
+        const reqSig = whQuerySig()
         whLoading = true
         whError = ""
         if (!append) {
@@ -1351,6 +1563,8 @@ Item {
                 whTotal = meta.total || whItems.length
                 if (meta.seed)
                     whSeed = String(meta.seed)
+                whLoadedSig = reqSig
+                whQueryLoaded(reqSig)
             } catch (e) {
                 whError = qsTr("Could not parse Wallhaven response")
             }
@@ -1406,11 +1620,131 @@ Item {
         xhr.send()
     }
 
+    function lookupWeWsMeta(wsId: string): var {
+        const id = String(wsId || "").trim()
+        if (id === "")
+            return { title: "", thumbUrl: "", fileSize: 0 }
+        const cached = (weWsMetaCache || {})[id]
+        if (cached)
+            return cached
+        for (let i = 0; i < (weWsItems ? weWsItems.length : 0); i++) {
+            const it = weWsItems[i]
+            if (it && String(it.wsId) === id)
+                return { title: it.title || ("Workshop #" + id), thumbUrl: it.thumbUrl || it.fullUrl || "", fileSize: it.fileSize || 0 }
+        }
+        const snap = (favoriteWhMap || {})["wews:" + id]
+        if (snap)
+            return { title: snap.title || ("Workshop #" + id), thumbUrl: snap.thumbUrl || snap.fullUrl || "", fileSize: snap.fileSize || 0 }
+        const inst = findInstalledWeByWorkshopId(id)
+        if (inst)
+            return { title: inst.title || ("Workshop #" + id), thumbUrl: inst.previewPath ? pathToFileUrl(inst.previewPath) : "", fileSize: 0 }
+        return { title: "Workshop #" + id, thumbUrl: "", fileSize: 0 }
+    }
+
+    function enqueueDownloadItem(entry: var) {
+        if (!entry || !entry.key)
+            return
+        const next = dlQueue.slice()
+        const idx = next.findIndex(it => it && it.key === entry.key)
+        const base = idx >= 0 ? next[idx] : {
+            key: entry.key,
+            kind: entry.kind || "we_workshop",
+            itemId: entry.itemId || "",
+            title: entry.title || "",
+            thumbUrl: entry.thumbUrl || "",
+            status: "queued",
+            progress: 0,
+            bytesDownloaded: 0,
+            bytesTotal: 0,
+            fileSize: entry.fileSize || 0,
+            destPath: entry.destPath || "",
+            mode: entry.mode || "save",
+            error: "",
+            addedAt: Date.now()
+        }
+        const merged = Object.assign({}, base, entry)
+        if (!merged.title && base.title) merged.title = base.title
+        if (!merged.thumbUrl && base.thumbUrl) merged.thumbUrl = base.thumbUrl
+        if (idx >= 0)
+            next[idx] = merged
+        else
+            next.unshift(merged)
+        // Trim oldest completed entries beyond 25 while preserving all active downloads
+        if (next.length > 25) {
+            for (let i = next.length - 1; i >= 0 && next.length > 25; i--) {
+                if (next[i].status === "done" || next[i].status === "error")
+                    next.splice(i, 1)
+            }
+        }
+        dlQueue = next
+        dlQueueRev++
+    }
+
+    function updateDownloadItem(key: string, patch: var) {
+        if (!key)
+            return
+        const idx = dlQueue.findIndex(it => it && it.key === key)
+        if (idx < 0)
+            return
+        const next = dlQueue.slice()
+        next[idx] = Object.assign({}, next[idx], patch)
+        dlQueue = next
+        dlQueueRev++
+    }
+
+    function removeDownloadItem(key: string) {
+        if (!key)
+            return
+        if (key.startsWith("ws:")) {
+            const wsId = key.slice(3)
+            if (weWsBatchQueue.indexOf(wsId) >= 0) {
+                weWsBatchQueue = weWsBatchQueue.filter(x => x !== wsId)
+                if (weWsBatchTotal > weWsBatchDone)
+                    weWsBatchTotal = Math.max(weWsBatchDone, weWsBatchTotal - 1)
+            }
+        } else if (key.startsWith("wh:")) {
+            const whId = key.slice(3)
+            const before = whBatchSaveQueue.length
+            whBatchSaveQueue = whBatchSaveQueue.filter(it => !it || it.whId !== whId)
+            if (whBatchSaveQueue.length < before && whBatchSaveTotal > whBatchSaveDone)
+                whBatchSaveTotal = Math.max(whBatchSaveDone, whBatchSaveTotal - (before - whBatchSaveQueue.length))
+        }
+        dlQueue = dlQueue.filter(it => !it || it.key !== key)
+        dlQueueRev++
+    }
+
+    function clearCompletedDownloads() {
+        dlQueue = dlQueue.filter(it => it && it.status !== "done" && it.status !== "error")
+        dlQueueRev++
+    }
+
+    function applyCompletedDownload(entry: var) {
+        if (!entry)
+            return
+        if (entry.kind === "we_workshop") {
+            const inst = findInstalledWeByWorkshopId(entry.itemId)
+            if (inst) {
+                applyWeWallpaper(inst, -1)
+            } else {
+                weWsAutoApplyId = entry.itemId
+                scanWallpaperEngine()
+                showToast(qsTr("Refreshing installed Workshop items…"))
+            }
+        } else if (entry.kind === "wallhaven") {
+            const p = entry.destPath || ""
+            if (p !== "" && FileStore.exists(p))
+                applyLocalStaticFile(p, -1)
+        }
+    }
+
     function downloadWallhaven(item: var, mode: string, screen: int) {
         if (!item || item.kind !== "wallhaven" || !item.fullUrl)
             return
-        if (whDownloadProc.running)
+        if (whDownloadProc.running) {
+            if (mode === "save")
+                batchSaveWallhaven([item])
             return
+        }
         const savedDest = whSavedPath(item)
         const cacheDest = whCachedPath(item)
         if (mode === "save" && FileStore.exists(savedDest)) {
@@ -1429,9 +1763,23 @@ Item {
         whDownloading = true
         whDownloadingId = item.whId
         whDownloadMode = mode
+        whDownloadProc.targetWhId = item.whId
         whDownloadProc.targetDest = dest
         whDownloadProc.targetMode = mode
         whDownloadProc.targetScreen = screen
+        enqueueDownloadItem({
+            key: "wh:" + item.whId,
+            kind: "wallhaven",
+            itemId: item.whId,
+            title: (item.resolution && item.resolution !== "") ? (`Wallhaven ${item.whId} · ${item.resolution}`) : (`Wallhaven ${item.whId}`),
+            thumbUrl: item.thumbUrl || item.fullUrl || "",
+            status: "downloading",
+            progress: 0.15,
+            fileSize: item.fileSize || 0,
+            destPath: dest,
+            mode: mode,
+            error: ""
+        })
         showToast(mode === "save" ? qsTr("Saving wallpaper…") : qsTr("Downloading wallpaper…"))
         whDownloadProc.command = ["curl.exe", "-fsSL", "--create-dirs", "-o", dest, item.fullUrl]
         whDownloadProc.run()
@@ -1439,19 +1787,46 @@ Item {
 
     function batchSaveWallhaven(items: var) {
         const todo = []
+        const queuedMap = {}
+        for (let i = 0; i < whBatchSaveQueue.length; i++) {
+            if (whBatchSaveQueue[i] && whBatchSaveQueue[i].whId)
+                queuedMap[whBatchSaveQueue[i].whId] = true
+        }
+        if (whDownloading && whDownloadingId !== "")
+            queuedMap[whDownloadingId] = true
         for (let i = 0; i < (items ? items.length : 0); i++) {
             const it = items[i]
-            if (it && it.kind === "wallhaven" && it.fullUrl && !FileStore.exists(whSavedPath(it)))
+            if (it && it.kind === "wallhaven" && it.fullUrl && !FileStore.exists(whSavedPath(it)) && !queuedMap[it.whId]) {
+                queuedMap[it.whId] = true
                 todo.push(it)
+            }
         }
         if (todo.length === 0) {
-            showToast(qsTr("All selected Wallhaven items are already saved"))
+            showToast(qsTr("All selected Wallhaven items are already saved or queued"))
             return
         }
+        for (let i = 0; i < todo.length; i++) {
+            const it = todo[i]
+            enqueueDownloadItem({
+                key: "wh:" + it.whId,
+                kind: "wallhaven",
+                itemId: it.whId,
+                title: (it.resolution && it.resolution !== "") ? (`Wallhaven ${it.whId} · ${it.resolution}`) : (`Wallhaven ${it.whId}`),
+                thumbUrl: it.thumbUrl || it.fullUrl || "",
+                status: "queued",
+                progress: 0,
+                fileSize: it.fileSize || 0,
+                destPath: whSavedPath(it),
+                mode: "save",
+                error: ""
+            })
+        }
         whBatchSaveQueue = whBatchSaveQueue.concat(todo)
-        whBatchSaveTotal = whBatchSaveDone + whBatchSaveQueue.length
+        whBatchSaveTotal = whBatchSaveDone + whBatchSaveQueue.length + (whDownloading ? 1 : 0)
         if (!whDownloadProc.running)
             drainWhBatchSave()
+        else
+            showToast(qsTr("Queued %1 more Wallhaven saves").arg(todo.length))
     }
 
     function drainWhBatchSave() {
@@ -1463,14 +1838,17 @@ Item {
             const dest = whSavedPath(next)
             if (FileStore.exists(dest)) {
                 whBatchSaveDone++
+                updateDownloadItem("wh:" + next.whId, { status: "done", progress: 1.0, destPath: dest })
                 continue
             }
             whDownloading = true
             whDownloadingId = next.whId
             whDownloadMode = "save"
+            whDownloadProc.targetWhId = next.whId
             whDownloadProc.targetDest = dest
             whDownloadProc.targetMode = "save"
             whDownloadProc.targetScreen = -1
+            updateDownloadItem("wh:" + next.whId, { status: "downloading", progress: 0.15, destPath: dest, error: "" })
             showToast(qsTr("Saving %1/%2 to Gallery…").arg(whBatchSaveDone + 1).arg(whBatchSaveTotal))
             whDownloadProc.command = ["curl.exe", "-fsSL", "--create-dirs", "-o", dest, next.fullUrl]
             whDownloadProc.run()
@@ -1490,6 +1868,13 @@ Item {
     function batchWeWorkshopAction(ids: var, action: string) {
         const clean = []
         const seen = {}
+        const appendToSub = (action === "subscribe" && (weWsActionProc.running || weWsBatchQueue.length > 0) && (weWsBatchAction === "subscribe" || weWsActionProc.actionType === "subscribe"))
+        if (appendToSub) {
+            for (let i = 0; i < weWsBatchQueue.length; i++)
+                seen[weWsBatchQueue[i]] = true
+            if (weWsActionProc.running && weWsActionProc.targetId)
+                seen[weWsActionProc.targetId] = true
+        }
         for (let i = 0; i < (ids ? ids.length : 0); i++) {
             const id = String(ids[i] || "").trim()
             if (id !== "" && !seen[id]) {
@@ -1499,6 +1884,35 @@ Item {
         }
         if (clean.length === 0 || weSteamBridgePath === "")
             return
+        if (action === "subscribe") {
+            for (let i = 0; i < clean.length; i++) {
+                const id = clean[i]
+                const meta = lookupWeWsMeta(id)
+                enqueueDownloadItem({
+                    key: "ws:" + id,
+                    kind: "we_workshop",
+                    itemId: id,
+                    title: meta.title,
+                    thumbUrl: meta.thumbUrl,
+                    fileSize: meta.fileSize,
+                    status: "queued",
+                    progress: 0,
+                    bytesDownloaded: 0,
+                    bytesTotal: meta.fileSize || 0,
+                    error: ""
+                })
+            }
+        } else if (action === "unsubscribe") {
+            for (let i = 0; i < clean.length; i++)
+                removeDownloadItem("ws:" + clean[i])
+        }
+        if (appendToSub) {
+            weWsBatchAction = "subscribe"
+            weWsBatchQueue = weWsBatchQueue.concat(clean)
+            weWsBatchTotal = Math.max(weWsBatchTotal, weWsBatchDone + weWsBatchQueue.length + (weWsActionProc.running ? 1 : 0))
+            showToast(qsTr("Added %1 to download queue").arg(clean.length))
+            return
+        }
         weWsBatchQueue = clean
         weWsBatchAction = action
         weWsBatchTotal = clean.length
@@ -1531,6 +1945,9 @@ Item {
             if (weWsAutoApplyId === id)
                 weWsAutoApplyId = ""
             removeWeWsPollingId(id)
+            removeDownloadItem("ws:" + id)
+        } else if (act === "subscribe") {
+            updateDownloadItem("ws:" + id, { status: "subscribing", error: "" })
         }
         updateWeWsStateEntry(id, { busyAction: act })
         weWsActionProc.actionType = act
@@ -1638,6 +2055,10 @@ Item {
     function applyWeWallpaper(item: var, screen: int) {
         if (!item || !item.path)
             return
+        // Any WE apply (Installed tab, Workshop, Downloads panel) closes the
+        // preview popup on success unless turned off in Settings. Assigned
+        // (not just set) so toggling the setting mid-flight is honored.
+        weClosePreviewAfterApply = closePreviewOnApply
         if (weApplyProc.running) {
             pendingWeApply = { item: item, screen: screen }
             return
@@ -1653,6 +2074,10 @@ Item {
             "-ScreenCount", `${Math.max(1, library.screenCount())}`,
             "-RunMatugen"
         ]
+        if (wePaused)
+            args.push("-Paused")
+        if (weMuted)
+            args.push("-Muted")
         if (item.previewPath)
             args.push("-Preview", item.previewPath)
         paletteSyncTimer.stop()
@@ -1849,9 +2274,297 @@ Item {
             next["ws:" + cleanWid] = entry
         weAuthorCache = next
         weAuthorRev++
+        if (entry.authorSteamId !== "" && favoriteAuthorMap[entry.authorSteamId])
+            syncFavoriteAuthorMeta(entry.authorSteamId, entry.authorName, entry.authorCount)
     }
 
-    function fetchWeAuthorInfo(authorSteamId: string, wsId: string, autoBrowse: bool) {
+    function loadFavoriteAuthors() {
+        const raw = FileStore.read(favoriteAuthorsPath)
+        const list = []
+        const map = {}
+        if (raw && raw.trim() !== "") {
+            try {
+                const parsed = JSON.parse(raw)
+                const arr = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.authors) ? parsed.authors : [])
+                for (let i = 0; i < arr.length; i++) {
+                    const a = arr[i]
+                    if (!a || !a.steamId)
+                        continue
+                    const sid = String(a.steamId).trim()
+                    if (sid === "" || map[sid])
+                        continue
+                    map[sid] = true
+                    list.push({
+                        steamId: sid,
+                        name: String(a.name || "").trim(),
+                        count: typeof a.count === "number" ? a.count : -1,
+                        addedAt: typeof a.addedAt === "number" ? a.addedAt : 0
+                    })
+                }
+            } catch (e) {
+                console.warn("favorite_authors.json parse error", e)
+            }
+        }
+        favoriteAuthors = list
+        favoriteAuthorMap = map
+        favoriteAuthorRev++
+    }
+
+    function saveFavoriteAuthors() {
+        FileStore.write(favoriteAuthorsPath, JSON.stringify({ authors: favoriteAuthors }, null, 2))
+    }
+
+    function isFavoriteAuthor(steamId: string): bool {
+        void favoriteAuthorRev
+        const sid = String(steamId || "").trim()
+        return sid !== "" && !!favoriteAuthorMap[sid]
+    }
+
+    function syncFavoriteAuthorMeta(steamId: string, name: string, count: int) {
+        const sid = String(steamId || "").trim()
+        if (sid === "" || !favoriteAuthorMap[sid])
+            return
+        let changed = false
+        const next = []
+        for (let i = 0; i < favoriteAuthors.length; i++) {
+            const a = favoriteAuthors[i]
+            if (a.steamId === sid) {
+                const newName = (name && name.trim() !== "") ? name.trim() : a.name
+                const newCount = count >= 0 ? count : a.count
+                if (newName !== a.name || newCount !== a.count) {
+                    changed = true
+                    next.push({ steamId: sid, name: newName, count: newCount, addedAt: a.addedAt })
+                } else {
+                    next.push(a)
+                }
+            } else {
+                next.push(a)
+            }
+        }
+        if (changed) {
+            favoriteAuthors = next
+            favoriteAuthorRev++
+            saveFavoriteAuthors()
+        }
+    }
+
+    function toggleFavoriteAuthor(steamId: string, name: string, count: int) {
+        const sid = String(steamId || "").trim()
+        if (sid === "")
+            return
+        const cached = (weAuthorCache || {})["steam:" + sid]
+        const effName = (name && name.trim() !== "") ? name.trim() : (cached && cached.authorName ? cached.authorName : "")
+        const effCount = count >= 0 ? count : (cached && typeof cached.authorCount === "number" ? cached.authorCount : -1)
+        const nextMap = Object.assign({}, favoriteAuthorMap)
+        let nextList
+        if (nextMap[sid]) {
+            delete nextMap[sid]
+            nextList = favoriteAuthors.filter(a => a.steamId !== sid)
+            showToast(qsTr("Removed %1 from Favorite Authors").arg(effName || sid))
+        } else {
+            nextMap[sid] = true
+            nextList = [{
+                steamId: sid,
+                name: effName,
+                count: effCount,
+                addedAt: Date.now()
+            }].concat(favoriteAuthors.filter(a => a.steamId !== sid))
+            showToast(qsTr("Added %1 to Favorite Authors").arg(effName || sid))
+        }
+        favoriteAuthorMap = nextMap
+        favoriteAuthors = nextList
+        favoriteAuthorRev++
+        saveFavoriteAuthors()
+    }
+
+    function removeFavoriteAuthor(steamId: string) {
+        const sid = String(steamId || "").trim()
+        if (sid === "" || !favoriteAuthorMap[sid])
+            return
+        const found = favoriteAuthors.find(a => a.steamId === sid)
+        const nextMap = Object.assign({}, favoriteAuthorMap)
+        delete nextMap[sid]
+        favoriteAuthorMap = nextMap
+        favoriteAuthors = favoriteAuthors.filter(a => a.steamId !== sid)
+        favoriteAuthorRev++
+        saveFavoriteAuthors()
+        showToast(qsTr("Removed %1 from Favorite Authors").arg((found && found.name) ? found.name : sid))
+    }
+
+    // ── Favorite Wallhaven Uploaders ──
+
+    function whUploaderKey(username: string): string {
+        return String(username || "").trim().replace(/^@/, "").toLowerCase()
+    }
+
+    function whUploaderFromQuery(q: string): string {
+        const m = String(q || "").trim().match(/^@([A-Za-z0-9_\-]+)$/)
+        return m ? m[1] : ""
+    }
+
+    function loadFavoriteUploaders() {
+        const raw = FileStore.read(favoriteUploadersPath)
+        const list = []
+        const map = {}
+        if (raw && raw.trim() !== "") {
+            try {
+                const parsed = JSON.parse(raw)
+                const arr = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.uploaders) ? parsed.uploaders : [])
+                for (let i = 0; i < arr.length; i++) {
+                    const a = arr[i]
+                    if (!a)
+                        continue
+                    const display = String(a.username || a.name || "").trim().replace(/^@/, "")
+                    const key = whUploaderKey(display)
+                    if (key === "" || map[key])
+                        continue
+                    map[key] = true
+                    list.push({
+                        key: key,
+                        username: display,
+                        count: typeof a.count === "number" ? a.count : -1,
+                        addedAt: typeof a.addedAt === "number" ? a.addedAt : 0
+                    })
+                }
+            } catch (e) {
+                console.warn("favorite_uploaders.json parse error", e)
+            }
+        }
+        favoriteUploaders = list
+        favoriteUploaderMap = map
+        favoriteUploaderRev++
+    }
+
+    function saveFavoriteUploaders() {
+        FileStore.write(favoriteUploadersPath, JSON.stringify({ uploaders: favoriteUploaders }, null, 2))
+    }
+
+    function isFavoriteUploader(username: string): bool {
+        void favoriteUploaderRev
+        const key = whUploaderKey(username)
+        return key !== "" && !!favoriteUploaderMap[key]
+    }
+
+    function whUploaderCount(username: string): int {
+        void favoriteUploaderRev
+        const key = whUploaderKey(username)
+        for (let i = 0; i < favoriteUploaders.length; i++) {
+            if (favoriteUploaders[i].key === key)
+                return favoriteUploaders[i].count
+        }
+        return -1
+    }
+
+    function syncFavoriteUploaderMeta(username: string, count: int) {
+        const key = whUploaderKey(username)
+        if (key === "" || !favoriteUploaderMap[key] || count < 0)
+            return
+        let changed = false
+        const next = []
+        for (let i = 0; i < favoriteUploaders.length; i++) {
+            const a = favoriteUploaders[i]
+            if (a.key === key && a.count !== count) {
+                changed = true
+                next.push({ key: a.key, username: a.username, count: count, addedAt: a.addedAt })
+            } else {
+                next.push(a)
+            }
+        }
+        if (changed) {
+            favoriteUploaders = next
+            favoriteUploaderRev++
+            saveFavoriteUploaders()
+        }
+    }
+
+    function toggleFavoriteUploader(username: string, count: int) {
+        const display = String(username || "").trim().replace(/^@/, "")
+        const key = whUploaderKey(display)
+        if (key === "")
+            return
+        const nextMap = Object.assign({}, favoriteUploaderMap)
+        let nextList
+        if (nextMap[key]) {
+            delete nextMap[key]
+            nextList = favoriteUploaders.filter(a => a.key !== key)
+            showToast(qsTr("Removed @%1 from Favorite Uploaders").arg(display))
+        } else {
+            const effCount = count
+            nextMap[key] = true
+            nextList = [{
+                key: key,
+                username: display,
+                count: effCount,
+                addedAt: Date.now()
+            }].concat(favoriteUploaders.filter(a => a.key !== key))
+            showToast(qsTr("Added @%1 to Favorite Uploaders").arg(display))
+        }
+        favoriteUploaderMap = nextMap
+        favoriteUploaders = nextList
+        favoriteUploaderRev++
+        saveFavoriteUploaders()
+        if (nextMap[key])
+            fetchWhUploaderTotal(display)
+    }
+
+    function removeFavoriteUploader(username: string) {
+        const key = whUploaderKey(username)
+        if (key === "" || !favoriteUploaderMap[key])
+            return
+        const found = favoriteUploaders.find(a => a.key === key)
+        const nextMap = Object.assign({}, favoriteUploaderMap)
+        delete nextMap[key]
+        favoriteUploaderMap = nextMap
+        favoriteUploaders = favoriteUploaders.filter(a => a.key !== key)
+        favoriteUploaderRev++
+        saveFavoriteUploaders()
+        showToast(qsTr("Removed @%1 from Favorite Uploaders").arg(found ? found.username : key))
+    }
+
+    function fetchWhUploaderTotal(username: string) {
+        const display = String(username || "").trim().replace(/^@/, "")
+        if (display === "")
+            return
+        let url = "https://wallhaven.cc/api/v1/search?q=" + encodeURIComponent("@" + display) + "&page=1"
+        if (whApiKey !== "")
+            url += "&apikey=" + encodeURIComponent(whApiKey)
+        const xhr = new XMLHttpRequest()
+        xhr.open("GET", url)
+        xhr.onreadystatechange = () => {
+            if (xhr.readyState !== XMLHttpRequest.DONE || xhr.status !== 200)
+                return
+            try {
+                const parsed = JSON.parse(xhr.responseText)
+                const total = parsed.meta && typeof parsed.meta.total === "number" ? parsed.meta.total : -1
+                if (total >= 0)
+                    syncFavoriteUploaderMeta(display, total)
+            } catch (e) {}
+        }
+        xhr.send()
+    }
+
+    function whUploaderOf(item: var): string {
+        void whDetailRev
+        if (!item || item.kind !== "wallhaven" || !item.whId)
+            return ""
+        const d = whDetailCache[item.whId]
+        return d ? (d.uploader || "") : ""
+    }
+
+    function fetchWeAuthorAndFavorite(wsId: string) {
+        const wid = String(wsId || "").trim()
+        if (wid === "")
+            return
+        const cache = weAuthorCache || {}
+        const existing = cache["ws:" + wid]
+        if (existing && existing.authorSteamId !== "") {
+            toggleFavoriteAuthor(existing.authorSteamId, existing.authorName || "", typeof existing.authorCount === "number" ? existing.authorCount : -1)
+            return
+        }
+        fetchWeAuthorInfo("", wid, false, true)
+    }
+
+    function fetchWeAuthorInfo(authorSteamId: string, wsId: string, autoBrowse: bool, autoFav = false) {
         const sid = String(authorSteamId || "").trim()
         const wid = String(wsId || "").trim()
         if ((sid === "" && wid === "") || !weInstalled || weSteamBridgePath === "" || !FileStore.exists(weSteamBridgePath))
@@ -1859,12 +2572,14 @@ Item {
         const cache = weAuthorCache || {}
         const existing = (sid !== "" ? cache["steam:" + sid] : null) || (wid !== "" ? cache["ws:" + wid] : null)
         if (existing && existing.authorSteamId !== "" && existing.authorCount >= 0) {
+            if (autoFav)
+                toggleFavoriteAuthor(existing.authorSteamId, existing.authorName || "", existing.authorCount)
             if (autoBrowse && opened)
                 opened.browseWeAuthor(existing.authorSteamId, existing.authorName)
             return
         }
         if (weAuthorInfoProc.running) {
-            weAuthorPending = { sid: sid, wid: wid, autoBrowse: !!autoBrowse }
+            weAuthorPending = { sid: sid, wid: wid, autoBrowse: !!autoBrowse, autoFav: !!autoFav }
             return
         }
         const args = [weSteamBridgePath, "--we-dir", weDir, "author-info"]
@@ -1875,6 +2590,7 @@ Item {
         weAuthorInfoProc.targetSid = sid
         weAuthorInfoProc.targetWid = wid
         weAuthorInfoProc.autoBrowse = !!autoBrowse
+        weAuthorInfoProc.autoFav = !!autoFav
         weAuthorInfoProc.command = args
         weAuthorInfoProc.run()
     }
@@ -1963,6 +2679,7 @@ Item {
         }
 
         weWsQueryProc.reqId = reqId
+        weWsQueryProc.reqSig = weWsQuerySig()
         weWsQueryProc.command = args
         weWsQueryProc.run()
     }
@@ -1973,6 +2690,43 @@ Item {
             return
         if (autoApply)
             weWsAutoApplyId = id
+        const meta = lookupWeWsMeta(id)
+        if (weWsActionProc.running || (weWsBatchQueue.length > 0 && weWsBatchAction === "subscribe")) {
+            // Queue cleanly instead of colliding with an in-flight Steam subscribe call
+            if (weWsActionProc.targetId === id || weWsBatchQueue.indexOf(id) >= 0)
+                return
+            enqueueDownloadItem({
+                key: "ws:" + id,
+                kind: "we_workshop",
+                itemId: id,
+                title: meta.title,
+                thumbUrl: meta.thumbUrl,
+                fileSize: meta.fileSize,
+                status: "queued",
+                progress: 0,
+                bytesDownloaded: 0,
+                bytesTotal: meta.fileSize || 0,
+                error: ""
+            })
+            weWsBatchAction = "subscribe"
+            weWsBatchQueue = weWsBatchQueue.concat([id])
+            weWsBatchTotal = Math.max(weWsBatchTotal, weWsBatchDone + weWsBatchQueue.length + (weWsActionProc.running ? 1 : 0))
+            showToast(qsTr("Queued for download (%1 in queue)").arg(dlActiveCount))
+            return
+        }
+        enqueueDownloadItem({
+            key: "ws:" + id,
+            kind: "we_workshop",
+            itemId: id,
+            title: meta.title,
+            thumbUrl: meta.thumbUrl,
+            fileSize: meta.fileSize,
+            status: "subscribing",
+            progress: 0,
+            bytesDownloaded: 0,
+            bytesTotal: meta.fileSize || 0,
+            error: ""
+        })
         updateWeWsStateEntry(id, { busyAction: "subscribe" })
         weWsActionProc.actionType = "subscribe"
         weWsActionProc.targetId = id
@@ -1988,6 +2742,7 @@ Item {
         if (weWsAutoApplyId === id)
             weWsAutoApplyId = ""
         removeWeWsPollingId(id)
+        removeDownloadItem("ws:" + id)
         updateWeWsStateEntry(id, { busyAction: "unsubscribe" })
         weWsActionProc.actionType = "unsubscribe"
         weWsActionProc.targetId = id
@@ -2003,6 +2758,30 @@ Item {
         weWsStatusProc.run()
     }
 
+    function weSendControlRaw(cmd: string, silent: bool) {
+        if (!weInstalled || !cmd)
+            return
+        weControlQueue.push({ cmd: cmd, silent: !!silent })
+        wePumpControlQueue()
+    }
+
+    function wePumpControlQueue() {
+        if (weControlProc.running || weControlQueue.length === 0)
+            return
+        const next = weControlQueue.shift()
+        weControlProc.lastCmd = next.silent ? "" : next.cmd
+        if (weSteamBridgePath !== "" && weExePath !== "" && FileStore.exists(weSteamBridgePath)) {
+            weControlProc.command = [weSteamBridgePath, "--we-exe", weExePath, "control", next.cmd]
+            weControlProc.run()
+            return
+        }
+        const script = widgetFile("wallpaper-engine.ps1")
+        if (script === "")
+            return
+        weControlProc.command = ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", script, "-Control", next.cmd]
+        weControlProc.run()
+    }
+
     function weSendControl(cmd: string) {
         if (!weInstalled || !cmd)
             return
@@ -2010,17 +2789,35 @@ Item {
         else if (cmd === "play") wePaused = false
         else if (cmd === "mute") weMuted = true
         else if (cmd === "unmute") weMuted = false
-        weControlProc.lastCmd = cmd
-        if (weSteamBridgePath !== "" && weExePath !== "" && FileStore.exists(weSteamBridgePath)) {
-            weControlProc.command = [weSteamBridgePath, "--we-exe", weExePath, "control", cmd]
-            weControlProc.run()
+        saveWePlaybackState()
+        weSendControlRaw(cmd, false)
+    }
+
+    // WE runtime state (mute/pause) dies with its process and its startup
+    // property values come from its own config, ignoring YASB's overrides.
+    // Push the persisted state back whenever a wallpaper becomes active
+    // outside YASB's own apply path: first scan after boot (WE autostarts
+    // first) and external switches seen by later scans.
+    function scheduleWeRestore() {
+        if (!weInstalled || !weActive || weActiveProjectPath === "")
             return
+        weRestoreTimer.restorePath = weActiveProjectPath
+        weRestoreTimer.attemptsLeft = 3
+        weRestoreTimer.restart()
+    }
+
+    function weRestoreAttempt(restorePath: string) {
+        if (!weInstalled || !weRunning || !weActive)
+            return
+        weSendControlRaw(wePaused ? "pause" : "play", true)
+        weSendControlRaw(weMuted ? "mute" : "unmute", true)
+        if (restorePath !== "" && restorePath === weActiveProjectPath) {
+            const ov = wePropsOverrides[normalizePath(restorePath)]
+            if (ov && Object.keys(ov).length > 0) {
+                wePendingPropsPatch = Object.assign({}, ov, wePendingPropsPatch)
+                flushWePendingProperties()
+            }
         }
-        const script = widgetFile("wallpaper-engine.ps1")
-        if (script === "")
-            return
-        weControlProc.command = ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", script, "-Control", cmd]
-        weControlProc.run()
     }
 
     function weRgbToHex(rgbStr: string): string {
@@ -2062,6 +2859,7 @@ Item {
     function weFetchProperties(projectPath: string) {
         const p = String(projectPath || "").trim()
         if (p === "" || !weInstalled) {
+            wePropsPendingPath = ""
             wePropsProjectPath = ""
             wePropsCustom = []
             wePropsBuiltin = []
@@ -2069,9 +2867,26 @@ Item {
             wePropsLoading = false
             return
         }
-        const script = widgetFile("wallpaper-engine.ps1")
-        if (script === "")
+        // Already loaded for this wallpaper: reopening the preview/drawer
+        // must not reload (values stay live via weUpdateProperty/weResetProperties)
+        if (p === wePropsLoadedFor && !wePropsLoading) {
+            wePropsProjectPath = p
             return
+        }
+        // A fetch is already running: queue the latest path instead of
+        // calling run() over it, which would drop both results and leave
+        // wePropsLoading stuck on true ("Loading wallpaper properties…")
+        if (wePropsLoadProc.running) {
+            wePropsPendingPath = p
+            wePropsProjectPath = p
+            wePropsLoading = true
+            return
+        }
+        const script = widgetFile("wallpaper-engine.ps1")
+        if (script === "") {
+            wePropsLoading = false
+            return
+        }
         wePropsProjectPath = p
         wePropsLoading = true
         wePropsLoadProc.targetPath = p
@@ -2268,9 +3083,12 @@ Item {
 
     Component.onCompleted: {
         loadFavorites()
+        loadFavoriteAuthors()
+        loadFavoriteUploaders()
         loadFolders()
         loadWallhavenConfig()
         loadHidden()
+        loadWePlaybackState()
         loadWePropsOverrides()
         scanWallpaperEngine()
         refreshLocalMtimes()
@@ -2399,15 +3217,19 @@ Item {
     Process {
         id: whDownloadProc
 
+        property string targetWhId: ""
         property string targetDest: ""
         property string targetMode: ""
         property int targetScreen: -1
 
         timeout: 60000
         onFailed: {
+            const wid = targetWhId
             wallpapers.whDownloading = false
             wallpapers.whDownloadingId = ""
             wallpapers.whDownloadMode = ""
+            if (wid !== "")
+                wallpapers.updateDownloadItem("wh:" + wid, { status: "error", error: qsTr("Download failed") })
             if (wallpapers.whBatchSaveQueue.length > 0 || wallpapers.whBatchSaveTotal > 0) {
                 wallpapers.whBatchSaveDone++
                 wallpapers.drainWhBatchSave()
@@ -2416,6 +3238,7 @@ Item {
             }
         }
         onFinished: {
+            const wid = targetWhId
             const dest = targetDest
             const mode = targetMode
             const scr = targetScreen
@@ -2423,6 +3246,8 @@ Item {
             wallpapers.whDownloadingId = ""
             wallpapers.whDownloadMode = ""
             if (!FileStore.exists(dest)) {
+                if (wid !== "")
+                    wallpapers.updateDownloadItem("wh:" + wid, { status: "error", error: qsTr("Download failed") })
                 if (wallpapers.whBatchSaveQueue.length > 0 || wallpapers.whBatchSaveTotal > 0) {
                     wallpapers.whBatchSaveDone++
                     wallpapers.drainWhBatchSave()
@@ -2431,6 +3256,8 @@ Item {
                 }
                 return
             }
+            if (wid !== "")
+                wallpapers.updateDownloadItem("wh:" + wid, { status: "done", progress: 1.0, destPath: dest, error: "" })
             if (mode === "save") {
                 wallpapers.savedRev++
                 if (wallpapers.whBatchSaveTotal > 0) {
@@ -2443,6 +3270,8 @@ Item {
                 }
             } else {
                 wallpapers.applyLocalStaticFile(dest, scr)
+                if (wallpapers.whBatchSaveQueue.length > 0)
+                    wallpapers.drainWhBatchSave()
             }
         }
     }
@@ -2469,6 +3298,10 @@ Item {
         onFailed: {
             wallpapers.weScanning = false
             console.warn("wallpaper-engine.ps1 -Scan", weScanProc.error)
+            if (!wallpapers.weBootSettled && wallpapers.weBootScanRetries < 3) {
+                wallpapers.weBootScanRetries++
+                wallpapers.weBootRescanTimer.restart()
+            }
         }
         onFinished: {
             wallpapers.weScanning = false
@@ -2500,6 +3333,29 @@ Item {
                 wallpapers.lastSeenWeFile = seenNow
             }
             wallpapers.lastSeenWeSubSig = wallpapers.readWeSubscriptionSig()
+            // Boot/external-switch restore: push persisted mute/pause and
+            // per-wallpaper overrides once WE is actually rendering (it may
+            // autostart after YASB, hence bounded re-scans until it settles).
+            if (wallpapers.weActive && wallpapers.weActiveProjectPath !== "") {
+                wallpapers.weBootSettled = true
+                wallpapers.weBootScanRetries = 0
+                if (wallpapers.weActiveProjectPath !== wallpapers.weSeenActivePath) {
+                    wallpapers.weSeenActivePath = wallpapers.weActiveProjectPath
+                    wallpapers.scheduleWeRestore()
+                }
+            } else if (wallpapers.weInstalled && !wallpapers.weBootSettled && wallpapers.weBootScanRetries < 3) {
+                wallpapers.weBootScanRetries++
+                wallpapers.weBootRescanTimer.restart()
+            }
+            // Downloads-panel "Apply" on a just-finished download whose scan
+            // was stale: consume the queued auto-apply once the item appears
+            if (wallpapers.weWsAutoApplyId !== "") {
+                const autoInst = wallpapers.findInstalledWeByWorkshopId(wallpapers.weWsAutoApplyId)
+                if (autoInst) {
+                    wallpapers.weWsAutoApplyId = ""
+                    wallpapers.applyWeWallpaper(autoInst, -1)
+                }
+            }
             // If user opened Workshop sub-tab before bridge finished compiling, trigger fetch now
             if (wallpapers.weSubTab === "workshop" && wallpapers.weWsItems.length === 0 && !wallpapers.weWsLoading && wallpapers.weSteamBridgePath !== "" && wallpapers.galleryVisible)
                 wallpapers.fetchWeWorkshop(1, false)
@@ -2519,6 +3375,8 @@ Item {
                 const next = wallpapers.pendingWeApply
                 wallpapers.pendingWeApply = null
                 wallpapers.applyWeWallpaper(next.item, next.screen)
+            } else {
+                wallpapers.weClosePreviewAfterApply = false
             }
         }
         onFinished: {
@@ -2533,6 +3391,11 @@ Item {
                 wallpapers.stateRev++
                 if (wallpapers.weConfigPath !== "")
                     wallpapers.lastSeenWeFile = wallpapers.extractWeSelectedFile(FileStore.read(wallpapers.weConfigPath))
+                if (d.activeProjectPath) {
+                    wallpapers.weSeenActivePath = d.activeProjectPath
+                    wallpapers.weBootSettled = true
+                    wallpapers.weBootScanRetries = 0
+                }
                 wallpapers.refreshThemePalette()
                 // Re-apply saved per-wallpaper Matter property overrides once WE finishes loading the scene
                 if (d.activeProjectPath) {
@@ -2547,6 +3410,10 @@ Item {
                 const next = wallpapers.pendingWeApply
                 wallpapers.pendingWeApply = null
                 wallpapers.applyWeWallpaper(next.item, next.screen)
+            } else if (d && d.ok && wallpapers.weClosePreviewAfterApply) {
+                // Download-finish auto-apply landed: close the preview popup
+                wallpapers.weClosePreviewAfterApply = false
+                wallpapers.opened?.dismiss()
             }
         }
     }
@@ -2602,10 +3469,43 @@ Item {
         }
     }
 
+    // Re-sends persisted mute/pause + per-wallpaper property overrides to WE.
+    // WE loads its own saved properties at startup, so boot (WE autostarts
+    // first) and external wallpaper switches need YASB to push its state
+    // again; attempts repeat because a still-loading scene can drop early
+    // applyProperties calls.
+    Timer {
+        id: weRestoreTimer
+
+        property string restorePath: ""
+        property int attemptsLeft: 0
+
+        interval: 1600
+        repeat: true
+        onTriggered: {
+            if (attemptsLeft <= 0) {
+                stop()
+                return
+            }
+            attemptsLeft--
+            wallpapers.weRestoreAttempt(restorePath)
+            if (attemptsLeft <= 0)
+                stop()
+        }
+    }
+
+    Timer {
+        id: weBootRescanTimer
+
+        interval: 3500
+        onTriggered: wallpapers.scanWallpaperEngine()
+    }
+
     Process {
         id: weWsQueryProc
 
         property int reqId: 0
+        property string reqSig: ""
         property bool appendMode: false
         property int targetPage: 1
 
@@ -2670,6 +3570,12 @@ Item {
                 }
                 if (it.authorSteamId && it.authorName)
                     wallpapers.cacheWeAuthorEntry(it.authorSteamId, wsId, it.authorName, -1)
+                wallpapers.weWsMetaCache[wsId] = {
+                    title: itemObj.title,
+                    thumbUrl: itemObj.thumbUrl || itemObj.fullUrl || "",
+                    fileSize: itemObj.fileSize || 0,
+                    authorName: itemObj.authorName || ""
+                }
                 mapped.push(itemObj)
                 nextStateMap[wsId] = {
                     subscribed: !!it.subscribed,
@@ -2683,8 +3589,21 @@ Item {
                     installFolder: it.installFolder || "",
                     busyAction: ""
                 }
-                if (it.downloading || it.downloadPending)
+                if (it.downloading || it.downloadPending) {
                     wallpapers.addWeWsPollingId(wsId)
+                    wallpapers.enqueueDownloadItem({
+                        key: "ws:" + wsId,
+                        kind: "we_workshop",
+                        itemId: wsId,
+                        title: itemObj.title,
+                        thumbUrl: itemObj.thumbUrl || itemObj.fullUrl || "",
+                        fileSize: itemObj.fileSize || 0,
+                        status: it.downloading ? "downloading" : "pending",
+                        progress: typeof it.progress === "number" ? it.progress : 0,
+                        bytesDownloaded: it.bytesDownloaded || 0,
+                        bytesTotal: it.bytesTotal || itemObj.fileSize || 0
+                    })
+                }
             }
             wallpapers.weWsStateMap = nextStateMap
             wallpapers.weWsStateRev++
@@ -2713,6 +3632,8 @@ Item {
             } else {
                 wallpapers.weWsItems = mapped
             }
+            wallpapers.weWsLoadedSig = reqSig
+            wallpapers.weWsQueryLoaded(reqSig)
         }
     }
 
@@ -2722,6 +3643,7 @@ Item {
         property string targetSid: ""
         property string targetWid: ""
         property bool autoBrowse: false
+        property bool autoFav: false
 
         format: "json"
         timeout: 15000
@@ -2729,19 +3651,22 @@ Item {
             const pend = wallpapers.weAuthorPending
             wallpapers.weAuthorPending = null
             if (pend)
-                wallpapers.fetchWeAuthorInfo(pend.sid, pend.wid, pend.autoBrowse)
+                wallpapers.fetchWeAuthorInfo(pend.sid, pend.wid, pend.autoBrowse, !!pend.autoFav)
         }
         onFinished: {
             const d = weAuthorInfoProc.data
             if (d && d.ok && d.authorSteamId) {
-                wallpapers.cacheWeAuthorEntry(d.authorSteamId, d.wsId || targetWid, d.authorName || "", typeof d.authorCount === "number" ? d.authorCount : -1)
+                const cnt = typeof d.authorCount === "number" ? d.authorCount : -1
+                wallpapers.cacheWeAuthorEntry(d.authorSteamId, d.wsId || targetWid, d.authorName || "", cnt)
+                if (autoFav)
+                    wallpapers.toggleFavoriteAuthor(d.authorSteamId, d.authorName || "", cnt)
                 if (autoBrowse && wallpapers.opened)
                     wallpapers.opened.browseWeAuthor(d.authorSteamId, d.authorName || "")
             }
             const pend = wallpapers.weAuthorPending
             wallpapers.weAuthorPending = null
             if (pend)
-                wallpapers.fetchWeAuthorInfo(pend.sid, pend.wid, pend.autoBrowse)
+                wallpapers.fetchWeAuthorInfo(pend.sid, pend.wid, pend.autoBrowse, !!pend.autoFav)
         }
     }
 
@@ -2755,7 +3680,9 @@ Item {
         timeout: 22000
         onFailed: {
             wallpapers.updateWeWsStateEntry(targetId, { busyAction: "" })
-            if (wallpapers.weWsBatchTotal > 0) {
+            if (actionType === "subscribe" && targetId !== "")
+                wallpapers.updateDownloadItem("ws:" + targetId, { status: "error", error: qsTr("Subscribe failed") })
+            if (wallpapers.weWsBatchTotal > 0 || wallpapers.weWsBatchQueue.length > 0) {
                 wallpapers.weWsBatchDone++
                 wallpapers.drainWeWsBatch()
             } else {
@@ -2766,7 +3693,9 @@ Item {
             const d = weWsActionProc.data
             if (!d || !d.ok) {
                 wallpapers.updateWeWsStateEntry(targetId, { busyAction: "" })
-                if (wallpapers.weWsBatchTotal > 0) {
+                if (actionType === "subscribe" && targetId !== "")
+                    wallpapers.updateDownloadItem("ws:" + targetId, { status: "error", error: (d && d.error) ? d.error : qsTr("Subscribe failed") })
+                if (wallpapers.weWsBatchTotal > 0 || wallpapers.weWsBatchQueue.length > 0) {
                     wallpapers.weWsBatchDone++
                     wallpapers.drainWeWsBatch()
                 } else {
@@ -2775,6 +3704,7 @@ Item {
                 return
             }
             const id = String(d.id || targetId)
+            const isReadyNow = !!d.installed && !d.needsUpdate && !d.downloading && !d.downloadPending
             wallpapers.updateWeWsStateEntry(id, {
                 subscribed: !!d.subscribed,
                 installed: !!d.installed,
@@ -2787,15 +3717,25 @@ Item {
                 installFolder: d.installFolder || "",
                 busyAction: ""
             })
-            if (wallpapers.weWsBatchTotal > 0) {
-                if (actionType === "subscribe" && (!d.installed || d.needsUpdate || d.downloading || d.downloadPending))
+            if (actionType === "subscribe") {
+                wallpapers.updateDownloadItem("ws:" + id, {
+                    status: isReadyNow ? "done" : (d.downloading ? "downloading" : "pending"),
+                    progress: isReadyNow ? 1.0 : (typeof d.progress === "number" ? d.progress : 0),
+                    bytesDownloaded: d.bytesDownloaded || 0,
+                    bytesTotal: d.bytesTotal || 0,
+                    destPath: d.installFolder || "",
+                    error: ""
+                })
+            }
+            if (wallpapers.weWsBatchTotal > 0 || wallpapers.weWsBatchQueue.length > 0) {
+                if (actionType === "subscribe" && !isReadyNow)
                     wallpapers.addWeWsPollingId(id)
                 wallpapers.weWsBatchDone++
                 wallpapers.drainWeWsBatch()
                 return
             }
             if (actionType === "subscribe") {
-                if (d.installed && !d.needsUpdate && !d.downloading && !d.downloadPending) {
+                if (isReadyNow) {
                     wallpapers.showToast(qsTr("Subscribed & ready"))
                     wallpapers.scanWallpaperEngine()
                     if (wallpapers.weWsAutoApplyId === id) {
@@ -2852,6 +3792,14 @@ Item {
                     installFolder: it.installFolder || "",
                     busyAction: ""
                 })
+                wallpapers.updateDownloadItem("ws:" + id, {
+                    status: ready ? "done" : (!it.subscribed ? "error" : (it.downloading ? "downloading" : "pending")),
+                    progress: ready ? 1.0 : (typeof it.progress === "number" ? it.progress : 0),
+                    bytesDownloaded: it.bytesDownloaded || 0,
+                    bytesTotal: it.bytesTotal || 0,
+                    destPath: it.installFolder || "",
+                    error: !it.subscribed && !ready ? qsTr("Unsubscribed") : ""
+                })
                 if (ready || !it.subscribed) {
                     wallpapers.removeWeWsPollingId(id)
                     if (ready) {
@@ -2879,15 +3827,34 @@ Item {
         format: "json"
         timeout: 10000
         onFailed: {
+            if (wallpapers.wePropsLoadedFor === targetPath)
+                wallpapers.wePropsLoadedFor = ""
+            const pendingPath = wallpapers.wePropsPendingPath
+            wallpapers.wePropsPendingPath = ""
+            if (pendingPath !== "" && pendingPath !== targetPath) {
+                wallpapers.weFetchProperties(pendingPath)
+                return
+            }
             if (targetPath === wallpapers.wePropsProjectPath)
                 wallpapers.wePropsLoading = false
         }
         onFinished: {
-            if (targetPath !== wallpapers.wePropsProjectPath)
+            const finishedPath = targetPath
+            const pendingPath = wallpapers.wePropsPendingPath
+            wallpapers.wePropsPendingPath = ""
+            if (pendingPath !== "" && pendingPath !== finishedPath) {
+                wallpapers.weFetchProperties(pendingPath)
                 return
+            }
+            if (finishedPath !== wallpapers.wePropsProjectPath) {
+                wallpapers.wePropsLoading = false
+                return
+            }
             wallpapers.wePropsLoading = false
             const d = wePropsLoadProc.data
             if (!d || !d.ok) {
+                if (wallpapers.wePropsLoadedFor === finishedPath)
+                    wallpapers.wePropsLoadedFor = ""
                 wallpapers.wePropsCustom = []
                 wallpapers.wePropsBuiltin = []
                 wallpapers.wePropsValues = ({})
@@ -2909,10 +3876,10 @@ Item {
                 for (const k in ov)
                     vals[k] = ov[k]
             }
-            wallpapers.wePropsIsActive = !!d.isActive
             wallpapers.wePropsCustom = custom
             wallpapers.wePropsBuiltin = builtin
             wallpapers.wePropsValues = vals
+            wallpapers.wePropsLoadedFor = finishedPath
             wallpapers.wePropsRev++
         }
     }
@@ -2935,12 +3902,17 @@ Item {
 
         format: "json"
         timeout: 8000
+        onFailed: {
+            console.warn("wallpaper-engine.ps1 -Control", weControlProc.error)
+            wallpapers.wePumpControlQueue()
+        }
         onFinished: {
             if (lastCmd === "pause") wallpapers.showToast(qsTr("Wallpaper Engine paused"))
             else if (lastCmd === "play") wallpapers.showToast(qsTr("Wallpaper Engine resumed"))
             else if (lastCmd === "mute") wallpapers.showToast(qsTr("Wallpaper Engine muted"))
             else if (lastCmd === "unmute") wallpapers.showToast(qsTr("Wallpaper Engine unmuted"))
             else if (lastCmd === "openUI") wallpapers.showToast(qsTr("Opening Wallpaper Engine…"))
+            wallpapers.wePumpControlQueue()
         }
     }
 
@@ -3362,12 +4334,18 @@ Item {
         color: crHover.containsMouse ? wallpapers.settings.hoverColor : "transparent"
 
         Row {
+            id: crRow
+
             anchors.verticalCenter: parent.verticalCenter
             anchors.left: parent.left
             anchors.leftMargin: 10
+            anchors.right: parent.right
+            anchors.rightMargin: 10
             spacing: 8
 
             Text {
+                id: crGlyph
+
                 anchors.verticalCenter: parent.verticalCenter
                 text: cr.glyph
                 color: cr.danger ? wallpapers.theme.colors.critical : wallpapers.settings.secondaryTextColor
@@ -3377,7 +4355,9 @@ Item {
 
             Text {
                 anchors.verticalCenter: parent.verticalCenter
+                width: Math.max(0, crRow.width - crGlyph.implicitWidth - crRow.spacing)
                 text: cr.label
+                elide: Text.ElideRight
                 color: cr.danger ? wallpapers.theme.colors.critical : wallpapers.settings.menuTextColor
                 font: wallpapers.settings.menuFont
             }
@@ -3404,6 +4384,8 @@ Item {
         property bool closing: false
         property double openedAt: 0
         property Window menu: null
+        property double menuOpenedAt: 0
+        property double menuDismissedAt: 0
         property bool pickingFolder: false
         property string folderDialogMode: "add"
         property bool fullScreenPreview: false
@@ -3420,6 +4402,8 @@ Item {
         property string gallerySearch: ""
         property string weSearch: ""
         property string hiddenSearch: ""
+        // Universal Hidden source filter: "all" | "we" | "wallhaven" | "gallery"
+        property string hiddenSourceFilter: "all"
         property string favSearch: ""
 
         // Active dropdown inside Wallhaven / Workshop filter row: "", "purity", "res", "ratio", "color", "we_type", "we_res", "we_genre", "we_rating", "we_days"
@@ -3427,41 +4411,132 @@ Item {
         // Per-wallpaper live settings drawer inside left inspector
         property bool weSettingsOpen: false
         property string weColorPickerKey: ""
+        // Favorite Authors quick strip state
+        property bool favAuthorsCollapsed: false
+        property bool favAuthorsHintOpen: false
+        // Favorite Wallhaven Uploaders quick strip state
+        property bool whFavUploadersCollapsed: false
+        property bool whFavUploadersHintOpen: false
 
         property string selectedId: ""
         property bool userSelected: false
         property int currentRev: 0
         property int screenCount: library.screenCount()
         // Persistent scroll & incremental GridView ListModel state (prevents scroll jump on load more / close-reopen)
-        property string lastTabKey: wallpapers.tabStateKey(activeTab, wallpapers.weSubTab)
+        property string lastTabKey: wallpapers.tabStateKey(activeTab, wallpapers.weSubTab, hiddenSourceFilter)
         property bool restoringScroll: false
         property real pendingRestoreScrollY: -1
         property int activeItemsRev: 0
+        // Browser-style Back / Forward navigation history (Mouse Back/Forward, Alt+Left/Right)
+        property var navHistory: []
+        property int navIndex: -1
+        property int navRev: 0
+        property bool navRestoring: false
+        property string navPulseDir: ""
+        readonly property string navLocKey: {
+            if (activeTab === "styles")
+                return "styles"
+            if (activeTab === "we") {
+                if (wallpapers.weSubTab === "workshop") {
+                    return "we:workshop|" + wallpapers.weWsAuthorId
+                        + "|" + wallpapers.weWsSort
+                        + "|" + (wallpapers.weWsAuthorId === "" && wallpapers.weWsSort === "trend" ? wallpapers.weWsTrendDays : 0)
+                        + "|" + wallpapers.weWsQuery.trim()
+                        + "|" + wallpapers.weWsType
+                        + "|" + wallpapers.weWsResolution
+                        + "|" + wallpapers.weWsGenre
+                        + "|" + wallpapers.weWsRating
+                        + "|" + (wallpapers.weWsApprovedOnly ? "1" : "0")
+                        + (wallpapers.weWsAudioOnly ? "1" : "0")
+                        + (wallpapers.weWsCustomizableOnly ? "1" : "0")
+                }
+                return "we:installed|" + weTypeFilter + "|" + weSearch.trim()
+            }
+            if (activeTab === "wallhaven") {
+                return "wallhaven|" + wallpapers.whSorting
+                    + "|" + wallpapers.whOrder
+                    + "|" + (wallpapers.whSorting === "toplist" ? wallpapers.whTopRange : "")
+                    + "|" + wallpapers.whCategories
+                    + "|" + wallpapers.whPurity
+                    + "|" + wallpapers.whAtleast
+                    + "|" + (wallpapers.whExactRes ? "1" : "0")
+                    + "|" + wallpapers.whRatios
+                    + "|" + wallpapers.whColor
+                    + "|" + (wallpapers.whAiFilter ? "1" : "0")
+                    + "|" + wallpapers.whQuery.trim()
+            }
+            if (activeTab === "gallery")
+                return "gallery|" + galleryFilter + "|" + wallpapers.sortMode + "|" + gallerySearch.trim()
+            if (activeTab === "favorites")
+                return "favorites|" + favSourceFilter + "|" + favSearch.trim()
+            if (activeTab === "hidden")
+                return "hidden|" + hiddenSourceFilter + "|" + hiddenSearch.trim()
+            return activeTab
+        }
+        readonly property bool canGoBack: {
+            void navRev
+            return fullScreenPreview || navIndex > 0
+        }
+        readonly property bool canGoForward: {
+            void navRev
+            return !fullScreenPreview && navIndex >= 0 && navIndex < navHistory.length - 1
+        }
+        readonly property string backNavLabel: {
+            void navRev
+            if (fullScreenPreview)
+                return qsTr("Exit Fullscreen")
+            return (navIndex > 0 && navHistory[navIndex - 1]) ? (navHistory[navIndex - 1].label || "") : ""
+        }
+        readonly property string forwardNavLabel: {
+            void navRev
+            return (!fullScreenPreview && navIndex >= 0 && navIndex < navHistory.length - 1 && navHistory[navIndex + 1])
+                ? (navHistory[navIndex + 1].label || "") : ""
+        }
         readonly property var emptyItemStub: ({
             kind: "", id: "", norm: "", title: "", path: "", previewPath: "",
             thumbUrl: "", fullUrl: "", wsId: "", whId: "", weType: "", weSource: "",
             workshopId: "", previewIsGif: false
         })
 
+        onSelectedIdChanged: {
+            if (!navRestoring && selectedId !== "" && navIndex >= 0 && navIndex < navHistory.length) {
+                const cur = navHistory[navIndex]
+                if (cur && cur.locKey === navLocKey)
+                    cur.selectedId = selectedId
+            }
+        }
+        onNavLocKeyChanged: {
+            if (!shown || navRestoring)
+                return
+            const typingLocal = searchInput.activeFocus && (
+                activeTab === "gallery"
+                || activeTab === "favorites"
+                || activeTab === "hidden"
+                || (activeTab === "we" && (wallpapers.weSubTab === "installed" || wallpapers.weWsAuthorId !== ""))
+            )
+            navCommitTimer.interval = typingLocal ? 650 : 1
+            navCommitTimer.restart()
+        }
         onGalleryFilterChanged: {
             wallpapers.lastGalleryFilter = galleryFilter
-            if (shown && activeTab === "gallery")
+            if (!navRestoring && shown && activeTab === "gallery")
                 resetCurrentTabScroll()
         }
         onWeTypeFilterChanged: {
             wallpapers.lastWeTypeFilter = weTypeFilter
-            if (shown && activeTab === "we" && wallpapers.weSubTab === "installed")
+            if (!navRestoring && shown && activeTab === "we" && wallpapers.weSubTab === "installed")
                 resetCurrentTabScroll()
         }
         onFavSourceFilterChanged: {
             wallpapers.lastFavSourceFilter = favSourceFilter
-            if (shown && activeTab === "favorites")
+            if (!navRestoring && shown && activeTab === "favorites")
                 resetCurrentTabScroll()
         }
-        onGallerySearchChanged: if (shown && activeTab === "gallery") resetCurrentTabScroll()
-        onWeSearchChanged: if (shown && activeTab === "we" && wallpapers.weSubTab === "installed") resetCurrentTabScroll()
-        onFavSearchChanged: if (shown && activeTab === "favorites") resetCurrentTabScroll()
-        onHiddenSearchChanged: if (shown && activeTab === "hidden") resetCurrentTabScroll()
+        onGallerySearchChanged: if (!navRestoring && shown && activeTab === "gallery") resetCurrentTabScroll()
+        onWeSearchChanged: if (!navRestoring && shown && activeTab === "we" && wallpapers.weSubTab === "installed") resetCurrentTabScroll()
+        onFavSearchChanged: if (!navRestoring && shown && activeTab === "favorites") resetCurrentTabScroll()
+        onHiddenSearchChanged: if (!navRestoring && shown && activeTab === "hidden") resetCurrentTabScroll()
+        onHiddenSourceFilterChanged: if (!navRestoring && shown && activeTab === "hidden") resetCurrentTabScroll()
         // Cap decoded preview dimensions to physical window bounds (avoids Qt's 256 MB QImageIOHandler limit on 8K+ images)
         readonly property int previewMaxDim: Math.min(3840, Math.max(2048, Math.round(Math.max(area.width, area.height) * (Screen.devicePixelRatio || 1))))
 
@@ -3484,7 +4559,7 @@ Item {
             for (let i = 0; i < imgs.length; i++) {
                 const img = imgs[i]
                 const norm = wallpapers.normalizePath(img.path)
-                if (hidden[norm])
+                if (hidden[norm] || hidden[wallpapers.canonicalFavKeyFromId(norm)])
                     continue
                 const rootMeta = wallpapers.matchRootFolder(img.path)
                 const folderLabel = rootMeta ? rootMeta.label : ""
@@ -3515,6 +4590,8 @@ Item {
 
         // 2. Installed Wallpaper Engine items (dedicated Wallpaper Engine tab)
         readonly property var allWeItems: {
+            void wallpapers.weWsStateRev
+            void wallpapers.dlQueueRev
             const out = []
             const hidden = wallpapers.hiddenMap
             const showDefaults = wallpapers.includeWeDefaults
@@ -3526,7 +4603,9 @@ Item {
                 if (we.builtin && !showDefaults)
                     continue
                 const norm = wallpapers.normalizePath(we.projectPath)
-                if (hidden[norm])
+                const wsWid = String(we.workshopId || "").trim()
+                const weCanon = wsWid !== "" ? ("wews:" + wsWid.toLowerCase()) : wallpapers.canonicalFavKeyFromId(norm)
+                if (hidden[norm] || hidden[weCanon])
                     continue
                 const title = we.title || "Wallpaper Engine"
                 const tagList = wallpapers.toJsArray(we.tags)
@@ -3552,7 +4631,77 @@ Item {
                     searchBlob: (title + " wallpaper engine live " + (we.type || "") + " " + (we.source || "") + " " + (we.workshopId || "") + " " + tagList.join(" ")).toLowerCase()
                 })
             }
-            return out
+            // In-flight Workshop downloads appear here immediately with a
+            // live progress indicator instead of only after the post-download
+            // scan finishes installing them. Placeholders (path === "") are
+            // replaced by the real scanned item once the scan lands.
+            const installedWs = {}
+            for (let i = 0; i < out.length; i++) {
+                if (out[i].workshopId)
+                    installedWs[String(out[i].workshopId)] = true
+            }
+            const stateMap = wallpapers.weWsStateMap || {}
+            const candIds = {}
+            const pollIds = wallpapers.weWsPollingIds || []
+            for (let i = 0; i < pollIds.length; i++)
+                candIds[String(pollIds[i])] = true
+            for (const cid in stateMap) {
+                const cst = stateMap[cid]
+                if (cst && (cst.downloading || cst.downloadPending || cst.busyAction === "subscribe"))
+                    candIds[cid] = true
+            }
+            const placeholders = []
+            for (const cid in candIds) {
+                if (installedWs[cid] || hidden["wews:" + cid.toLowerCase()])
+                    continue
+                const cst = stateMap[cid]
+                if (!cst || !(cst.downloading || cst.downloadPending || cst.busyAction === "subscribe"))
+                    continue
+                let dlItem = null
+                const dlList = wallpapers.dlQueue || []
+                for (let i = 0; i < dlList.length; i++) {
+                    if (dlList[i] && dlList[i].key === "ws:" + cid) {
+                        dlItem = dlList[i]
+                        break
+                    }
+                }
+                let wsItem = null
+                const wsList = wallpapers.weWsItems || []
+                for (let i = 0; i < wsList.length; i++) {
+                    if (wsList[i] && String(wsList[i].wsId || wsList[i].id || "") === cid) {
+                        wsItem = wsList[i]
+                        break
+                    }
+                }
+                const pTitle = (dlItem && dlItem.title) || (wsItem && wsItem.title) || qsTr("Downloading…")
+                const pThumb = (wsItem && wsItem.thumbUrl) || (dlItem && dlItem.thumbUrl) || ""
+                const pType = String((wsItem && (wsItem.weType || wsItem.type)) || "scene").toLowerCase()
+                const pId = "wews:" + cid.toLowerCase()
+                placeholders.push({
+                    kind: "we",
+                    id: pId,
+                    path: "",
+                    previewPath: "",
+                    previewIsGif: false,
+                    thumbUrl: pThumb,
+                    norm: pId,
+                    name: pTitle,
+                    title: pTitle,
+                    folder: "Wallpaper Engine",
+                    folderKey: "__we__",
+                    openDir: "",
+                    weType: pType,
+                    weSource: "workshop",
+                    workshopId: cid,
+                    propertyCount: 0,
+                    supportsAudioProcessing: false,
+                    tags: [],
+                    builtin: false,
+                    downloadingPlaceholder: true,
+                    searchBlob: (pTitle + " wallpaper engine live " + pType + " workshop " + cid).toLowerCase()
+                })
+            }
+            return placeholders.concat(out)
         }
 
         // 3. Unified Favorites across Wallhaven + Local Gallery + Wallpaper Engine (canonical dedupe)
@@ -3744,9 +4893,13 @@ Item {
 
         readonly property var filteredHiddenItems: {
             const q = hiddenSearch.trim().toLowerCase()
+            const f = hiddenSourceFilter
+            let scoped = wallpapers.hiddenItems
+            if (f !== "all")
+                scoped = scoped.filter(it => wallpapers.hiddenScopeOfItem(it) === f)
             if (q === "")
-                return wallpapers.hiddenItems
-            return wallpapers.hiddenItems.filter(it => ((it.title || "") + " " + (it.category || "") + " " + (it.folder || "")).toLowerCase().includes(q))
+                return scoped
+            return scoped.filter(it => ((it.title || "") + " " + (it.category || "") + " " + (it.folder || "")).toLowerCase().includes(q))
         }
 
         // Active items list driving the right grid & left hero preview
@@ -3787,7 +4940,7 @@ Item {
         }
 
         function resetCurrentTabScroll() {
-            const k = wallpapers.tabStateKey(activeTab, wallpapers.weSubTab)
+            const k = wallpapers.tabStateKey(activeTab, wallpapers.weSubTab, hiddenSourceFilter)
             if (k !== "" && k !== "styles") {
                 wallpapers.tabScrollY[k] = 0
                 wallpapers.tabSelectedId[k] = ""
@@ -3873,15 +5026,20 @@ Item {
         }
 
         function syncGridModel(forceReset: bool) {
-            const curKey = wallpapers.tabStateKey(activeTab, wallpapers.weSubTab)
+            const curKey = wallpapers.tabStateKey(activeTab, wallpapers.weSubTab, hiddenSourceFilter)
             const tabChanged = (curKey !== lastTabKey)
             if (tabChanged) {
-                saveTabState(lastTabKey)
+                if (!navRestoring)
+                    saveTabState(lastTabKey)
                 lastTabKey = curKey
                 forceReset = true
-                const savedY = wallpapers.tabScrollY[curKey]
-                pendingRestoreScrollY = savedY !== undefined ? Math.max(0, savedY) : 0
+                if (!navRestoring) {
+                    const savedY = wallpapers.tabScrollY[curKey]
+                    pendingRestoreScrollY = savedY !== undefined ? Math.max(0, savedY) : 0
+                }
             }
+            if (navRestoring)
+                forceReset = true
 
             const list = activeItems
             const newLen = list.length
@@ -3990,9 +5148,9 @@ Item {
         readonly property var selectedWeWsState: {
             void wallpapers.weWsStateRev
             void wallpapers.stateRev
-            if (!selectedItem || selectedItem.kind !== "we_workshop")
+            if (!selectedItem || (selectedItem.kind !== "we_workshop" && !(selectedItem.kind === "we" && (selectedItem.path || "") === "")))
                 return null
-            return wallpapers.weWorkshopState(selectedItem.wsId)
+            return wallpapers.weWorkshopState(selectedItem.kind === "we_workshop" ? selectedItem.wsId : selectedItem.workshopId)
         }
 
         readonly property string selectedWeProjectPath: {
@@ -4094,6 +5252,32 @@ Item {
             searchInput.text = ""
             selectedId = ""
             wallpapers.fetchWeWorkshop(1, false)
+        }
+
+        readonly property string whBrowsingUploader: wallpapers.whUploaderFromQuery(wallpapers.whQuery)
+
+        function browseWhUploader(username: string) {
+            const name = String(username || "").trim().replace(/^@/, "")
+            if (name === "")
+                return
+            openDropdown = ""
+            fullScreenPreview = false
+            clearMultiSelect()
+            searchWallhavenQuery("@" + name)
+            if (wallpapers.isFavoriteUploader(name))
+                wallpapers.fetchWhUploaderTotal(name)
+            wallpapers.showToast(qsTr("Browse all by @%1").arg(name))
+        }
+
+        function clearWhUploader() {
+            if (wallpapers.whUploaderFromQuery(wallpapers.whQuery) === "")
+                return
+            openDropdown = ""
+            clearMultiSelect()
+            wallpapers.whQuery = ""
+            searchInput.text = ""
+            selectedId = ""
+            wallpapers.fetchWallhaven(1, false)
         }
 
         property bool multiSelectMode: false
@@ -4247,7 +5431,7 @@ Item {
             weSettingsOpen = false
             weColorPickerKey = ""
             clearMultiSelect()
-            const newKey = wallpapers.tabStateKey(activeTab, sub)
+            const newKey = wallpapers.tabStateKey(activeTab, sub, hiddenSourceFilter)
             const hadSaved = restoreTabSelection(newKey)
             if (sub === "workshop") {
                 searchInput.text = wallpapers.weWsQuery
@@ -4275,17 +5459,20 @@ Item {
         }
 
         onActiveTabChanged: {
+            if (navRestoring)
+                return
             saveTabState(lastTabKey)
             wallpapers.lastTab = activeTab
             if (activeTab !== "styles")
                 prevBrowseTab = activeTab
             openDropdown = ""
+            closeContextMenu()
             fullScreenPreview = false
             weSettingsOpen = false
             weColorPickerKey = ""
             selectedId = ""
             clearMultiSelect()
-            const newKey = wallpapers.tabStateKey(activeTab, wallpapers.weSubTab)
+            const newKey = wallpapers.tabStateKey(activeTab, wallpapers.weSubTab, hiddenSourceFilter)
             const hadSaved = activeTab !== "styles" ? restoreTabSelection(newKey) : false
             if (activeTab === "wallhaven") {
                 searchInput.text = wallpapers.whQuery
@@ -4340,7 +5527,7 @@ Item {
                 : (activeTab === "we" && wallpapers.weSubTab === "installed") ? filteredWeItems : []
             if (list.length === 0)
                 return
-            const curKey = wallpapers.tabStateKey(activeTab, wallpapers.weSubTab)
+            const curKey = wallpapers.tabStateKey(activeTab, wallpapers.weSubTab, hiddenSourceFilter)
             const hasSavedScroll = wallpapers.tabScrollY[curKey] !== undefined
             if (currentWallpaperNorm !== "") {
                 for (let i = 0; i < list.length; i++) {
@@ -4435,9 +5622,19 @@ Item {
             folderDialog.open()
         }
 
+        function closeContextMenu(): bool {
+            if (!menu)
+                return false
+            menu.close()
+            menuDismissedAt = Date.now()
+            return true
+        }
+
         function openItemMenu(item: var, position: point) {
             if (!item)
                 return
+            if (item.kind === "wallhaven" && item.whId && !wallpapers.whDetailCache[item.whId])
+                wallpapers.fetchWallhavenDetail(item.whId)
             menu?.close()
             const screen = surface.Screen
             menu = itemMenuComponent.createObject(null, {
@@ -4446,6 +5643,8 @@ Item {
                 position: position,
                 area: Qt.rect(screen.virtualX, screen.virtualY, screen.width, screen.height)
             })
+            if (menu)
+                menuOpenedAt = Date.now()
         }
 
         function openFolderMenu(folderPath: string, folderId: string, position: point) {
@@ -4457,6 +5656,8 @@ Item {
                 position: position,
                 area: Qt.rect(screen.virtualX, screen.virtualY, screen.width, screen.height)
             })
+            if (menu)
+                menuOpenedAt = Date.now()
         }
 
         function refreshSelectedAuthor() {
@@ -4478,12 +5679,391 @@ Item {
             refreshSelectedAuthor()
         }
 
+        function makeNavLabel(s: var): string {
+            if (!s)
+                return ""
+            if (s.tab === "styles")
+                return qsTr("Settings")
+            if (s.tab === "we") {
+                if (s.weSubTab === "workshop") {
+                    if (s.weWsAuthorId !== "") {
+                        const who = s.weWsAuthorName !== "" ? s.weWsAuthorName : s.weWsAuthorId
+                        return s.weWsQuery !== ""
+                            ? qsTr("Author: %1 · \"%2\"").arg(who).arg(s.weWsQuery)
+                            : qsTr("Author: %1").arg(who)
+                    }
+                    if (s.weWsQuery !== "")
+                        return qsTr("Workshop · \"%1\"").arg(s.weWsQuery)
+                    const sortNames = {
+                        trend: qsTr("Trending"), popular: qsTr("Popular"),
+                        subscribed: qsTr("Most Sub"), recent: qsTr("Recent"),
+                        updated: qsTr("Updated"), votes: qsTr("Votes"), title: qsTr("A–Z")
+                    }
+                    return qsTr("Workshop · %1").arg(sortNames[s.weWsSort] || s.weWsSort)
+                }
+                if (s.weSearch !== "")
+                    return qsTr("Installed · \"%1\"").arg(s.weSearch)
+                const typeNames = { all: qsTr("Installed"), scene: qsTr("Scene"), video: qsTr("Video"), web: qsTr("Web") }
+                return qsTr("Wallpaper Engine · %1").arg(typeNames[s.weTypeFilter] || s.weTypeFilter)
+            }
+            if (s.tab === "wallhaven") {
+                if (s.whQuery !== "")
+                    return qsTr("Wallhaven · %1").arg(s.whQuery)
+                return qsTr("Wallhaven · %1").arg(wallpapers.whSortLabel(s.whSorting))
+            }
+            if (s.tab === "gallery") {
+                if (s.gallerySearch !== "")
+                    return qsTr("Gallery · \"%1\"").arg(s.gallerySearch)
+                if (s.galleryFilter && s.galleryFilter.startsWith("folder:")) {
+                    for (const meta of wallpapers.folderMetaList) {
+                        if (meta.id === s.galleryFilter)
+                            return qsTr("Gallery · %1").arg(meta.label)
+                    }
+                }
+                return qsTr("Gallery · All Folders")
+            }
+            if (s.tab === "favorites") {
+                if (s.favSearch !== "")
+                    return qsTr("Favorites · \"%1\"").arg(s.favSearch)
+                const favNames = { all: qsTr("All"), we: qsTr("Wallpaper Engine"), wallhaven: qsTr("Wallhaven"), static: qsTr("Gallery") }
+                return s.favSourceFilter !== "all"
+                    ? qsTr("Favorites · %1").arg(favNames[s.favSourceFilter] || s.favSourceFilter)
+                    : qsTr("Favorites")
+            }
+            if (s.tab === "hidden") {
+                const srcNames = { all: qsTr("All"), wallhaven: qsTr("Wallhaven"), we: qsTr("Wallpaper Engine"), gallery: qsTr("Gallery") }
+                const srcLabel = srcNames[s.hiddenSourceFilter] || qsTr("All")
+                return s.hiddenSearch !== "" ? qsTr("Hidden · %1 · \"%2\"").arg(srcLabel).arg(s.hiddenSearch) : qsTr("Hidden · %1").arg(srcLabel)
+            }
+            return s.tab
+        }
+
+        function captureNavState(): var {
+            const curWeSub = wallpapers.weSubTab
+            const wsSig = wallpapers.weWsQuerySig()
+            const whSig = wallpapers.whQuerySig()
+            const snap = {
+                locKey: navLocKey,
+                tab: activeTab,
+                weSubTab: curWeSub,
+                selectedId: selectedId,
+                scrollY: activeTab !== "styles" ? Math.max(0, thumbGrid.contentY) : 0,
+                weTypeFilter: weTypeFilter,
+                weSearch: weSearch,
+                weWsAuthorId: wallpapers.weWsAuthorId,
+                weWsAuthorName: wallpapers.weWsAuthorName,
+                weWsSort: wallpapers.weWsSort,
+                weWsTrendDays: wallpapers.weWsTrendDays,
+                weWsQuery: wallpapers.weWsQuery,
+                weWsType: wallpapers.weWsType,
+                weWsResolution: wallpapers.weWsResolution,
+                weWsGenre: wallpapers.weWsGenre,
+                weWsRating: wallpapers.weWsRating,
+                weWsApprovedOnly: wallpapers.weWsApprovedOnly,
+                weWsAudioOnly: wallpapers.weWsAudioOnly,
+                weWsCustomizableOnly: wallpapers.weWsCustomizableOnly,
+                wsCache: (activeTab === "we" && curWeSub === "workshop"
+                    && wallpapers.weWsLoadedSig === wsSig && wallpapers.weWsItems.length > 0)
+                    ? {
+                        sig: wsSig,
+                        items: wallpapers.weWsItems.slice(),
+                        page: wallpapers.weWsPage,
+                        hasMore: wallpapers.weWsHasMore,
+                        total: wallpapers.weWsTotal
+                    } : null,
+                whSorting: wallpapers.whSorting,
+                whOrder: wallpapers.whOrder,
+                whTopRange: wallpapers.whTopRange,
+                whCategories: wallpapers.whCategories,
+                whPurity: wallpapers.whPurity,
+                whAtleast: wallpapers.whAtleast,
+                whExactRes: wallpapers.whExactRes,
+                whRatios: wallpapers.whRatios,
+                whColor: wallpapers.whColor,
+                whAiFilter: wallpapers.whAiFilter,
+                whQuery: wallpapers.whQuery,
+                whCache: (activeTab === "wallhaven"
+                    && wallpapers.whLoadedSig === whSig && wallpapers.whItems.length > 0)
+                    ? {
+                        sig: whSig,
+                        items: wallpapers.whItems.slice(),
+                        page: wallpapers.whPage,
+                        lastPage: wallpapers.whLastPage,
+                        total: wallpapers.whTotal,
+                        seed: wallpapers.whSeed
+                    } : null,
+                galleryFilter: galleryFilter,
+                gallerySearch: gallerySearch,
+                sortMode: wallpapers.sortMode,
+                favSourceFilter: favSourceFilter,
+                favSearch: favSearch,
+                hiddenSearch: hiddenSearch,
+                hiddenSourceFilter: hiddenSourceFilter,
+                label: ""
+            }
+            snap.label = makeNavLabel(snap)
+            return snap
+        }
+
+        function commitNavSnapshot() {
+            navCommitTimer.stop()
+            if (navRestoring)
+                return
+            const snap = captureNavState()
+            if (navIndex >= 0 && navIndex < navHistory.length && navHistory[navIndex].locKey === snap.locKey) {
+                const cur = navHistory[navIndex]
+                if (snap.wsCache) cur.wsCache = snap.wsCache
+                if (snap.whCache) cur.whCache = snap.whCache
+                if (snap.weWsAuthorName !== "") cur.weWsAuthorName = snap.weWsAuthorName
+                cur.label = makeNavLabel(cur)
+                navRev++
+                return
+            }
+            const next = navHistory.slice(0, navIndex + 1)
+            next.push(snap)
+            const maxEntries = 40
+            if (next.length > maxEntries)
+                next.splice(0, next.length - maxEntries)
+            const keepCacheFrom = Math.max(0, next.length - 12)
+            for (let i = 0; i < keepCacheFrom; i++) {
+                if (next[i]) {
+                    next[i].wsCache = null
+                    next[i].whCache = null
+                }
+            }
+            navHistory = next
+            navIndex = next.length - 1
+            navRev++
+        }
+
+        function stampCurrentNavCache(kind: string, sig: string) {
+            if (navIndex < 0 || navIndex >= navHistory.length)
+                return
+            const cur = navHistory[navIndex]
+            if (!cur || cur.locKey !== navLocKey)
+                return
+            if (kind === "ws" && cur.tab === "we" && cur.weSubTab === "workshop" && sig === wallpapers.weWsQuerySig()) {
+                cur.wsCache = wallpapers.weWsItems.length > 0 ? {
+                    sig: sig,
+                    items: wallpapers.weWsItems.slice(),
+                    page: wallpapers.weWsPage,
+                    hasMore: wallpapers.weWsHasMore,
+                    total: wallpapers.weWsTotal
+                } : null
+                if (wallpapers.weWsAuthorName !== "") {
+                    cur.weWsAuthorName = wallpapers.weWsAuthorName
+                    cur.label = makeNavLabel(cur)
+                    navRev++
+                }
+            } else if (kind === "wh" && cur.tab === "wallhaven" && sig === wallpapers.whQuerySig()) {
+                cur.whCache = wallpapers.whItems.length > 0 ? {
+                    sig: sig,
+                    items: wallpapers.whItems.slice(),
+                    page: wallpapers.whPage,
+                    lastPage: wallpapers.whLastPage,
+                    total: wallpapers.whTotal,
+                    seed: wallpapers.whSeed
+                } : null
+            }
+        }
+
+        function applyNavSnapshot(snap: var) {
+            if (!snap)
+                return
+            navRestoring = true
+            navCommitTimer.stop()
+            whSearchDebounce.stop()
+            weWsSearchDebounce.stop()
+            menu?.close()
+            openDropdown = ""
+            fullScreenPreview = false
+            weSettingsOpen = false
+            weColorPickerKey = ""
+            clearMultiSelect()
+
+            const targetY = snap.tab !== "styles" ? Math.max(0, snap.scrollY || 0) : 0
+            pendingRestoreScrollY = targetY
+            restoringScroll = true
+
+            let needWhFetch = false
+            let needWsFetch = false
+
+            if (snap.tab === "we") {
+                wallpapers.weSubTab = snap.weSubTab || "installed"
+                if (wallpapers.weSubTab === "workshop") {
+                    wallpapers.weWsAuthorId = snap.weWsAuthorId || ""
+                    wallpapers.weWsAuthorName = snap.weWsAuthorName || ""
+                    wallpapers.weWsSort = snap.weWsSort || "trend"
+                    wallpapers.weWsTrendDays = snap.weWsTrendDays || 7
+                    wallpapers.weWsQuery = snap.weWsQuery || ""
+                    wallpapers.weWsType = snap.weWsType || ""
+                    wallpapers.weWsResolution = snap.weWsResolution || ""
+                    wallpapers.weWsGenre = snap.weWsGenre || ""
+                    wallpapers.weWsRating = snap.weWsRating || "everyone"
+                    wallpapers.weWsApprovedOnly = !!snap.weWsApprovedOnly
+                    wallpapers.weWsAudioOnly = !!snap.weWsAudioOnly
+                    wallpapers.weWsCustomizableOnly = !!snap.weWsCustomizableOnly
+                    const targetSig = wallpapers.weWsQuerySig()
+                    if (wallpapers.weWsLoadedSig === targetSig && wallpapers.weWsItems.length > 0) {
+                        wallpapers.weWsReqId++
+                        wallpapers.weWsLoading = false
+                        wallpapers.weWsError = ""
+                    } else if (snap.wsCache && snap.wsCache.sig === targetSig && snap.wsCache.items && snap.wsCache.items.length > 0) {
+                        wallpapers.weWsReqId++
+                        wallpapers.weWsLoading = false
+                        wallpapers.weWsError = ""
+                        wallpapers.weWsItems = snap.wsCache.items.slice()
+                        wallpapers.weWsPage = snap.wsCache.page || 1
+                        wallpapers.weWsHasMore = !!snap.wsCache.hasMore
+                        wallpapers.weWsTotal = snap.wsCache.total || snap.wsCache.items.length
+                        wallpapers.weWsLoadedSig = targetSig
+                    } else {
+                        needWsFetch = true
+                    }
+                } else {
+                    weTypeFilter = snap.weTypeFilter || "all"
+                    weSearch = snap.weSearch || ""
+                }
+            } else if (snap.tab === "wallhaven") {
+                const whChanged = wallpapers.whSorting !== snap.whSorting
+                    || wallpapers.whOrder !== snap.whOrder
+                    || wallpapers.whTopRange !== snap.whTopRange
+                    || wallpapers.whCategories !== snap.whCategories
+                    || wallpapers.whPurity !== snap.whPurity
+                    || wallpapers.whAtleast !== snap.whAtleast
+                    || wallpapers.whExactRes !== !!snap.whExactRes
+                    || wallpapers.whRatios !== snap.whRatios
+                    || wallpapers.whColor !== snap.whColor
+                    || wallpapers.whAiFilter !== !!snap.whAiFilter
+                wallpapers.whSorting = snap.whSorting || "favorites"
+                wallpapers.whOrder = snap.whOrder || "desc"
+                wallpapers.whTopRange = snap.whTopRange || "1M"
+                wallpapers.whCategories = snap.whCategories || "110"
+                wallpapers.whPurity = snap.whPurity || "100"
+                wallpapers.whAtleast = snap.whAtleast || ""
+                wallpapers.whExactRes = !!snap.whExactRes
+                wallpapers.whRatios = snap.whRatios || ""
+                wallpapers.whColor = snap.whColor || ""
+                wallpapers.whAiFilter = !!snap.whAiFilter
+                wallpapers.whQuery = snap.whQuery || ""
+                if (whChanged)
+                    wallpapers.saveWallhavenConfig()
+                const targetSig = wallpapers.whQuerySig()
+                if (wallpapers.whLoadedSig === targetSig && wallpapers.whItems.length > 0) {
+                    wallpapers.whRequestId++
+                    wallpapers.whLoading = false
+                    wallpapers.whError = ""
+                } else if (snap.whCache && snap.whCache.sig === targetSig && snap.whCache.items && snap.whCache.items.length > 0) {
+                    wallpapers.whRequestId++
+                    wallpapers.whLoading = false
+                    wallpapers.whError = ""
+                    wallpapers.whItems = snap.whCache.items.slice()
+                    wallpapers.whPage = snap.whCache.page || 1
+                    wallpapers.whLastPage = snap.whCache.lastPage || 1
+                    wallpapers.whTotal = snap.whCache.total || snap.whCache.items.length
+                    wallpapers.whSeed = snap.whCache.seed || ""
+                    wallpapers.whLoadedSig = targetSig
+                } else {
+                    needWhFetch = true
+                }
+            } else if (snap.tab === "gallery") {
+                galleryFilter = snap.galleryFilter || "__all__"
+                gallerySearch = snap.gallerySearch || ""
+                wallpapers.sortMode = snap.sortMode || "default"
+            } else if (snap.tab === "favorites") {
+                favSourceFilter = snap.favSourceFilter || "all"
+                favSearch = snap.favSearch || ""
+            } else if (snap.tab === "hidden") {
+                hiddenSourceFilter = snap.hiddenSourceFilter || "all"
+                hiddenSearch = snap.hiddenSearch || ""
+            }
+
+            activeTab = snap.tab
+            wallpapers.lastTab = snap.tab
+            if (snap.tab !== "styles")
+                prevBrowseTab = snap.tab
+
+            if (snap.tab === "wallhaven")
+                searchInput.text = wallpapers.whQuery
+            else if (snap.tab === "gallery")
+                searchInput.text = gallerySearch
+            else if (snap.tab === "we")
+                searchInput.text = wallpapers.weSubTab === "workshop" ? wallpapers.weWsQuery : weSearch
+            else if (snap.tab === "favorites")
+                searchInput.text = favSearch
+            else if (snap.tab === "hidden")
+                searchInput.text = hiddenSearch
+
+            const newKey = wallpapers.tabStateKey(activeTab, wallpapers.weSubTab, hiddenSourceFilter)
+            lastTabKey = newKey
+            if (newKey !== "" && newKey !== "styles") {
+                wallpapers.tabScrollY[newKey] = targetY
+                wallpapers.tabSelectedId[newKey] = snap.selectedId || ""
+            }
+
+            selectedId = snap.selectedId || ""
+            userSelected = selectedId !== "" || targetY > 0
+
+            syncGridModel(true)
+            if (activeTab !== "styles")
+                scheduleScrollRestore(targetY)
+            else {
+                pendingRestoreScrollY = -1
+                restoringScroll = false
+            }
+
+            if (needWhFetch)
+                wallpapers.fetchWallhaven(1, false)
+            else if (needWsFetch)
+                wallpapers.fetchWeWorkshop(1, false)
+            else if (snap.tab === "gallery")
+                library.refresh()
+
+            navRestoring = false
+            navRev++
+        }
+
+        function pulseNavButton(dir: string) {
+            navPulseDir = dir
+            navPulseTimer.restart()
+        }
+
+        function navigateBack() {
+            if (fullScreenPreview) {
+                fullScreenPreview = false
+                pulseNavButton("back")
+                return
+            }
+            if (navCommitTimer.running)
+                commitNavSnapshot()
+            if (navIndex <= 0 || navHistory.length === 0)
+                return
+            navIndex = navIndex - 1
+            pulseNavButton("back")
+            applyNavSnapshot(navHistory[navIndex])
+        }
+
+        function navigateForward() {
+            if (fullScreenPreview)
+                return
+            if (navCommitTimer.running)
+                commitNavSnapshot()
+            if (navIndex < 0 || navIndex >= navHistory.length - 1)
+                return
+            navIndex = navIndex + 1
+            pulseNavButton("forward")
+            applyNavSnapshot(navHistory[navIndex])
+        }
+
         function dismiss() {
             if (closing || !visible)
                 return
+            if (navCommitTimer.running)
+                commitNavSnapshot()
             saveTabState(lastTabKey)
             closing = true
             openDropdown = ""
+            closeContextMenu()
             fullScreenPreview = false
             clearMultiSelect()
             outsideClickTimer.stop()
@@ -4524,6 +6104,22 @@ Item {
         }
 
         Timer {
+            id: navCommitTimer
+
+            interval: 1
+            repeat: false
+            onTriggered: window.commitNavSnapshot()
+        }
+
+        Timer {
+            id: navPulseTimer
+
+            interval: 180
+            repeat: false
+            onTriggered: window.navPulseDir = ""
+        }
+
+        Timer {
             id: outsideClickTimer
 
             interval: 120
@@ -4540,11 +6136,19 @@ Item {
                     return
                 const d = outsideClickProc.data
                 if (d && d.outside) {
-                    if (!window.menu && !window.pickingFolder) {
+                    if (window.menu) {
+                        // Any outside click dismisses the context menu first
+                        // (previously swallowed here, leaving it stuck open
+                        // because the popup never loses activation)
+                        window.closeContextMenu()
+                        outsideClickTimer.restart()
+                        return
+                    }
+                    if (!window.pickingFolder) {
                         window.dismiss()
                         return
                     }
-                    // Menu or native FolderDialog was active; keep watching
+                    // Native FolderDialog was active; keep watching
                     outsideClickTimer.restart()
                     return
                 }
@@ -4643,7 +6247,7 @@ Item {
             openedAt = Date.now()
             visible = true
             requestActivate()
-            lastTabKey = wallpapers.tabStateKey(activeTab, wallpapers.weSubTab)
+            lastTabKey = wallpapers.tabStateKey(activeTab, wallpapers.weSubTab, hiddenSourceFilter)
             const hadSaved = activeTab !== "styles" ? restoreTabSelection(lastTabKey) : false
             syncGridModel(true)
             if (activeTab === "wallhaven") {
@@ -4670,6 +6274,9 @@ Item {
             if (selectedWeAuthor !== null && selectedWeAuthor.authorCount < 0
                 && (selectedWeAuthor.authorSteamId !== "" || selectedWeAuthor.wsId !== ""))
                 weAuthorTimer.restart()
+            navHistory = [captureNavState()]
+            navIndex = 0
+            navRev++
             keyScope.forceActiveFocus()
             outsideClickTimer.start()
         }
@@ -4698,6 +6305,8 @@ Item {
         Component.onDestruction: {
             saveTabState(lastTabKey)
             scrollRestoreTimer.stop()
+            navCommitTimer.stop()
+            navPulseTimer.stop()
             outsideClickTimer.stop()
             menu?.destroy()
         }
@@ -4724,12 +6333,18 @@ Item {
                     window.syncSelectionToCurrent()
             }
             function onSortModeChanged() {
-                if (window.shown && window.activeTab === "gallery")
+                if (!window.navRestoring && window.shown && window.activeTab === "gallery")
                     window.resetCurrentTabScroll()
             }
             function onResetTabScrollRequested(tabKey) {
                 if (window.lastTabKey === tabKey)
                     window.resetCurrentTabScroll()
+            }
+            function onWhQueryLoaded(sig) {
+                window.stampCurrentNavCache("wh", sig)
+            }
+            function onWeWsQueryLoaded(sig) {
+                window.stampCurrentNavCache("ws", sig)
             }
         }
 
@@ -4787,8 +6402,19 @@ Item {
                 anchors.fill: parent
                 focus: true
 
+                // Bottom click catcher: any press on non-clickable surface
+                // (empty grid space, gaps, labels) dismisses an open menu;
+                // interactive items above consume their own presses first
+                MouseArea {
+                    anchors.fill: parent
+                    acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
+                    onPressed: window.closeContextMenu()
+                }
+
                 Keys.onEscapePressed: {
-                    if (window.fullScreenPreview) {
+                    if (window.menu) {
+                        window.closeContextMenu()
+                    } else if (window.fullScreenPreview) {
                         window.fullScreenPreview = false
                     } else if (window.openDropdown !== "") {
                         window.openDropdown = ""
@@ -4832,6 +6458,16 @@ Item {
                         window.applyItem(window.selectedItem, -1)
                 }
                 Keys.onPressed: event => {
+                    if (event.key === Qt.Key_Back || ((event.modifiers & Qt.AltModifier) && event.key === Qt.Key_Left)) {
+                        window.navigateBack()
+                        event.accepted = true
+                        return
+                    }
+                    if (event.key === Qt.Key_Forward || ((event.modifiers & Qt.AltModifier) && event.key === Qt.Key_Right)) {
+                        window.navigateForward()
+                        event.accepted = true
+                        return
+                    }
                     if (window.activeTab === "styles")
                         return
                     if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_F) {
@@ -4852,6 +6488,8 @@ Item {
                         return
                     }
                     if (event.key === Qt.Key_Space && window.selectedItem) {
+                        if (window.closeContextMenu())
+                            return
                         window.fullScreenPreview = !window.fullScreenPreview
                         event.accepted = true
                         return
@@ -4920,294 +6558,344 @@ Item {
 
                         RowLayout {
                             anchors.fill: parent
-                            anchors.leftMargin: 16
-                            anchors.rightMargin: 14
-                            spacing: 12
+                            spacing: 0
 
-                            Text {
-                                text: qsTr("Wallpapers")
-                                color: wallpapers.settings.textColor
-                                font: wallpapers.settings.popupTitleFont
+                            // Left header group (above Hero Preview): Title + Main Navigation Tabs
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                Layout.leftMargin: 16
+                                Layout.rightMargin: 12
+                                spacing: 12
+
+                                Text {
+                                    text: qsTr("Wallpapers")
+                                    color: wallpapers.settings.textColor
+                                    font: wallpapers.settings.popupTitleFont
+                                }
+
+                                // Main Navigation Tabs: Wallpaper Engine | Wallhaven | Gallery | Favorites (Hidden eye+count pill sits in the header, left of Settings)
+                                Rectangle {
+                                    Layout.preferredHeight: 32
+                                    Layout.preferredWidth: mainTabRow.implicitWidth + 6
+                                    radius: 9
+                                    color: wallpapers.dark ? Qt.alpha("#000000", 0.28) : Qt.alpha("#000000", 0.05)
+                                    border.width: 1
+                                    border.color: wallpapers.settings.cardBorderColor
+
+                                    Row {
+                                        id: mainTabRow
+
+                                        anchors.centerIn: parent
+                                        spacing: 2
+
+                                        Repeater {
+                                            model: [
+                                                { id: "we", label: qsTr("Wallpaper Engine"), icon: "" },
+                                                { id: "wallhaven", label: qsTr("Wallhaven"), icon: "" },
+                                                { id: "gallery", label: qsTr("Gallery"), icon: "" },
+                                                { id: "favorites", label: qsTr("Favorites"), icon: "star" }
+                                            ]
+
+                                            delegate: Rectangle {
+                                                id: mTab
+
+                                                required property var modelData
+                                                readonly property bool selected: window.activeTab === modelData.id
+                                                readonly property int badgeCount: modelData.id === "favorites" ? window.allFavoriteItems.length : 0
+
+                                                height: 26
+                                                width: mTabRow.implicitWidth + 18
+                                                radius: 7
+                                                color: selected ? wallpapers.settings.selectedColor
+                                                    : mTabHover.containsMouse ? wallpapers.settings.hoverColor : "transparent"
+
+                                                Behavior on color {
+                                                    ColorAnimation { duration: 120; easing.type: Easing.OutCubic }
+                                                }
+
+                                                Row {
+                                                    id: mTabRow
+
+                                                    anchors.centerIn: parent
+                                                    spacing: 5
+
+                                                    Text {
+                                                        visible: mTab.modelData.icon !== ""
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        text: mTab.modelData.icon === "star" ? wallpapers.theme.icons.star : wallpapers.theme.icons.live
+                                                        color: mTab.modelData.icon === "star" ? wallpapers.settings.favoriteColor
+                                                            : wallpapers.weActive ? wallpapers.settings.accentColor : wallpapers.settings.secondaryTextColor
+                                                        font.family: wallpapers.theme.iconFillFontFamily
+                                                        font.pixelSize: 11 + wallpapers.theme.iconSizeAdjust
+                                                    }
+
+                                                    Text {
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        text: mTab.modelData.label
+                                                        color: mTab.selected ? wallpapers.settings.textColor
+                                                            : mTabHover.containsMouse ? wallpapers.settings.textColor : wallpapers.settings.secondaryTextColor
+                                                        font.family: wallpapers.settings.popupSmallFont.family
+                                                        font.pixelSize: 12
+                                                        font.weight: mTab.selected ? 700 : 600
+                                                        font.variableAxes: wallpapers.settings.popupSmallFont.variableAxes
+                                                    }
+
+                                                    Text {
+                                                        visible: mTab.badgeCount > 0
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        text: `${mTab.badgeCount}`
+                                                        color: wallpapers.settings.tertiaryTextColor
+                                                        font: wallpapers.settings.popupMicroFont
+                                                    }
+                                                }
+
+                                                MouseArea {
+                                                    id: mTabHover
+
+                                                    anchors.fill: parent
+                                                    hoverEnabled: true
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: {
+                                                        window.activeTab = mTab.modelData.id
+                                                        keyScope.forceActiveFocus()
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Item { Layout.fillWidth: true }
                             }
 
-                            // Main Navigation Tabs: Wallpaper Engine | Wallhaven | Gallery | Hidden | Favorites
-                            Rectangle {
-                                Layout.preferredHeight: 32
-                                Layout.preferredWidth: mainTabRow.implicitWidth + 6
-                                radius: 9
-                                color: wallpapers.dark ? Qt.alpha("#000000", 0.28) : Qt.alpha("#000000", 0.05)
-                                border.width: 1
-                                border.color: wallpapers.settings.cardBorderColor
+                            // Right header group (aligned pixel-for-pixel with rightCol): Search + Select + Settings
+                            Item {
+                                Layout.preferredWidth: Math.max(580, Math.min(920, Math.round(surface.width * 0.43)))
+                                Layout.fillHeight: true
 
-                                Row {
-                                    id: mainTabRow
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 12
+                                    anchors.rightMargin: 14
+                                    spacing: 10
 
-                                    anchors.centerIn: parent
-                                    spacing: 2
+                                Item { Layout.fillWidth: true }
 
-                                    Repeater {
-                                        model: [
-                                            { id: "we", label: qsTr("Wallpaper Engine"), icon: "" },
-                                            { id: "wallhaven", label: qsTr("Wallhaven"), icon: "" },
-                                            { id: "gallery", label: qsTr("Gallery"), icon: "" },
-                                            { id: "hidden", label: qsTr("Hidden"), icon: "" },
-                                            { id: "favorites", label: qsTr("Favorites"), icon: "star" }
-                                        ]
+                                // Search input aligned above the right browser column
+                                Rectangle {
+                                    Layout.preferredWidth: Math.max(260, Math.min(440, Math.round(surface.width * 0.31)))
+                                    Layout.preferredHeight: 32
+                                    radius: 8
+                                    visible: window.activeTab !== "styles"
+                                    color: wallpapers.dark ? Qt.alpha("#000000", 0.28) : Qt.alpha("#000000", 0.05)
+                                    border.width: 1
+                                    border.color: searchInput.activeFocus
+                                        ? Qt.alpha(wallpapers.settings.accentColor, 0.7)
+                                        : wallpapers.settings.cardBorderColor
 
-                                        delegate: Rectangle {
-                                            id: mTab
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 10
+                                        anchors.rightMargin: 8
+                                        spacing: 6
 
-                                            required property var modelData
-                                            readonly property bool selected: window.activeTab === modelData.id
-                                            readonly property int badgeCount: modelData.id === "hidden" ? wallpapers.hiddenItems.length
-                                                : modelData.id === "favorites" ? window.allFavoriteItems.length : 0
+                                        Text {
+                                            text: wallpapers.theme.icons.search
+                                            color: searchInput.activeFocus ? wallpapers.settings.accentColor : wallpapers.settings.tertiaryTextColor
+                                            font.family: wallpapers.theme.iconFontFamily
+                                            font.pixelSize: 13 + wallpapers.theme.iconSizeAdjust
+                                        }
 
-                                            height: 26
-                                            width: mTabRow.implicitWidth + 18
-                                            radius: 7
-                                            color: selected ? wallpapers.settings.selectedColor
-                                                : mTabHover.containsMouse ? wallpapers.settings.hoverColor : "transparent"
+                                        TextInput {
+                                            id: searchInput
 
-                                            Behavior on color {
-                                                ColorAnimation { duration: 120; easing.type: Easing.OutCubic }
-                                            }
-
-                                            Row {
-                                                id: mTabRow
-
-                                                anchors.centerIn: parent
-                                                spacing: 5
-
-                                                Text {
-                                                    visible: mTab.modelData.icon !== ""
-                                                    anchors.verticalCenter: parent.verticalCenter
-                                                    text: mTab.modelData.icon === "star" ? wallpapers.theme.icons.star : wallpapers.theme.icons.live
-                                                    color: mTab.modelData.icon === "star" ? wallpapers.settings.favoriteColor
-                                                        : wallpapers.weActive ? wallpapers.settings.accentColor : wallpapers.settings.secondaryTextColor
-                                                    font.family: wallpapers.theme.iconFillFontFamily
-                                                    font.pixelSize: 11 + wallpapers.theme.iconSizeAdjust
-                                                }
-
-                                                Text {
-                                                    anchors.verticalCenter: parent.verticalCenter
-                                                    text: mTab.modelData.label
-                                                    color: mTab.selected ? wallpapers.settings.textColor
-                                                        : mTabHover.containsMouse ? wallpapers.settings.textColor : wallpapers.settings.secondaryTextColor
-                                                    font.family: wallpapers.settings.popupSmallFont.family
-                                                    font.pixelSize: 12
-                                                    font.weight: mTab.selected ? 700 : 600
-                                                    font.variableAxes: wallpapers.settings.popupSmallFont.variableAxes
-                                                }
-
-                                                Text {
-                                                    visible: mTab.badgeCount > 0
-                                                    anchors.verticalCenter: parent.verticalCenter
-                                                    text: `${mTab.badgeCount}`
-                                                    color: wallpapers.settings.tertiaryTextColor
-                                                    font: wallpapers.settings.popupMicroFont
+                                            Layout.fillWidth: true
+                                            color: wallpapers.settings.textColor
+                                            selectionColor: Qt.alpha(wallpapers.settings.accentColor, 0.35)
+                                            selectedTextColor: wallpapers.settings.textColor
+                                            font: wallpapers.settings.popupSmallFont
+                                            clip: true
+                                            selectByMouse: true
+                                            onActiveFocusChanged: if (activeFocus)
+                                                window.closeContextMenu()
+                                            onTextEdited: {
+                                                if (window.activeTab === "wallhaven") {
+                                                    whSearchDebounce.restart()
+                                                } else if (window.activeTab === "gallery") {
+                                                    window.gallerySearch = text
+                                                } else if (window.activeTab === "we") {
+                                                    if (wallpapers.weSubTab === "workshop") {
+                                                        if (wallpapers.weWsAuthorId !== "")
+                                                            wallpapers.weWsQuery = text
+                                                        else
+                                                            weWsSearchDebounce.restart()
+                                                    } else {
+                                                        window.weSearch = text
+                                                    }
+                                                } else if (window.activeTab === "favorites") {
+                                                    window.favSearch = text
+                                                } else if (window.activeTab === "hidden") {
+                                                    window.hiddenSearch = text
                                                 }
                                             }
+                                            Keys.onReturnPressed: {
+                                                if (window.activeTab === "wallhaven") {
+                                                    whSearchDebounce.stop()
+                                                    wallpapers.whQuery = text.trim()
+                                                    window.selectedId = ""
+                                                    wallpapers.fetchWallhaven(1, false)
+                                                } else if (window.activeTab === "we" && wallpapers.weSubTab === "workshop") {
+                                                    weWsSearchDebounce.stop()
+                                                    wallpapers.weWsQuery = text.trim()
+                                                    if (wallpapers.weWsAuthorId === "" || /steamcommunity\.com\/profiles\/\d{17}/i.test(text)) {
+                                                        window.selectedId = ""
+                                                        wallpapers.fetchWeWorkshop(1, false)
+                                                    }
+                                                }
+                                                keyScope.forceActiveFocus()
+                                            }
+                                            Keys.onPressed: event => {
+                                                if (event.key === Qt.Key_Back || ((event.modifiers & Qt.AltModifier) && event.key === Qt.Key_Left)) {
+                                                    window.navigateBack()
+                                                    keyScope.forceActiveFocus()
+                                                    event.accepted = true
+                                                    return
+                                                }
+                                                if (event.key === Qt.Key_Forward || ((event.modifiers & Qt.AltModifier) && event.key === Qt.Key_Right)) {
+                                                    window.navigateForward()
+                                                    keyScope.forceActiveFocus()
+                                                    event.accepted = true
+                                                    return
+                                                }
+                                            }
+                                            Keys.onEscapePressed: {
+                                                if (text !== "") {
+                                                    text = ""
+                                                    if (window.activeTab === "wallhaven") {
+                                                        wallpapers.whQuery = ""
+                                                        wallpapers.fetchWallhaven(1, false)
+                                                    } else if (window.activeTab === "gallery") {
+                                                        window.gallerySearch = ""
+                                                    } else if (window.activeTab === "we") {
+                                                        if (wallpapers.weSubTab === "workshop") {
+                                                            wallpapers.weWsQuery = ""
+                                                            if (wallpapers.weWsAuthorId === "")
+                                                                wallpapers.fetchWeWorkshop(1, false)
+                                                        } else {
+                                                            window.weSearch = ""
+                                                        }
+                                                    } else if (window.activeTab === "favorites") {
+                                                        window.favSearch = ""
+                                                    } else if (window.activeTab === "hidden") {
+                                                        window.hiddenSearch = ""
+                                                    }
+                                                }
+                                                keyScope.forceActiveFocus()
+                                            }
+
+                                            Text {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                visible: searchInput.text === ""
+                                                text: window.activeTab === "wallhaven" ? qsTr("Search wallhaven")
+                                                    : window.activeTab === "gallery" ? qsTr("Search local folders…")
+                                                    : window.activeTab === "we"
+                                                        ? (wallpapers.weSubTab === "workshop"
+                                                            ? (wallpapers.weWsAuthorId !== ""
+                                                                ? qsTr("Filter %1's wallpapers…").arg(wallpapers.weWsAuthorName || qsTr("author"))
+                                                                : qsTr("Search Steam Workshop or paste ID / profile URL…"))
+                                                            : qsTr("Search installed Wallpaper Engine…"))
+                                                    : window.activeTab === "favorites" ? qsTr("Search all favorites…")
+                                                    : qsTr("Search hidden…")
+                                                color: wallpapers.settings.tertiaryTextColor
+                                                font: wallpapers.settings.popupSmallFont
+                                            }
+                                        }
+
+                                        Text {
+                                            visible: searchInput.text !== ""
+                                            text: wallpapers.theme.icons.close
+                                            color: clearSearchHover.containsMouse ? wallpapers.settings.textColor : wallpapers.settings.tertiaryTextColor
+                                            font.family: wallpapers.theme.iconFontFamily
+                                            font.pixelSize: 12 + wallpapers.theme.iconSizeAdjust
 
                                             MouseArea {
-                                                id: mTabHover
+                                                id: clearSearchHover
 
                                                 anchors.fill: parent
+                                                anchors.margins: -4
                                                 hoverEnabled: true
                                                 cursorShape: Qt.PointingHandCursor
                                                 onClicked: {
-                                                    window.activeTab = mTab.modelData.id
+                                                    searchInput.text = ""
+                                                    if (window.activeTab === "wallhaven") {
+                                                        wallpapers.whQuery = ""
+                                                        wallpapers.fetchWallhaven(1, false)
+                                                    } else if (window.activeTab === "gallery") {
+                                                        window.gallerySearch = ""
+                                                    } else if (window.activeTab === "we") {
+                                                        if (wallpapers.weSubTab === "workshop") {
+                                                            wallpapers.weWsQuery = ""
+                                                            if (wallpapers.weWsAuthorId === "")
+                                                                wallpapers.fetchWeWorkshop(1, false)
+                                                        } else {
+                                                            window.weSearch = ""
+                                                        }
+                                                    } else if (window.activeTab === "favorites") {
+                                                        window.favSearch = ""
+                                                    } else if (window.activeTab === "hidden") {
+                                                        window.hiddenSearch = ""
+                                                    }
                                                     keyScope.forceActiveFocus()
                                                 }
                                             }
                                         }
                                     }
                                 }
-                            }
 
-                            Item { Layout.fillWidth: true }
-
-                            // Search input aligned above the right browser column
-                            Rectangle {
-                                Layout.preferredWidth: Math.max(260, Math.min(440, Math.round(surface.width * 0.31)))
-                                Layout.preferredHeight: 32
-                                radius: 8
-                                visible: window.activeTab !== "styles"
-                                color: wallpapers.dark ? Qt.alpha("#000000", 0.28) : Qt.alpha("#000000", 0.05)
-                                border.width: 1
-                                border.color: searchInput.activeFocus
-                                    ? Qt.alpha(wallpapers.settings.accentColor, 0.7)
-                                    : wallpapers.settings.cardBorderColor
-
-                                RowLayout {
-                                    anchors.fill: parent
-                                    anchors.leftMargin: 10
-                                    anchors.rightMargin: 8
-                                    spacing: 6
-
-                                    Text {
-                                        text: wallpapers.theme.icons.search
-                                        color: searchInput.activeFocus ? wallpapers.settings.accentColor : wallpapers.settings.tertiaryTextColor
-                                        font.family: wallpapers.theme.iconFontFamily
-                                        font.pixelSize: 13 + wallpapers.theme.iconSizeAdjust
-                                    }
-
-                                    TextInput {
-                                        id: searchInput
-
-                                        Layout.fillWidth: true
-                                        color: wallpapers.settings.textColor
-                                        selectionColor: Qt.alpha(wallpapers.settings.accentColor, 0.35)
-                                        selectedTextColor: wallpapers.settings.textColor
-                                        font: wallpapers.settings.popupSmallFont
-                                        clip: true
-                                        selectByMouse: true
-                                        onTextEdited: {
-                                            if (window.activeTab === "wallhaven") {
-                                                whSearchDebounce.restart()
-                                            } else if (window.activeTab === "gallery") {
-                                                window.gallerySearch = text
-                                            } else if (window.activeTab === "we") {
-                                                if (wallpapers.weSubTab === "workshop") {
-                                                    if (wallpapers.weWsAuthorId !== "")
-                                                        wallpapers.weWsQuery = text
-                                                    else
-                                                        weWsSearchDebounce.restart()
-                                                } else {
-                                                    window.weSearch = text
-                                                }
-                                            } else if (window.activeTab === "favorites") {
-                                                window.favSearch = text
-                                            } else if (window.activeTab === "hidden") {
-                                                window.hiddenSearch = text
-                                            }
-                                        }
-                                        Keys.onReturnPressed: {
-                                            if (window.activeTab === "wallhaven") {
-                                                whSearchDebounce.stop()
-                                                wallpapers.whQuery = text.trim()
-                                                window.selectedId = ""
-                                                wallpapers.fetchWallhaven(1, false)
-                                            } else if (window.activeTab === "we" && wallpapers.weSubTab === "workshop") {
-                                                weWsSearchDebounce.stop()
-                                                wallpapers.weWsQuery = text.trim()
-                                                if (wallpapers.weWsAuthorId === "" || /steamcommunity\.com\/profiles\/\d{17}/i.test(text)) {
-                                                    window.selectedId = ""
-                                                    wallpapers.fetchWeWorkshop(1, false)
-                                                }
-                                            }
-                                            keyScope.forceActiveFocus()
-                                        }
-                                        Keys.onEscapePressed: {
-                                            if (text !== "") {
-                                                text = ""
-                                                if (window.activeTab === "wallhaven") {
-                                                    wallpapers.whQuery = ""
-                                                    wallpapers.fetchWallhaven(1, false)
-                                                } else if (window.activeTab === "gallery") {
-                                                    window.gallerySearch = ""
-                                                } else if (window.activeTab === "we") {
-                                                    if (wallpapers.weSubTab === "workshop") {
-                                                        wallpapers.weWsQuery = ""
-                                                        if (wallpapers.weWsAuthorId === "")
-                                                            wallpapers.fetchWeWorkshop(1, false)
-                                                    } else {
-                                                        window.weSearch = ""
-                                                    }
-                                                } else if (window.activeTab === "favorites") {
-                                                    window.favSearch = ""
-                                                } else if (window.activeTab === "hidden") {
-                                                    window.hiddenSearch = ""
-                                                }
-                                            }
-                                            keyScope.forceActiveFocus()
-                                        }
-
-                                        Text {
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            visible: searchInput.text === ""
-                                            text: window.activeTab === "wallhaven" ? qsTr("Search wallhaven")
-                                                : window.activeTab === "gallery" ? qsTr("Search local folders…")
-                                                : window.activeTab === "we"
-                                                    ? (wallpapers.weSubTab === "workshop"
-                                                        ? (wallpapers.weWsAuthorId !== ""
-                                                            ? qsTr("Filter %1's wallpapers…").arg(wallpapers.weWsAuthorName || qsTr("author"))
-                                                            : qsTr("Search Steam Workshop or paste ID / profile URL…"))
-                                                        : qsTr("Search installed Wallpaper Engine…"))
-                                                : window.activeTab === "favorites" ? qsTr("Search all favorites…")
-                                                : qsTr("Search hidden…")
-                                            color: wallpapers.settings.tertiaryTextColor
-                                            font: wallpapers.settings.popupSmallFont
-                                        }
-                                    }
-
-                                    Text {
-                                        visible: searchInput.text !== ""
-                                        text: wallpapers.theme.icons.close
-                                        color: clearSearchHover.containsMouse ? wallpapers.settings.textColor : wallpapers.settings.tertiaryTextColor
-                                        font.family: wallpapers.theme.iconFontFamily
-                                        font.pixelSize: 12 + wallpapers.theme.iconSizeAdjust
-
-                                        MouseArea {
-                                            id: clearSearchHover
-
-                                            anchors.fill: parent
-                                            anchors.margins: -4
-                                            hoverEnabled: true
-                                            cursorShape: Qt.PointingHandCursor
-                                            onClicked: {
-                                                searchInput.text = ""
-                                                if (window.activeTab === "wallhaven") {
-                                                    wallpapers.whQuery = ""
-                                                    wallpapers.fetchWallhaven(1, false)
-                                                } else if (window.activeTab === "gallery") {
-                                                    window.gallerySearch = ""
-                                                } else if (window.activeTab === "we") {
-                                                    if (wallpapers.weSubTab === "workshop") {
-                                                        wallpapers.weWsQuery = ""
-                                                        if (wallpapers.weWsAuthorId === "")
-                                                            wallpapers.fetchWeWorkshop(1, false)
-                                                    } else {
-                                                        window.weSearch = ""
-                                                    }
-                                                } else if (window.activeTab === "favorites") {
-                                                    window.favSearch = ""
-                                                } else if (window.activeTab === "hidden") {
-                                                    window.hiddenSearch = ""
-                                                }
-                                                keyScope.forceActiveFocus()
-                                            }
-                                        }
+                                // Select + Hidden sit left of the Settings gear icon
+                                ActionPill {
+                                    visible: window.activeTab !== "styles"
+                                    implicitHeight: 28
+                                    subtle: true
+                                    active: window.multiSelectMode || window.multiSelectedCount > 0
+                                    label: window.multiSelectedCount > 0
+                                        ? qsTr("%1 selected").arg(window.multiSelectedCount)
+                                        : qsTr("Select")
+                                    onTapped: {
+                                        window.openDropdown = ""
+                                        if (window.multiSelectMode || window.multiSelectedCount > 0)
+                                            window.clearMultiSelect()
+                                        else
+                                            window.multiSelectMode = true
+                                        keyScope.forceActiveFocus()
                                     }
                                 }
-                            }
 
-                            ActionPill {
-                                visible: window.activeTab !== "styles"
-                                implicitHeight: 28
-                                subtle: true
-                                active: window.multiSelectMode || window.multiSelectedCount > 0
-                                glyph: wallpapers.theme.icons.check
-                                label: window.multiSelectedCount > 0
-                                    ? qsTr("%1 selected").arg(window.multiSelectedCount)
-                                    : qsTr("Select")
-                                onTapped: {
-                                    window.openDropdown = ""
-                                    if (window.multiSelectMode || window.multiSelectedCount > 0)
-                                        window.clearMultiSelect()
-                                    else
-                                        window.multiSelectMode = true
-                                    keyScope.forceActiveFocus()
+                                ActionPill {
+                                    visible: window.activeTab !== "styles"
+                                    implicitHeight: 28
+                                    subtle: true
+                                    active: window.activeTab === "hidden"
+                                    glyph: wallpapers.theme.icons.eyeOff
+                                    label: wallpapers.hiddenItems.length > 0 ? qsTr("%1").arg(wallpapers.hiddenItems.length) : ""
+                                    onTapped: {
+                                        if (window.activeTab !== "hidden")
+                                            window.activeTab = "hidden"
+                                        keyScope.forceActiveFocus()
+                                    }
                                 }
-                            }
 
-                            ToolIconButton {
-                                glyph: wallpapers.theme.icons.settings
-                                active: window.activeTab === "styles"
-                                filledWhenActive: true
-                                tip: window.activeTab === "styles" ? qsTr("Back") : qsTr("Settings")
-                                onTapped: {
-                                    window.activeTab = window.activeTab === "styles" ? window.prevBrowseTab : "styles"
-                                    keyScope.forceActiveFocus()
+                                ToolIconButton {
+                                    glyph: wallpapers.theme.icons.settings
+                                    active: window.activeTab === "styles"
+                                    filledWhenActive: true
+                                    tip: window.activeTab === "styles" ? qsTr("Back") : qsTr("Settings")
+                                    onTapped: {
+                                        window.activeTab = window.activeTab === "styles" ? window.prevBrowseTab : "styles"
+                                        keyScope.forceActiveFocus()
+                                    }
+                                }
                                 }
                             }
                         }
@@ -5375,55 +7063,16 @@ Item {
 
                                             anchors.fill: parent
                                             hoverEnabled: true
+                                            acceptedButtons: Qt.LeftButton | Qt.RightButton
                                             enabled: window.selectedItem !== null
                                             cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-                                            onClicked: {
+                                            onClicked: mouse => {
+                                                if (window.closeContextMenu() || Date.now() - window.menuDismissedAt < 400)
+                                                    return
+                                                if (mouse.button === Qt.RightButton)
+                                                    return
                                                 window.openDropdown = ""
                                                 window.fullScreenPreview = true
-                                            }
-                                        }
-
-                                        // Top-left live / Wallpaper Engine / Workshop badge
-                                        Rectangle {
-                                            visible: window.selectedItem !== null && (window.selectedItem.kind === "we" || window.selectedItem.kind === "we_workshop")
-                                            anchors.left: parent.left
-                                            anchors.top: parent.top
-                                            anchors.margins: 10
-                                            height: 24
-                                            width: weHeroBadgeRow.implicitWidth + 16
-                                            radius: 12
-                                            color: Qt.alpha("#0B0D14", 0.72)
-                                            border.width: 1
-                                            border.color: Qt.alpha(wallpapers.settings.accentColor, 0.5)
-
-                                            Row {
-                                                id: weHeroBadgeRow
-
-                                                anchors.centerIn: parent
-                                                spacing: 5
-
-                                                Text {
-                                                    anchors.verticalCenter: parent.verticalCenter
-                                                    text: wallpapers.theme.icons.live
-                                                    color: wallpapers.settings.accentColor
-                                                    font.family: wallpapers.theme.iconFillFontFamily
-                                                    font.pixelSize: 12 + wallpapers.theme.iconSizeAdjust
-                                                }
-
-                                                Text {
-                                                    anchors.verticalCenter: parent.verticalCenter
-                                                    text: {
-                                                        if (!window.selectedItem) return ""
-                                                        const t = wallpapers.formatWeType(window.selectedItem.weType)
-                                                        if (window.selectedItem.kind === "we_workshop") {
-                                                            const res = window.selectedItem.resolution || ""
-                                                            return res !== "" ? `Steam Workshop · ${t} · ${res}` : `Steam Workshop · ${t}`
-                                                        }
-                                                        return `Wallpaper Engine · ${t}`
-                                                    }
-                                                    color: "#FFFFFF"
-                                                    font: wallpapers.settings.popupMicroFont
-                                                }
                                             }
                                         }
 
@@ -5544,6 +7193,8 @@ Item {
                                                     cursorShape: Qt.PointingHandCursor
                                                     onClicked: mouse => {
                                                         mouse.accepted = true
+                                                        if (window.closeContextMenu() || Date.now() - window.menuDismissedAt < 400)
+                                                            return
                                                         window.openDropdown = ""
                                                         window.fullScreenPreview = true
                                                     }
@@ -5645,6 +7296,7 @@ Item {
                                                         readonly property var auth: window.selectedWeAuthor
                                                         readonly property bool ready: auth !== null && auth.authorSteamId !== ""
                                                         readonly property bool browsingThis: ready && wallpapers.weWsAuthorId === auth.authorSteamId
+                                                        readonly property bool isFavAuth: ready && wallpapers.isFavoriteAuthor(auth.authorSteamId)
 
                                                         visible: auth !== null && (auth.authorSteamId !== "" || auth.wsId !== "")
                                                         Layout.preferredHeight: 22
@@ -5654,11 +7306,15 @@ Item {
                                                             ? Qt.alpha(wallpapers.settings.accentColor, 0.24)
                                                             : weAuthMouse.containsMouse
                                                                 ? Qt.alpha(wallpapers.settings.accentColor, 0.16)
-                                                                : wallpapers.settings.cardColor
+                                                                : isFavAuth
+                                                                    ? Qt.alpha(wallpapers.settings.favoriteColor, 0.10)
+                                                                    : wallpapers.settings.cardColor
                                                         border.width: 1
                                                         border.color: (browsingThis || weAuthMouse.containsMouse)
                                                             ? Qt.alpha(wallpapers.settings.accentColor, 0.55)
-                                                            : wallpapers.settings.cardBorderColor
+                                                            : isFavAuth
+                                                                ? Qt.alpha(wallpapers.settings.favoriteColor, 0.48)
+                                                                : wallpapers.settings.cardBorderColor
 
                                                         Behavior on color {
                                                             ColorAnimation { duration: 110 }
@@ -5675,7 +7331,9 @@ Item {
                                                                 text: wallpapers.theme.icons.profile
                                                                 color: (weAuthorPill.browsingThis || weAuthMouse.containsMouse)
                                                                     ? wallpapers.settings.accentColor
-                                                                    : wallpapers.settings.secondaryTextColor
+                                                                    : weAuthorPill.isFavAuth
+                                                                        ? wallpapers.settings.favoriteColor
+                                                                        : wallpapers.settings.secondaryTextColor
                                                                 font.family: wallpapers.theme.iconFontFamily
                                                                 font.pixelSize: 12 + wallpapers.theme.iconSizeAdjust
                                                             }
@@ -5692,7 +7350,7 @@ Item {
                                                                     if (cnt > 0) return wallpapers.formatNumber(cnt)
                                                                     return qsTr("Author…")
                                                                 }
-                                                                color: (weAuthorPill.browsingThis || weAuthMouse.containsMouse)
+                                                                color: (weAuthorPill.browsingThis || weAuthMouse.containsMouse || weAuthorPill.isFavAuth)
                                                                     ? wallpapers.settings.textColor
                                                                     : wallpapers.settings.secondaryTextColor
                                                                 font.family: wallpapers.settings.popupMicroFont.family
@@ -5727,6 +7385,70 @@ Item {
                                                             return a.authorCount > 0
                                                                 ? qsTr("Browse all by %1 (%2)").arg(nm).arg(wallpapers.formatNumber(a.authorCount))
                                                                 : qsTr("Browse all by %1").arg(nm)
+                                                        }
+                                                    }
+
+                                                    // Favorite Author quick star toggle right beside the author pill
+                                                    Rectangle {
+                                                        id: weAuthorFavBtn
+
+                                                        readonly property var auth: window.selectedWeAuthor
+                                                        readonly property bool isFav: auth !== null && auth.authorSteamId !== "" && wallpapers.isFavoriteAuthor(auth.authorSteamId)
+
+                                                        visible: weAuthorPill.visible
+                                                        Layout.preferredWidth: 22
+                                                        Layout.preferredHeight: 22
+                                                        radius: 11
+                                                        color: isFav
+                                                            ? Qt.alpha(wallpapers.settings.favoriteColor, 0.22)
+                                                            : weAuthFavMouse.containsMouse
+                                                                ? wallpapers.settings.hoverColor
+                                                                : wallpapers.settings.cardColor
+                                                        border.width: 1
+                                                        border.color: isFav
+                                                            ? Qt.alpha(wallpapers.settings.favoriteColor, 0.58)
+                                                            : weAuthFavMouse.containsMouse
+                                                                ? Qt.alpha(wallpapers.settings.favoriteColor, 0.40)
+                                                                : wallpapers.settings.cardBorderColor
+
+                                                        Behavior on color {
+                                                            ColorAnimation { duration: 110 }
+                                                        }
+
+                                                        Text {
+                                                            anchors.centerIn: parent
+                                                            text: wallpapers.theme.icons.star
+                                                            color: (weAuthorFavBtn.isFav || weAuthFavMouse.containsMouse)
+                                                                ? wallpapers.settings.favoriteColor
+                                                                : wallpapers.settings.tertiaryTextColor
+                                                            font.family: weAuthorFavBtn.isFav ? wallpapers.theme.iconFillFontFamily : wallpapers.theme.iconFontFamily
+                                                            font.pixelSize: 11 + wallpapers.theme.iconSizeAdjust
+                                                        }
+
+                                                        MouseArea {
+                                                            id: weAuthFavMouse
+
+                                                            anchors.fill: parent
+                                                            hoverEnabled: true
+                                                            cursorShape: Qt.PointingHandCursor
+                                                            onClicked: {
+                                                                const a = weAuthorFavBtn.auth
+                                                                if (!a) return
+                                                                if (a.authorSteamId !== "")
+                                                                    wallpapers.toggleFavoriteAuthor(a.authorSteamId, a.authorName || "", a.authorCount)
+                                                                else if (a.wsId !== "")
+                                                                    wallpapers.fetchWeAuthorAndFavorite(a.wsId)
+                                                            }
+                                                        }
+
+                                                        ToolTip.visible: weAuthFavMouse.containsMouse
+                                                        ToolTip.delay: 260
+                                                        ToolTip.text: {
+                                                            const a = weAuthorFavBtn.auth
+                                                            const nm = (a && a.authorName) ? a.authorName : qsTr("author")
+                                                            return weAuthorFavBtn.isFav
+                                                                ? qsTr("Remove %1 from Favorite Authors").arg(nm)
+                                                                : qsTr("Add %1 to Favorite Authors").arg(nm)
                                                         }
                                                     }
 
@@ -5812,6 +7534,62 @@ Item {
                                                             }
                                                         }
                                                     }
+
+                                                    // Favorite Uploader quick star toggle beside the @uploader link
+                                                    Rectangle {
+                                                        id: whUploaderFavBtn
+
+                                                        readonly property string uname: window.selectedWhDetail ? (window.selectedWhDetail.uploader || "") : ""
+                                                        readonly property bool isFav: uname !== "" && wallpapers.isFavoriteUploader(uname)
+
+                                                        visible: window.selectedItem !== null
+                                                            && window.selectedItem.kind === "wallhaven"
+                                                            && uname !== ""
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        width: 20
+                                                        height: 20
+                                                        radius: 10
+                                                        color: isFav
+                                                            ? Qt.alpha(wallpapers.settings.favoriteColor, 0.22)
+                                                            : whUploaderFavMouse.containsMouse
+                                                                ? wallpapers.settings.hoverColor
+                                                                : wallpapers.settings.cardColor
+                                                        border.width: 1
+                                                        border.color: isFav
+                                                            ? Qt.alpha(wallpapers.settings.favoriteColor, 0.58)
+                                                            : whUploaderFavMouse.containsMouse
+                                                                ? Qt.alpha(wallpapers.settings.favoriteColor, 0.40)
+                                                                : wallpapers.settings.cardBorderColor
+
+                                                        Behavior on color {
+                                                            ColorAnimation { duration: 110 }
+                                                        }
+
+                                                        Text {
+                                                            anchors.centerIn: parent
+                                                            text: wallpapers.theme.icons.star
+                                                            color: (whUploaderFavBtn.isFav || whUploaderFavMouse.containsMouse)
+                                                                ? wallpapers.settings.favoriteColor
+                                                                : wallpapers.settings.tertiaryTextColor
+                                                            font.family: whUploaderFavBtn.isFav ? wallpapers.theme.iconFillFontFamily : wallpapers.theme.iconFontFamily
+                                                            font.pixelSize: 10 + wallpapers.theme.iconSizeAdjust
+                                                        }
+
+                                                        MouseArea {
+                                                            id: whUploaderFavMouse
+
+                                                            anchors.fill: parent
+                                                            hoverEnabled: true
+                                                            cursorShape: Qt.PointingHandCursor
+                                                            onClicked: wallpapers.toggleFavoriteUploader(whUploaderFavBtn.uname, -1)
+                                                        }
+
+                                                        ToolTip.visible: whUploaderFavMouse.containsMouse
+                                                        ToolTip.delay: 260
+                                                        ToolTip.text: whUploaderFavBtn.isFav
+                                                            ? qsTr("Remove @%1 from Favorite Uploaders").arg(whUploaderFavBtn.uname)
+                                                            : qsTr("Add @%1 to Favorite Uploaders").arg(whUploaderFavBtn.uname)
+                                                    }
                                                 }
                                             }
 
@@ -5836,15 +7614,6 @@ Item {
                                                     glyph: wallpapers.theme.icons.folderOpen
                                                     tip: qsTr("Open folder in Explorer")
                                                     onTapped: if (window.selectedItem) wallpapers.openInExplorer(window.selectedItem.openDir)
-                                                }
-
-                                                // Hide button (moves item into Hidden blacklist without deleting files)
-                                                ToolIconButton {
-                                                    visible: window.activeTab !== "hidden" && window.selectedItem !== null
-                                                    btnSize: 32
-                                                    glyph: wallpapers.theme.icons.eyeOff
-                                                    tip: qsTr("Hide from browse lists (reversible in Hidden tab)")
-                                                    onTapped: if (window.selectedItem) wallpapers.hideItem(window.selectedItem)
                                                 }
 
                                                 // Wallpaper Engine (Installed or Installed Workshop): Live Settings toggle
@@ -6673,6 +8442,125 @@ Item {
                                         visible: window.activeTab === "wallhaven"
                                         spacing: 7
 
+                                        // Active "Browse all by @<uploader> (N)" banner
+                                        Rectangle {
+                                            visible: window.whBrowsingUploader !== ""
+                                            Layout.fillWidth: true
+                                            Layout.preferredHeight: 30
+                                            radius: 8
+                                            color: Qt.alpha(wallpapers.settings.accentColor, wallpapers.dark ? 0.16 : 0.12)
+                                            border.width: 1
+                                            border.color: Qt.alpha(wallpapers.settings.accentColor, 0.42)
+
+                                            RowLayout {
+                                                anchors.fill: parent
+                                                anchors.leftMargin: 10
+                                                anchors.rightMargin: 6
+                                                spacing: 7
+
+                                                Text {
+                                                    text: wallpapers.theme.icons.profile
+                                                    color: wallpapers.settings.accentColor
+                                                    font.family: wallpapers.theme.iconFontFamily
+                                                    font.pixelSize: 14 + wallpapers.theme.iconSizeAdjust
+                                                }
+
+                                                Text {
+                                                    Layout.fillWidth: true
+                                                    elide: Text.ElideRight
+                                                    text: {
+                                                        if (wallpapers.whLoading)
+                                                            return qsTr("Loading wallpapers by @%1…").arg(window.whBrowsingUploader)
+                                                        const stored = wallpapers.isFavoriteUploader(window.whBrowsingUploader) ? wallpapers.whUploaderCount(window.whBrowsingUploader) : -1
+                                                        const cnt = stored > 0 ? stored : wallpapers.whTotal
+                                                        return qsTr("Browse all by @%1 (%2)").arg(window.whBrowsingUploader).arg(wallpapers.formatNumber(cnt))
+                                                    }
+                                                    color: wallpapers.settings.textColor
+                                                    font.family: wallpapers.settings.popupSmallFont.family
+                                                    font.pixelSize: 12
+                                                    font.weight: 700
+                                                    font.variableAxes: wallpapers.settings.popupSmallFont.variableAxes
+                                                }
+
+                                                // Favorite / Unfavorite Uploader button inside active Uploader Banner
+                                                Rectangle {
+                                                    id: whBannerFavBtn
+
+                                                    readonly property bool isFav: window.whBrowsingUploader !== "" && wallpapers.isFavoriteUploader(window.whBrowsingUploader)
+
+                                                    Layout.preferredHeight: 22
+                                                    Layout.preferredWidth: whBannerFavRow.implicitWidth + 14
+                                                    radius: 6
+                                                    color: isFav
+                                                        ? Qt.alpha(wallpapers.settings.favoriteColor, 0.24)
+                                                        : whBannerFavMouse.containsMouse
+                                                            ? wallpapers.settings.hoverColor
+                                                            : Qt.alpha("#000000", wallpapers.dark ? 0.22 : 0.05)
+                                                    border.width: 1
+                                                    border.color: isFav
+                                                        ? Qt.alpha(wallpapers.settings.favoriteColor, 0.60)
+                                                        : wallpapers.settings.cardBorderColor
+
+                                                    Row {
+                                                        id: whBannerFavRow
+
+                                                        anchors.centerIn: parent
+                                                        spacing: 4
+
+                                                        Text {
+                                                            anchors.verticalCenter: parent.verticalCenter
+                                                            text: wallpapers.theme.icons.star
+                                                            color: (whBannerFavBtn.isFav || whBannerFavMouse.containsMouse)
+                                                                ? wallpapers.settings.favoriteColor
+                                                                : wallpapers.settings.secondaryTextColor
+                                                            font.family: whBannerFavBtn.isFav ? wallpapers.theme.iconFillFontFamily : wallpapers.theme.iconFontFamily
+                                                            font.pixelSize: 11 + wallpapers.theme.iconSizeAdjust
+                                                        }
+
+                                                        Text {
+                                                            anchors.verticalCenter: parent.verticalCenter
+                                                            text: whBannerFavBtn.isFav ? qsTr("Favorited") : qsTr("Favorite")
+                                                            color: whBannerFavBtn.isFav ? wallpapers.settings.textColor : wallpapers.settings.secondaryTextColor
+                                                            font.family: wallpapers.settings.popupMicroFont.family
+                                                            font.pixelSize: 11
+                                                            font.weight: whBannerFavBtn.isFav ? 700 : 600
+                                                            font.variableAxes: wallpapers.settings.popupMicroFont.variableAxes
+                                                        }
+                                                    }
+
+                                                    MouseArea {
+                                                        id: whBannerFavMouse
+
+                                                        anchors.fill: parent
+                                                        hoverEnabled: true
+                                                        cursorShape: Qt.PointingHandCursor
+                                                        onClicked: wallpapers.toggleFavoriteUploader(window.whBrowsingUploader, -1)
+                                                    }
+
+                                                    ToolTip.visible: whBannerFavMouse.containsMouse
+                                                    ToolTip.delay: 300
+                                                    ToolTip.text: whBannerFavBtn.isFav
+                                                        ? qsTr("Remove from Favorite Uploaders")
+                                                        : qsTr("Pin uploader to Favorite Uploaders")
+                                                }
+
+                                                ToolIconButton {
+                                                    btnSize: 24
+                                                    glyph: wallpapers.theme.icons.globe
+                                                    tip: qsTr("Open uploader's Wallhaven profile")
+                                                    onTapped: Qt.openUrlExternally(`https://wallhaven.cc/user/${encodeURIComponent(window.whBrowsingUploader)}/uploads`)
+                                                }
+
+                                                ActionPill {
+                                                    implicitHeight: 22
+                                                    subtle: true
+                                                    glyph: wallpapers.theme.icons.close
+                                                    label: qsTr("All Wallhaven")
+                                                    onTapped: window.clearWhUploader()
+                                                }
+                                            }
+                                        }
+
                                         // Row 1: 7 Sort Tabs (Relevance | Toplist | Hot | Latest | Random | Views | Favs)
                                         RowLayout {
                                             Layout.fillWidth: true
@@ -7098,6 +8986,81 @@ Item {
                                                 ToolTip.text: wallpapers.whAiFilter ? qsTr("AI art filtered out (click to include)") : qsTr("Click to filter out AI-generated art")
                                             }
 
+                                            // Favorite Uploaders toggle pill
+                                            Rectangle {
+                                                id: whFavUpToggle
+
+                                                readonly property int upCount: {
+                                                    void wallpapers.favoriteUploaderRev
+                                                    return wallpapers.favoriteUploaders.length
+                                                }
+                                                readonly property bool openState: (upCount > 0 && !window.whFavUploadersCollapsed) || (upCount === 0 && window.whFavUploadersHintOpen)
+
+                                                Layout.preferredHeight: 24
+                                                Layout.preferredWidth: whFavUpBtnRow.implicitWidth + 12
+                                                radius: 6
+                                                color: openState
+                                                    ? Qt.alpha(wallpapers.settings.favoriteColor, wallpapers.dark ? 0.16 : 0.14)
+                                                    : whFavUpBtnHover.containsMouse
+                                                        ? wallpapers.settings.hoverColor
+                                                        : "transparent"
+                                                border.width: 1
+                                                border.color: openState
+                                                    ? Qt.alpha(wallpapers.settings.favoriteColor, 0.45)
+                                                    : wallpapers.settings.cardBorderColor
+
+                                                Row {
+                                                    id: whFavUpBtnRow
+
+                                                    anchors.centerIn: parent
+                                                    spacing: 4
+
+                                                    Text {
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        text: wallpapers.theme.icons.star
+                                                        color: wallpapers.settings.favoriteColor
+                                                        font.family: whFavUpToggle.upCount > 0 ? wallpapers.theme.iconFillFontFamily : wallpapers.theme.iconFontFamily
+                                                        font.pixelSize: 11 + wallpapers.theme.iconSizeAdjust
+                                                    }
+
+                                                    Text {
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        text: qsTr("Uploaders")
+                                                        color: whFavUpToggle.openState ? wallpapers.settings.textColor : wallpapers.settings.secondaryTextColor
+                                                        font.family: wallpapers.settings.popupMicroFont.family
+                                                        font.pixelSize: 11
+                                                        font.weight: whFavUpToggle.openState ? 700 : 600
+                                                        font.variableAxes: wallpapers.settings.popupMicroFont.variableAxes
+                                                    }
+
+                                                    Text {
+                                                        visible: whFavUpToggle.upCount > 0
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        text: `${whFavUpToggle.upCount}`
+                                                        color: wallpapers.settings.favoriteColor
+                                                        font: wallpapers.settings.popupMicroFont
+                                                    }
+                                                }
+
+                                                MouseArea {
+                                                    id: whFavUpBtnHover
+
+                                                    anchors.fill: parent
+                                                    hoverEnabled: true
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: {
+                                                        if (wallpapers.favoriteUploaders.length > 0)
+                                                            window.whFavUploadersCollapsed = !window.whFavUploadersCollapsed
+                                                        else
+                                                            window.whFavUploadersHintOpen = !window.whFavUploadersHintOpen
+                                                    }
+                                                }
+
+                                                ToolTip.visible: whFavUpBtnHover.containsMouse
+                                                ToolTip.delay: 300
+                                                ToolTip.text: qsTr("Favorite Wallhaven uploaders")
+                                            }
+
                                             Item { Layout.fillWidth: true }
 
                                             Text {
@@ -7106,6 +9069,145 @@ Item {
                                                     : `${wallpapers.formatNumber(wallpapers.whTotal)}`
                                                 color: wallpapers.settings.tertiaryTextColor
                                                 font: wallpapers.settings.popupMicroFont
+                                            }
+                                        }
+
+                                        // ── FAVORITE UPLOADERS QUICK CHIP STRIP ──
+                                        Item {
+                                            id: whFavUpStrip
+
+                                            readonly property int upCount: {
+                                                void wallpapers.favoriteUploaderRev
+                                                return wallpapers.favoriteUploaders.length
+                                            }
+
+                                            Layout.fillWidth: true
+                                            Layout.preferredHeight: 26
+                                            visible: (upCount > 0 && !window.whFavUploadersCollapsed) || (upCount === 0 && window.whFavUploadersHintOpen)
+
+                                            Text {
+                                                visible: whFavUpStrip.upCount === 0
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                text: qsTr("No favorite uploaders yet — click ★ next to any @uploader to pin them here.")
+                                                color: wallpapers.settings.tertiaryTextColor
+                                                font: wallpapers.settings.popupMicroFont
+                                            }
+
+                                            Flickable {
+                                                visible: whFavUpStrip.upCount > 0
+                                                anchors.fill: parent
+                                                contentWidth: whFavUpChipRow.implicitWidth
+                                                contentHeight: height
+                                                clip: true
+                                                boundsBehavior: Flickable.StopAtBounds
+
+                                                Row {
+                                                    id: whFavUpChipRow
+
+                                                    height: parent.height
+                                                    spacing: 5
+
+                                                    Repeater {
+                                                        model: {
+                                                            void wallpapers.favoriteUploaderRev
+                                                            return wallpapers.favoriteUploaders
+                                                        }
+
+                                                        delegate: Rectangle {
+                                                            id: favUpChip
+
+                                                            required property var modelData
+                                                            readonly property bool activeUp: window.whBrowsingUploader.toLowerCase() === String(favUpChip.modelData.username || "").toLowerCase()
+                                                            readonly property bool chipHovered: favUpChipMouse.containsMouse || favUpRmMouse.containsMouse
+
+                                                            anchors.verticalCenter: parent.verticalCenter
+                                                            height: 24
+                                                            width: favUpChipInner.implicitWidth + 14
+                                                            radius: 12
+                                                            color: activeUp
+                                                                ? Qt.alpha(wallpapers.settings.accentColor, 0.26)
+                                                                : chipHovered
+                                                                    ? Qt.alpha(wallpapers.settings.favoriteColor, 0.16)
+                                                                    : Qt.alpha(wallpapers.settings.favoriteColor, wallpapers.dark ? 0.09 : 0.08)
+                                                            border.width: 1
+                                                            border.color: activeUp
+                                                                ? Qt.alpha(wallpapers.settings.accentColor, 0.62)
+                                                                : chipHovered
+                                                                    ? Qt.alpha(wallpapers.settings.favoriteColor, 0.55)
+                                                                    : Qt.alpha(wallpapers.settings.favoriteColor, 0.28)
+
+                                                            Behavior on color {
+                                                                ColorAnimation { duration: 110 }
+                                                            }
+
+                                                            Row {
+                                                                id: favUpChipInner
+
+                                                                anchors.centerIn: parent
+                                                                spacing: 5
+
+                                                                Text {
+                                                                    anchors.verticalCenter: parent.verticalCenter
+                                                                    text: wallpapers.theme.icons.star
+                                                                    color: favUpChip.activeUp ? wallpapers.settings.accentColor : wallpapers.settings.favoriteColor
+                                                                    font.family: wallpapers.theme.iconFillFontFamily
+                                                                    font.pixelSize: 10 + wallpapers.theme.iconSizeAdjust
+                                                                }
+
+                                                                Text {
+                                                                    anchors.verticalCenter: parent.verticalCenter
+                                                                    text: {
+                                                                        const nm = "@" + (favUpChip.modelData.username || favUpChip.modelData.key || "")
+                                                                        return favUpChip.modelData.count > 0
+                                                                            ? `${nm} · ${wallpapers.formatNumber(favUpChip.modelData.count)}`
+                                                                            : nm
+                                                                    }
+                                                                    color: wallpapers.settings.textColor
+                                                                    font.family: wallpapers.settings.popupMicroFont.family
+                                                                    font.pixelSize: 11
+                                                                    font.weight: favUpChip.activeUp ? 700 : 600
+                                                                    font.variableAxes: wallpapers.settings.popupMicroFont.variableAxes
+                                                                }
+
+                                                                Item {
+                                                                    anchors.verticalCenter: parent.verticalCenter
+                                                                    width: 13
+                                                                    height: 13
+
+                                                                    Text {
+                                                                        anchors.centerIn: parent
+                                                                        text: wallpapers.theme.icons.close
+                                                                        color: favUpRmMouse.containsMouse ? wallpapers.theme.colors.critical : wallpapers.settings.tertiaryTextColor
+                                                                        opacity: favUpChip.chipHovered ? 1.0 : 0.45
+                                                                        font.family: wallpapers.theme.iconFontFamily
+                                                                        font.pixelSize: 10 + wallpapers.theme.iconSizeAdjust
+                                                                    }
+
+                                                                    MouseArea {
+                                                                        id: favUpRmMouse
+
+                                                                        anchors.fill: parent
+                                                                        anchors.margins: -3
+                                                                        hoverEnabled: true
+                                                                        cursorShape: Qt.PointingHandCursor
+                                                                        z: 2
+                                                                        onClicked: wallpapers.removeFavoriteUploader(favUpChip.modelData.username)
+                                                                    }
+                                                                }
+                                                            }
+
+                                                            MouseArea {
+                                                                id: favUpChipMouse
+
+                                                                anchors.fill: parent
+                                                                anchors.rightMargin: 18
+                                                                hoverEnabled: true
+                                                                cursorShape: Qt.PointingHandCursor
+                                                                onClicked: window.browseWhUploader(favUpChip.modelData.username)
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
 
@@ -7621,8 +9723,11 @@ Item {
                                                             hoverEnabled: true
                                                             acceptedButtons: Qt.LeftButton | Qt.RightButton
                                                             cursorShape: Qt.PointingHandCursor
+                                                            onPressed: window.closeContextMenu()
                                                             onClicked: mouse => {
                                                                 if (mouse.button === Qt.RightButton && gPill.modelData.kind === "folder") {
+                                                                    if (Date.now() - window.menuDismissedAt < 400)
+                                                                        return
                                                                     const pt = gPill.mapToGlobal(mouse.x, mouse.y)
                                                                     window.openFolderMenu(gPill.modelData.folderPath, gPill.modelData.id, pt)
                                                                     return
@@ -7862,6 +9967,81 @@ Item {
                                                 }
                                             }
 
+                                            // Favorite Authors toggle pill right beside Installed | Workshop
+                                            Rectangle {
+                                                id: weFavAuthToggle
+
+                                                readonly property int authCount: {
+                                                    void wallpapers.favoriteAuthorRev
+                                                    return wallpapers.favoriteAuthors.length
+                                                }
+                                                readonly property bool openState: (authCount > 0 && !window.favAuthorsCollapsed) || (authCount === 0 && window.favAuthorsHintOpen)
+
+                                                Layout.preferredHeight: 28
+                                                Layout.preferredWidth: weFavAuthBtnRow.implicitWidth + 14
+                                                radius: 8
+                                                color: openState
+                                                    ? Qt.alpha(wallpapers.settings.favoriteColor, wallpapers.dark ? 0.16 : 0.14)
+                                                    : weFavAuthBtnHover.containsMouse
+                                                        ? wallpapers.settings.hoverColor
+                                                        : wallpapers.settings.cardColor
+                                                border.width: 1
+                                                border.color: openState
+                                                    ? Qt.alpha(wallpapers.settings.favoriteColor, 0.45)
+                                                    : wallpapers.settings.cardBorderColor
+
+                                                Row {
+                                                    id: weFavAuthBtnRow
+
+                                                    anchors.centerIn: parent
+                                                    spacing: 5
+
+                                                    Text {
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        text: wallpapers.theme.icons.star
+                                                        color: wallpapers.settings.favoriteColor
+                                                        font.family: weFavAuthToggle.authCount > 0 ? wallpapers.theme.iconFillFontFamily : wallpapers.theme.iconFontFamily
+                                                        font.pixelSize: 11 + wallpapers.theme.iconSizeAdjust
+                                                    }
+
+                                                    Text {
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        text: qsTr("Authors")
+                                                        color: weFavAuthToggle.openState ? wallpapers.settings.textColor : wallpapers.settings.secondaryTextColor
+                                                        font.family: wallpapers.settings.popupMicroFont.family
+                                                        font.pixelSize: 11
+                                                        font.weight: weFavAuthToggle.openState ? 700 : 600
+                                                        font.variableAxes: wallpapers.settings.popupMicroFont.variableAxes
+                                                    }
+
+                                                    Text {
+                                                        visible: weFavAuthToggle.authCount > 0
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        text: `${weFavAuthToggle.authCount}`
+                                                        color: wallpapers.settings.favoriteColor
+                                                        font: wallpapers.settings.popupMicroFont
+                                                    }
+                                                }
+
+                                                MouseArea {
+                                                    id: weFavAuthBtnHover
+
+                                                    anchors.fill: parent
+                                                    hoverEnabled: true
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: {
+                                                        if (wallpapers.favoriteAuthors.length > 0)
+                                                            window.favAuthorsCollapsed = !window.favAuthorsCollapsed
+                                                        else
+                                                            window.favAuthorsHintOpen = !window.favAuthorsHintOpen
+                                                    }
+                                                }
+
+                                                ToolTip.visible: weFavAuthBtnHover.containsMouse
+                                                ToolTip.delay: 300
+                                                ToolTip.text: qsTr("Favorite Wallpaper Engine authors")
+                                            }
+
                                             Item { Layout.fillWidth: true }
 
                                             // Quick Playback Controls (Play/Pause, Mute/Unmute, Stop Live, Open Native WE)
@@ -7898,6 +10078,147 @@ Item {
                                                 glyph: wallpapers.theme.icons.externalLink
                                                 tip: qsTr("Open native Wallpaper Engine")
                                                 onTapped: wallpapers.weSendControl("openUI")
+                                            }
+                                        }
+
+                                        // ── FAVORITE AUTHORS QUICK CHIP STRIP (accessible from both Installed & Workshop) ──
+                                        Item {
+                                            id: weFavAuthStrip
+
+                                            readonly property int authCount: {
+                                                void wallpapers.favoriteAuthorRev
+                                                return wallpapers.favoriteAuthors.length
+                                            }
+
+                                            Layout.fillWidth: true
+                                            Layout.preferredHeight: 26
+                                            visible: (authCount > 0 && !window.favAuthorsCollapsed) || (authCount === 0 && window.favAuthorsHintOpen)
+
+                                            Text {
+                                                visible: weFavAuthStrip.authCount === 0
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                text: qsTr("No favorite authors yet — click ★ next to any creator to pin them here.")
+                                                color: wallpapers.settings.tertiaryTextColor
+                                                font: wallpapers.settings.popupMicroFont
+                                            }
+
+                                            Flickable {
+                                                visible: weFavAuthStrip.authCount > 0
+                                                anchors.fill: parent
+                                                contentWidth: weFavAuthChipRow.implicitWidth
+                                                contentHeight: height
+                                                clip: true
+                                                boundsBehavior: Flickable.StopAtBounds
+
+                                                Row {
+                                                    id: weFavAuthChipRow
+
+                                                    height: parent.height
+                                                    spacing: 5
+
+                                                    Repeater {
+                                                        model: {
+                                                            void wallpapers.favoriteAuthorRev
+                                                            return wallpapers.favoriteAuthors
+                                                        }
+
+                                                        delegate: Rectangle {
+                                                            id: favAuthChip
+
+                                                            required property var modelData
+                                                            readonly property bool activeAuth: window.activeTab === "we"
+                                                                && wallpapers.weSubTab === "workshop"
+                                                                && wallpapers.weWsAuthorId === modelData.steamId
+                                                            readonly property bool chipHovered: favAuthChipMouse.containsMouse || favAuthRmMouse.containsMouse
+
+                                                            anchors.verticalCenter: parent.verticalCenter
+                                                            height: 24
+                                                            width: favAuthChipInner.implicitWidth + 14
+                                                            radius: 12
+                                                            color: activeAuth
+                                                                ? Qt.alpha(wallpapers.settings.accentColor, 0.26)
+                                                                : chipHovered
+                                                                    ? Qt.alpha(wallpapers.settings.favoriteColor, 0.16)
+                                                                    : Qt.alpha(wallpapers.settings.favoriteColor, wallpapers.dark ? 0.09 : 0.08)
+                                                            border.width: 1
+                                                            border.color: activeAuth
+                                                                ? Qt.alpha(wallpapers.settings.accentColor, 0.62)
+                                                                : chipHovered
+                                                                    ? Qt.alpha(wallpapers.settings.favoriteColor, 0.55)
+                                                                    : Qt.alpha(wallpapers.settings.favoriteColor, 0.28)
+
+                                                            Behavior on color {
+                                                                ColorAnimation { duration: 110 }
+                                                            }
+
+                                                            Row {
+                                                                id: favAuthChipInner
+
+                                                                anchors.centerIn: parent
+                                                                spacing: 5
+
+                                                                Text {
+                                                                    anchors.verticalCenter: parent.verticalCenter
+                                                                    text: wallpapers.theme.icons.star
+                                                                    color: favAuthChip.activeAuth ? wallpapers.settings.accentColor : wallpapers.settings.favoriteColor
+                                                                    font.family: wallpapers.theme.iconFillFontFamily
+                                                                    font.pixelSize: 10 + wallpapers.theme.iconSizeAdjust
+                                                                }
+
+                                                                Text {
+                                                                    anchors.verticalCenter: parent.verticalCenter
+                                                                    text: {
+                                                                        const nm = favAuthChip.modelData.name || favAuthChip.modelData.steamId
+                                                                        return favAuthChip.modelData.count > 0
+                                                                            ? `${nm} · ${wallpapers.formatNumber(favAuthChip.modelData.count)}`
+                                                                            : nm
+                                                                    }
+                                                                    color: wallpapers.settings.textColor
+                                                                    font.family: wallpapers.settings.popupMicroFont.family
+                                                                    font.pixelSize: 11
+                                                                    font.weight: favAuthChip.activeAuth ? 700 : 600
+                                                                    font.variableAxes: wallpapers.settings.popupMicroFont.variableAxes
+                                                                }
+
+                                                                Item {
+                                                                    anchors.verticalCenter: parent.verticalCenter
+                                                                    width: 13
+                                                                    height: 13
+
+                                                                    Text {
+                                                                        anchors.centerIn: parent
+                                                                        text: wallpapers.theme.icons.close
+                                                                        color: favAuthRmMouse.containsMouse ? wallpapers.theme.colors.critical : wallpapers.settings.tertiaryTextColor
+                                                                        opacity: favAuthChip.chipHovered ? 1.0 : 0.45
+                                                                        font.family: wallpapers.theme.iconFontFamily
+                                                                        font.pixelSize: 10 + wallpapers.theme.iconSizeAdjust
+                                                                    }
+
+                                                                    MouseArea {
+                                                                        id: favAuthRmMouse
+
+                                                                        anchors.fill: parent
+                                                                        anchors.margins: -3
+                                                                        hoverEnabled: true
+                                                                        cursorShape: Qt.PointingHandCursor
+                                                                        z: 2
+                                                                        onClicked: wallpapers.removeFavoriteAuthor(favAuthChip.modelData.steamId)
+                                                                    }
+                                                                }
+                                                            }
+
+                                                            MouseArea {
+                                                                id: favAuthChipMouse
+
+                                                                anchors.fill: parent
+                                                                anchors.rightMargin: 18
+                                                                hoverEnabled: true
+                                                                cursorShape: Qt.PointingHandCursor
+                                                                onClicked: window.browseWeAuthor(favAuthChip.modelData.steamId, favAuthChip.modelData.name || "")
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
 
@@ -8049,6 +10370,72 @@ Item {
                                                         font.pixelSize: 12
                                                         font.weight: 700
                                                         font.variableAxes: wallpapers.settings.popupSmallFont.variableAxes
+                                                    }
+
+                                                    // Favorite / Unfavorite Author button inside active Author Banner
+                                                    Rectangle {
+                                                        id: bannerFavAuthBtn
+
+                                                        readonly property bool isFav: wallpapers.weWsAuthorId !== "" && wallpapers.isFavoriteAuthor(wallpapers.weWsAuthorId)
+
+                                                        Layout.preferredHeight: 22
+                                                        Layout.preferredWidth: bannerFavRow.implicitWidth + 14
+                                                        radius: 6
+                                                        color: isFav
+                                                            ? Qt.alpha(wallpapers.settings.favoriteColor, 0.24)
+                                                            : bannerFavMouse.containsMouse
+                                                                ? wallpapers.settings.hoverColor
+                                                                : Qt.alpha("#000000", wallpapers.dark ? 0.22 : 0.05)
+                                                        border.width: 1
+                                                        border.color: isFav
+                                                            ? Qt.alpha(wallpapers.settings.favoriteColor, 0.60)
+                                                            : wallpapers.settings.cardBorderColor
+
+                                                        Row {
+                                                            id: bannerFavRow
+
+                                                            anchors.centerIn: parent
+                                                            spacing: 4
+
+                                                            Text {
+                                                                anchors.verticalCenter: parent.verticalCenter
+                                                                text: wallpapers.theme.icons.star
+                                                                color: (bannerFavAuthBtn.isFav || bannerFavMouse.containsMouse)
+                                                                    ? wallpapers.settings.favoriteColor
+                                                                    : wallpapers.settings.secondaryTextColor
+                                                                font.family: bannerFavAuthBtn.isFav ? wallpapers.theme.iconFillFontFamily : wallpapers.theme.iconFontFamily
+                                                                font.pixelSize: 11 + wallpapers.theme.iconSizeAdjust
+                                                            }
+
+                                                            Text {
+                                                                anchors.verticalCenter: parent.verticalCenter
+                                                                text: bannerFavAuthBtn.isFav ? qsTr("Favorited") : qsTr("Favorite")
+                                                                color: bannerFavAuthBtn.isFav ? wallpapers.settings.textColor : wallpapers.settings.secondaryTextColor
+                                                                font.family: wallpapers.settings.popupMicroFont.family
+                                                                font.pixelSize: 11
+                                                                font.weight: bannerFavAuthBtn.isFav ? 700 : 600
+                                                                font.variableAxes: wallpapers.settings.popupMicroFont.variableAxes
+                                                            }
+                                                        }
+
+                                                        MouseArea {
+                                                            id: bannerFavMouse
+
+                                                            anchors.fill: parent
+                                                            hoverEnabled: true
+                                                            cursorShape: Qt.PointingHandCursor
+                                                            onClicked: wallpapers.toggleFavoriteAuthor(
+                                                                wallpapers.weWsAuthorId,
+                                                                wallpapers.weWsAuthorName,
+                                                                wallpapers.weWsTotal > 0 ? wallpapers.weWsTotal : -1
+                                                            )
+                                                        }
+
+                                                        ToolTip.visible: bannerFavMouse.containsMouse
+                                                        ToolTip.delay: 300
+                                                        ToolTip.text: bannerFavAuthBtn.isFav
+                                                            ? qsTr("Remove from Favorite Authors")
+                                                            : qsTr("Pin author to Favorite Authors")
                                                     }
 
                                                     ToolIconButton {
@@ -8804,22 +11191,246 @@ Item {
                                                 font: wallpapers.settings.popupMicroFont
                                             }
                                         }
+
+                                        // Pinned Favorite Wallpaper Engine Authors inside Favorites tab
+                                        Flickable {
+                                            readonly property int authCount: {
+                                                void wallpapers.favoriteAuthorRev
+                                                return wallpapers.favoriteAuthors.length
+                                            }
+
+                                            Layout.fillWidth: true
+                                            Layout.preferredHeight: 26
+                                            visible: authCount > 0 && (window.favSourceFilter === "all" || window.favSourceFilter === "we")
+                                            contentWidth: favTabAuthRow.implicitWidth
+                                            contentHeight: height
+                                            clip: true
+                                            boundsBehavior: Flickable.StopAtBounds
+
+                                            Row {
+                                                id: favTabAuthRow
+
+                                                height: parent.height
+                                                spacing: 5
+
+                                                Text {
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    text: qsTr("Authors:")
+                                                    color: wallpapers.settings.tertiaryTextColor
+                                                    font: wallpapers.settings.popupMicroFont
+                                                }
+
+                                                Repeater {
+                                                    model: {
+                                                        void wallpapers.favoriteAuthorRev
+                                                        return wallpapers.favoriteAuthors
+                                                    }
+
+                                                    delegate: Rectangle {
+                                                        id: favTabAuthChip
+
+                                                        required property var modelData
+
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        height: 24
+                                                        width: favTabAuthInner.implicitWidth + 14
+                                                        radius: 12
+                                                        color: favTabAuthMouse.containsMouse
+                                                            ? Qt.alpha(wallpapers.settings.favoriteColor, 0.20)
+                                                            : Qt.alpha(wallpapers.settings.favoriteColor, wallpapers.dark ? 0.10 : 0.08)
+                                                        border.width: 1
+                                                        border.color: favTabAuthMouse.containsMouse
+                                                            ? Qt.alpha(wallpapers.settings.favoriteColor, 0.58)
+                                                            : Qt.alpha(wallpapers.settings.favoriteColor, 0.30)
+
+                                                        Row {
+                                                            id: favTabAuthInner
+
+                                                            anchors.centerIn: parent
+                                                            spacing: 5
+
+                                                            Text {
+                                                                anchors.verticalCenter: parent.verticalCenter
+                                                                text: wallpapers.theme.icons.star
+                                                                color: wallpapers.settings.favoriteColor
+                                                                font.family: wallpapers.theme.iconFillFontFamily
+                                                                font.pixelSize: 10 + wallpapers.theme.iconSizeAdjust
+                                                            }
+
+                                                            Text {
+                                                                anchors.verticalCenter: parent.verticalCenter
+                                                                text: {
+                                                                    const nm = favTabAuthChip.modelData.name || favTabAuthChip.modelData.steamId
+                                                                    return favTabAuthChip.modelData.count > 0
+                                                                        ? `${nm} · ${wallpapers.formatNumber(favTabAuthChip.modelData.count)}`
+                                                                        : nm
+                                                                }
+                                                                color: wallpapers.settings.textColor
+                                                                font: wallpapers.settings.popupMicroFont
+                                                            }
+                                                        }
+
+                                                        MouseArea {
+                                                            id: favTabAuthMouse
+
+                                                            anchors.fill: parent
+                                                            hoverEnabled: true
+                                                            cursorShape: Qt.PointingHandCursor
+                                                            onClicked: window.browseWeAuthor(favTabAuthChip.modelData.steamId, favTabAuthChip.modelData.name || "")
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        // Pinned Favorite Wallhaven Uploaders inside Favorites tab
+                                        Flickable {
+                                            readonly property int upCount: {
+                                                void wallpapers.favoriteUploaderRev
+                                                return wallpapers.favoriteUploaders.length
+                                            }
+
+                                            Layout.fillWidth: true
+                                            Layout.preferredHeight: 26
+                                            visible: upCount > 0 && (window.favSourceFilter === "all" || window.favSourceFilter === "wallhaven")
+                                            contentWidth: favTabUpRow.implicitWidth
+                                            contentHeight: height
+                                            clip: true
+                                            boundsBehavior: Flickable.StopAtBounds
+
+                                            Row {
+                                                id: favTabUpRow
+
+                                                height: parent.height
+                                                spacing: 5
+
+                                                Text {
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    text: qsTr("Uploaders:")
+                                                    color: wallpapers.settings.tertiaryTextColor
+                                                    font: wallpapers.settings.popupMicroFont
+                                                }
+
+                                                Repeater {
+                                                    model: {
+                                                        void wallpapers.favoriteUploaderRev
+                                                        return wallpapers.favoriteUploaders
+                                                    }
+
+                                                    delegate: Rectangle {
+                                                        id: favTabUpChip
+
+                                                        required property var modelData
+
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        height: 24
+                                                        width: favTabUpInner.implicitWidth + 14
+                                                        radius: 12
+                                                        color: favTabUpMouse.containsMouse
+                                                            ? Qt.alpha(wallpapers.settings.favoriteColor, 0.20)
+                                                            : Qt.alpha(wallpapers.settings.favoriteColor, wallpapers.dark ? 0.10 : 0.08)
+                                                        border.width: 1
+                                                        border.color: favTabUpMouse.containsMouse
+                                                            ? Qt.alpha(wallpapers.settings.favoriteColor, 0.58)
+                                                            : Qt.alpha(wallpapers.settings.favoriteColor, 0.30)
+
+                                                        Row {
+                                                            id: favTabUpInner
+
+                                                            anchors.centerIn: parent
+                                                            spacing: 5
+
+                                                            Text {
+                                                                anchors.verticalCenter: parent.verticalCenter
+                                                                text: wallpapers.theme.icons.star
+                                                                color: wallpapers.settings.favoriteColor
+                                                                font.family: wallpapers.theme.iconFillFontFamily
+                                                                font.pixelSize: 10 + wallpapers.theme.iconSizeAdjust
+                                                            }
+
+                                                            Text {
+                                                                anchors.verticalCenter: parent.verticalCenter
+                                                                text: {
+                                                                    const nm = "@" + (favTabUpChip.modelData.username || favTabUpChip.modelData.key || "")
+                                                                    return favTabUpChip.modelData.count > 0
+                                                                        ? `${nm} · ${wallpapers.formatNumber(favTabUpChip.modelData.count)}`
+                                                                        : nm
+                                                                }
+                                                                color: wallpapers.settings.textColor
+                                                                font: wallpapers.settings.popupMicroFont
+                                                            }
+                                                        }
+
+                                                        MouseArea {
+                                                            id: favTabUpMouse
+
+                                                            anchors.fill: parent
+                                                            hoverEnabled: true
+                                                            cursorShape: Qt.PointingHandCursor
+                                                            onClicked: window.browseWhUploader(favTabUpChip.modelData.username)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
 
-                                    // ── HIDDEN TAB HEADER ──
+                                    // ── HIDDEN TAB HEADER (universal, source filter) ──
                                     ColumnLayout {
                                         Layout.fillWidth: true
                                         visible: window.activeTab === "hidden"
-                                        spacing: 4
+                                        spacing: 7
 
                                         RowLayout {
                                             Layout.fillWidth: true
-                                            spacing: 8
+                                            spacing: 5
 
-                                            Text {
-                                                text: qsTr("%1 hidden wallpapers").arg(window.filteredHiddenItems.length)
-                                                color: wallpapers.settings.secondaryTextColor
-                                                font: wallpapers.settings.popupSmallFont
+                                            Repeater {
+                                                model: [
+                                                    { id: "all", label: qsTr("All") },
+                                                    { id: "we", label: qsTr("Wallpaper Engine") },
+                                                    { id: "wallhaven", label: qsTr("Wallhaven") },
+                                                    { id: "gallery", label: qsTr("Gallery") }
+                                                ]
+
+                                                delegate: Rectangle {
+                                                    id: hidSrcPill
+
+                                                    required property var modelData
+                                                    readonly property bool on: window.hiddenSourceFilter === modelData.id
+
+                                                    height: 26
+                                                    width: hidSrcPillTxt.implicitWidth + 16
+                                                    radius: 7
+                                                    color: on ? Qt.alpha(wallpapers.settings.accentColor, 0.24)
+                                                        : hidSrcPillHover.containsMouse ? wallpapers.settings.hoverColor : wallpapers.settings.cardColor
+                                                    border.width: 1
+                                                    border.color: on ? Qt.alpha(wallpapers.settings.accentColor, 0.5) : wallpapers.settings.cardBorderColor
+
+                                                    Text {
+                                                        id: hidSrcPillTxt
+
+                                                        anchors.centerIn: parent
+                                                        text: hidSrcPill.modelData.label
+                                                        color: hidSrcPill.on ? wallpapers.settings.textColor : wallpapers.settings.secondaryTextColor
+                                                        font.family: wallpapers.settings.popupMicroFont.family
+                                                        font.pixelSize: 11
+                                                        font.weight: hidSrcPill.on ? 700 : 600
+                                                        font.variableAxes: wallpapers.settings.popupMicroFont.variableAxes
+                                                    }
+
+                                                    MouseArea {
+                                                        id: hidSrcPillHover
+
+                                                        anchors.fill: parent
+                                                        hoverEnabled: true
+                                                        cursorShape: Qt.PointingHandCursor
+                                                        onClicked: {
+                                                            window.hiddenSourceFilter = hidSrcPill.modelData.id
+                                                            window.selectedId = ""
+                                                        }
+                                                    }
+                                                }
                                             }
 
                                             Item { Layout.fillWidth: true }
@@ -8832,9 +11443,22 @@ Item {
                                             }
                                         }
 
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 8
+
+                                            Text {
+                                                text: qsTr("%1 hidden wallpapers").arg(window.filteredHiddenItems.length)
+                                                color: wallpapers.settings.secondaryTextColor
+                                                font: wallpapers.settings.popupSmallFont
+                                            }
+
+                                            Item { Layout.fillWidth: true }
+                                        }
+
                                         Text {
                                             Layout.fillWidth: true
-                                            text: qsTr("Hidden items are filtered out of Wallhaven, Gallery & Wallpaper Engine without deleting files.")
+                                            text: qsTr("Hidden items are filtered out of Wallhaven, Gallery, Wallpaper Engine & Favorites without deleting files.")
                                             color: wallpapers.settings.tertiaryTextColor
                                             font: wallpapers.settings.popupMicroFont
                                             wrapMode: Text.WordWrap
@@ -8999,8 +11623,14 @@ Item {
                                         onContentYChanged: {
                                             if (window.restoringScroll)
                                                 return
-                                            if (!window.closing && window.shown && window.activeTab !== "styles" && count > 0) {
-                                                wallpapers.tabScrollY[window.lastTabKey] = Math.max(0, contentY)
+                                            if (!window.closing && window.shown && !window.navRestoring && window.activeTab !== "styles" && count > 0) {
+                                                const sy = Math.max(0, contentY)
+                                                wallpapers.tabScrollY[window.lastTabKey] = sy
+                                                if (window.navIndex >= 0 && window.navIndex < window.navHistory.length) {
+                                                    const cur = window.navHistory[window.navIndex]
+                                                    if (cur && cur.locKey === window.navLocKey)
+                                                        cur.scrollY = sy
+                                                }
                                                 if (contentY > 2)
                                                     window.userSelected = true
                                             }
@@ -9073,7 +11703,7 @@ Item {
                                             readonly property bool isWe: itemData.kind === "we"
                                             readonly property bool isWeWs: itemData.kind === "we_workshop"
                                             readonly property bool isWh: itemData.kind === "wallhaven"
-                                            readonly property var wsState: isWeWs ? wallpapers.weWorkshopState(itemData.wsId) : null
+                                            readonly property var wsState: (isWeWs || (isWe && String(itemData.workshopId || "") !== "")) ? wallpapers.weWorkshopState(isWeWs ? itemData.wsId : itemData.workshopId) : null
                                             readonly property bool isCurrent: {
                                                 if (isWh) {
                                                     const sp = wallpapers.normalizePath(wallpapers.whSavedPath(itemData))
@@ -9095,7 +11725,7 @@ Item {
                                                 void window.multiSelectedRev
                                                 return window.isMultiSelected(itemData.id)
                                             }
-                                            readonly property bool wsDownloading: isWeWs && wsState !== null
+                                            readonly property bool wsDownloading: wsState !== null
                                                 && (wsState.downloading || wsState.downloadPending || wsState.busyAction === "subscribe")
                                             readonly property bool hovered: cardPointerHover.hovered || cardHover.containsMouse || cardFavMouse.containsMouse || cardCheckMouse.containsMouse
 
@@ -9117,8 +11747,8 @@ Item {
 
                                                 RoundedThumb {
                                                     anchors.fill: parent
-                                                    imageUrl: (cardCell.isWh || cardCell.isWeWs) ? (cardCell.itemData.thumbUrl || "") : ""
-                                                    imagePath: (cardCell.isWh || cardCell.isWeWs) ? "" : (cardCell.itemData.previewPath || cardCell.itemData.path || "")
+                                                    imageUrl: (cardCell.isWh || cardCell.isWeWs || (cardCell.isWe && (cardCell.itemData.path || "") === "")) ? (cardCell.itemData.thumbUrl || "") : ""
+                                                    imagePath: (cardCell.isWh || cardCell.isWeWs || (cardCell.isWe && (cardCell.itemData.path || "") === "")) ? "" : (cardCell.itemData.previewPath || cardCell.itemData.path || "")
                                                     useLibraryThumb: !cardCell.isWh && !cardCell.isWe && !cardCell.isWeWs
                                                     cornerRadius: wallpapers.settings.cornerRadius
                                                 }
@@ -9206,10 +11836,9 @@ Item {
                                                     }
                                                 }
 
-                                                // Live download progress bar on Workshop cards while Steam downloads
+                                                // Live download progress bar on Workshop & Installed cards while Steam downloads
                                                 Rectangle {
-                                                    visible: cardCell.isWeWs && cardCell.wsState !== null
-                                                        && (cardCell.wsState.downloading || cardCell.wsState.downloadPending || cardCell.wsState.busyAction === "subscribe")
+                                                    visible: cardCell.wsDownloading
                                                     anchors.left: parent.left
                                                     anchors.right: parent.right
                                                     anchors.bottom: parent.bottom
@@ -9244,10 +11873,17 @@ Item {
                                                     hoverEnabled: true
                                                     acceptedButtons: Qt.LeftButton | Qt.RightButton
                                                     cursorShape: Qt.PointingHandCursor
+                                                    // Close any open menu on PRESS: while the Popup window is up, Qt delivers
+                                                    // mouse coords to this window skewed by (mainWinPos - menuPos), which would
+                                                    // teleport a newly opened menu. Closing at press makes release coords correct.
+                                                    onPressed: window.closeContextMenu()
                                                     onClicked: mouse => {
+                                                        window.closeContextMenu()
                                                         window.openDropdown = ""
                                                         keyScope.forceActiveFocus()
                                                         if (mouse.button === Qt.RightButton) {
+                                                            if (Date.now() - window.menuDismissedAt < 400)
+                                                                return
                                                             window.selectIndex(cardCell.index)
                                                             const pt = cardFrame.mapToGlobal(mouse.x, mouse.y)
                                                             window.openItemMenu(cardCell.itemData, pt)
@@ -9344,7 +11980,6 @@ Item {
                                                 Rectangle {
                                                     id: cardFavBtn
 
-                                                    visible: window.activeTab !== "hidden"
                                                     opacity: cardCell.isFav ? 1 : (cardCell.hovered ? 0.96 : 0)
                                                     anchors.right: parent.right
                                                     anchors.top: parent.top
@@ -10037,6 +12672,23 @@ Item {
                                                 }
                                             }
 
+                                            RowLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 8
+
+                                                Text {
+                                                    Layout.fillWidth: true
+                                                    text: qsTr("Close preview after applying wallpaper")
+                                                    color: wallpapers.settings.textColor
+                                                    font: wallpapers.settings.popupSmallFont
+                                                }
+
+                                                AccentSwitch {
+                                                    checked: wallpapers.closePreviewOnApply
+                                                    onToggled: nextVal => wallpapers.setClosePreviewOnApply(nextVal)
+                                                }
+                                            }
+
                                             // Global Engine Performance & Pause Rules
                                             ColumnLayout {
                                                 Layout.fillWidth: true
@@ -10539,6 +13191,7 @@ Item {
                                 Repeater {
                                     model: [
                                         { key: "Arrows", desc: qsTr("browse") },
+                                        { key: "Mouse 4/5", desc: qsTr("back/fwd") },
                                         { key: "Enter", desc: qsTr("set") },
                                         { key: "Ctrl+Click", desc: qsTr("multi") },
                                         { key: "F", desc: qsTr("fav") },
@@ -10612,7 +13265,11 @@ Item {
                     MouseArea {
                         anchors.fill: parent
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: window.fullScreenPreview = false
+                        onClicked: {
+                            if (window.closeContextMenu() || Date.now() - window.menuDismissedAt < 400)
+                                return
+                            window.fullScreenPreview = false
+                        }
                     }
 
                     Rectangle {
@@ -10638,6 +13295,27 @@ Item {
                         }
                     }
                 }
+
+                // ── GLOBAL MOUSE BACK (XButton1) & FORWARD (XButton2) HANDLER ──
+                // Sits above all content & lightbox while remaining completely transparent to Left/Right/Middle, Hover, Wheel, and Cursor
+                Item {
+                    anchors.fill: parent
+                    z: 50
+
+                    TapHandler {
+                        acceptedButtons: Qt.BackButton | Qt.ForwardButton
+                        gesturePolicy: TapHandler.ReleaseWithinBounds
+                        dragThreshold: 9999
+                        onTapped: (eventPoint, button) => {
+                            if (button === Qt.BackButton)
+                                window.navigateBack()
+                            else if (button === Qt.ForwardButton)
+                                window.navigateForward()
+                            keyScope.forceActiveFocus()
+                        }
+                    }
+
+                }
             }
         }
 
@@ -10655,17 +13333,27 @@ Item {
 
                 flags: Qt.Popup | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint
                 color: "transparent"
-                width: wallpapers.settings.menuWidth
+                width: Math.max(wallpapers.settings.menuWidth, 252)
                 height: ctxCol.implicitHeight + 12
                 x: Math.min(Math.max(position.x, area.x + 6), area.x + area.width - width - 6)
                 y: Math.min(Math.max(position.y, area.y + 6), area.y + area.height - height - 6)
 
-                Component.onCompleted: visible = true
+                Component.onCompleted: {
+                    visible = true
+                    requestActivate()
+                }
                 onActiveChanged: if (!active) close()
+                Shortcut {
+                    sequence: "Escape"
+                    context: Qt.WindowShortcut
+                    onActivated: ctxMenu.close()
+                }
                 onVisibleChanged: {
                     if (visible) return
                     if (window.menu === ctxMenu)
                         window.menu = null
+                    if (window.visible && !window.closing)
+                        keyScope.forceActiveFocus()
                     destroy()
                 }
 
@@ -10675,6 +13363,13 @@ Item {
                     color: wallpapers.settings.menuColor
                     border.width: 1
                     border.color: wallpapers.settings.menuBorderColor
+
+                    // Clicks on menu padding/gaps (not on a row) dismiss the menu
+                    MouseArea {
+                        anchors.fill: parent
+                        acceptedButtons: Qt.LeftButton | Qt.RightButton
+                        onClicked: ctxMenu.close()
+                    }
 
                     Column {
                         id: ctxCol
@@ -10757,6 +13452,27 @@ Item {
                         }
 
                         CtxRow {
+                            readonly property var ctxFavAuth: wallpapers.lookupWeAuthor(ctxMenu.item)
+                            readonly property bool isFavAuth: ctxFavAuth !== null && ctxFavAuth.authorSteamId !== "" && wallpapers.isFavoriteAuthor(ctxFavAuth.authorSteamId)
+                            visible: ctxFavAuth !== null && (ctxFavAuth.authorSteamId !== "" || ctxFavAuth.wsId !== "")
+                            label: {
+                                const a = ctxFavAuth
+                                const nm = (a && a.authorName) ? a.authorName : qsTr("Author")
+                                return isFavAuth ? qsTr("Unfavorite Author %1").arg(nm) : qsTr("Favorite Author %1").arg(nm)
+                            }
+                            glyph: wallpapers.theme.icons.star
+                            onChosen: {
+                                const a = ctxFavAuth
+                                ctxMenu.close()
+                                if (!a) return
+                                if (a.authorSteamId !== "")
+                                    wallpapers.toggleFavoriteAuthor(a.authorSteamId, a.authorName || "", a.authorCount)
+                                else if (a.wsId !== "")
+                                    wallpapers.fetchWeAuthorAndFavorite(a.wsId)
+                            }
+                        }
+
+                        CtxRow {
                             visible: ctxMenu.item.kind === "we_workshop"
                             label: qsTr("Open on Steam Workshop")
                             glyph: wallpapers.theme.icons.globe
@@ -10778,6 +13494,38 @@ Item {
                                     ctxMenu.close()
                                     window.applyItem(ctxMenu.item, index)
                                 }
+                            }
+                        }
+
+                        CtxRow {
+                            readonly property string ctxUp: wallpapers.whUploaderOf(ctxMenu.item)
+                            visible: ctxUp !== ""
+                            label: {
+                                const cnt = wallpapers.whUploaderCount(ctxUp)
+                                return cnt > 0
+                                    ? qsTr("Browse all by @%1 (%2)").arg(ctxUp).arg(wallpapers.formatNumber(cnt))
+                                    : qsTr("Browse all by @%1").arg(ctxUp)
+                            }
+                            glyph: wallpapers.theme.icons.profile
+                            onChosen: {
+                                const u = ctxUp
+                                ctxMenu.close()
+                                if (u !== "")
+                                    window.browseWhUploader(u)
+                            }
+                        }
+
+                        CtxRow {
+                            readonly property string ctxUpFav: wallpapers.whUploaderOf(ctxMenu.item)
+                            readonly property bool isFavUp: ctxUpFav !== "" && wallpapers.isFavoriteUploader(ctxUpFav)
+                            visible: ctxUpFav !== ""
+                            label: isFavUp ? qsTr("Unfavorite Uploader @%1").arg(ctxUpFav) : qsTr("Favorite Uploader @%1").arg(ctxUpFav)
+                            glyph: wallpapers.theme.icons.star
+                            onChosen: {
+                                const u = ctxUpFav
+                                ctxMenu.close()
+                                if (u !== "")
+                                    wallpapers.toggleFavoriteUploader(u, -1)
                             }
                         }
 
@@ -10875,12 +13623,22 @@ Item {
                 x: Math.min(Math.max(position.x, area.x + 6), area.x + area.width - width - 6)
                 y: Math.min(Math.max(position.y, area.y + 6), area.y + area.height - height - 6)
 
-                Component.onCompleted: visible = true
+                Component.onCompleted: {
+                    visible = true
+                    requestActivate()
+                }
                 onActiveChanged: if (!active) close()
+                Shortcut {
+                    sequence: "Escape"
+                    context: Qt.WindowShortcut
+                    onActivated: fldMenu.close()
+                }
                 onVisibleChanged: {
                     if (visible) return
                     if (window.menu === fldMenu)
                         window.menu = null
+                    if (window.visible && !window.closing)
+                        keyScope.forceActiveFocus()
                     destroy()
                 }
 
@@ -10890,6 +13648,13 @@ Item {
                     color: wallpapers.settings.menuColor
                     border.width: 1
                     border.color: wallpapers.settings.menuBorderColor
+
+                    // Clicks on menu padding/gaps (not on a row) dismiss the menu
+                    MouseArea {
+                        anchors.fill: parent
+                        acceptedButtons: Qt.LeftButton | Qt.RightButton
+                        onClicked: fldMenu.close()
+                    }
 
                     Column {
                         id: fldCtxCol

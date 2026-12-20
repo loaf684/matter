@@ -77,6 +77,10 @@ Item {
     readonly property Settings settings: Settings {
         theme: lyrics.theme
     }
+    // Last in-popup Original/Romanized/Translated choice, restored at boot
+    readonly property DataFolder modeStore: DataFolder {}
+    readonly property string modePath: modeStore.file("lyrics_mode.txt")
+    readonly property string offsetPath: modeStore.file("sync_offset.txt")
 
     readonly property string edge: bar.edge
     readonly property bool isPlaying: player.playing
@@ -105,6 +109,7 @@ Item {
     property double googleBlockedUntil: 0
     property double geniusBlockedUntil: 0
     property string displayMode: settings.defaultMode
+    property real syncOffset: settings.syncOffset
     property var translations: []
     property bool translating: false
     property bool translatedFetched: false
@@ -118,7 +123,7 @@ Item {
     property bool romFetched: false
 
     readonly property string trackKey: player.title + "|" + player.artist + "|" + player.albumTitle
-    readonly property real lyricSec: Math.max(0, elapsedSec + settings.syncOffset)
+    readonly property real lyricSec: Math.max(0, elapsedSec + syncOffset)
     readonly property int currentIndex: {
         if (synced.length > 0) {
             let index = -1
@@ -1099,6 +1104,10 @@ Item {
         follow(false)
     }
 
+    function adjustSyncOffset(delta: real) {
+        syncOffset = Math.max(-10, Math.min(10, Math.round((syncOffset + delta) * 100) / 100))
+    }
+
     function load() {
         if (player.title === "" || trackKey === requestedKey)
             return
@@ -1259,8 +1268,18 @@ Item {
     Keys.onReturnPressed: togglePopup()
     Keys.onSpacePressed: togglePopup()
 
-    Component.onCompleted: load()
+    Component.onCompleted: {
+        const savedMode = String(FileStore.read(modePath) || "").trim()
+        if (savedMode === "original" || savedMode === "romanized" || savedMode === "translated")
+            displayMode = savedMode
+        const savedOffset = parseFloat(FileStore.read(offsetPath))
+        if (!isNaN(savedOffset))
+            syncOffset = Math.max(-10, Math.min(10, savedOffset))
+        load()
+    }
     Component.onDestruction: popup.hide()
+
+    onSyncOffsetChanged: FileStore.write(offsetPath, String(syncOffset))
 
     onTrackKeyChanged: {
         manualScroll = false
@@ -1285,6 +1304,7 @@ Item {
             follow(false)
     }
     onDisplayModeChanged: {
+        FileStore.write(modePath, displayMode)
         manualScroll = false
         resumeFollowTimer.stop()
         if (fetchState === "ok") {
@@ -1418,6 +1438,64 @@ Item {
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
             onClicked: tBtn.tapped()
+        }
+    }
+
+    // « earlier / later » pill: tap to step sync offset, hold to keep stepping
+    component OffsetButton: Rectangle {
+        id: oBtn
+
+        property string label: ""
+        property real delta: 0.1
+
+        implicitWidth: oLbl.implicitWidth + 22
+        implicitHeight: 28
+        radius: 8
+        color: oHover.pressed ? Qt.alpha(lyrics.settings.accentColor, 0.35)
+            : oHover.containsMouse ? lyrics.settings.hoverColor : lyrics.settings.cardColor
+        border.width: 1
+        border.color: lyrics.settings.cardBorderColor
+        scale: oHover.pressed ? 0.96 : 1
+
+        Behavior on color {
+            ColorAnimation { duration: 120; easing.type: Easing.OutCubic }
+        }
+        Behavior on scale {
+            NumberAnimation { duration: 90; easing.type: Easing.OutCubic }
+        }
+
+        Label {
+            id: oLbl
+
+            anchors.centerIn: parent
+            text: oBtn.label
+            color: lyrics.settings.textColor
+            font.family: lyrics.settings.popupSmallFont.family
+            font.pixelSize: 12
+            font.weight: 600
+            font.variableAxes: lyrics.settings.popupSmallFont.variableAxes
+        }
+
+        Timer {
+            id: oRepeat
+
+            interval: 65
+            repeat: true
+            onTriggered: lyrics.adjustSyncOffset(oBtn.delta)
+        }
+
+        MouseArea {
+            id: oHover
+
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onPressed: {
+                lyrics.adjustSyncOffset(oBtn.delta)
+                oRepeat.restart()
+            }
+            onReleased: oRepeat.stop()
+            onCanceled: oRepeat.stop()
         }
     }
 
@@ -1910,16 +1988,6 @@ Item {
                             id: syncRow
 
                             anchors.centerIn: parent
-                            spacing: 5
-
-                            Label {
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: lyrics.theme.icons.syncNow
-                                color: lyrics.settings.textOnAccentColor
-                                font.family: lyrics.theme.iconFontFamily
-                                font.pixelSize: 13 + lyrics.theme.iconSizeAdjust
-                                font.weight: 600
-                            }
 
                             Label {
                                 anchors.verticalCenter: parent.verticalCenter
@@ -1966,6 +2034,40 @@ Item {
                             color: lyrics.settings.secondaryTextColor
                             font: lyrics.settings.popupSmallFont
                         }
+                    }
+                }
+
+                // ── Sync Offset: shift lyrics earlier/later (click value resets to 0) ──
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+
+                    OffsetButton {
+                        label: "« earlier"
+                        delta: 0.1
+                    }
+
+                    Label {
+                        Layout.fillWidth: true
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                        text: lyrics.syncOffset.toFixed(2) + "s"
+                        color: lyrics.settings.textColor
+                        font.family: lyrics.settings.popupSmallFont.family
+                        font.pixelSize: 12
+                        font.weight: 600
+                        font.variableAxes: lyrics.settings.popupSmallFont.variableAxes
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: lyrics.syncOffset = 0
+                        }
+                    }
+
+                    OffsetButton {
+                        label: "later »"
+                        delta: -0.1
                     }
                 }
 
