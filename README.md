@@ -10,6 +10,10 @@
 
 ![matter bar](screenshots/bar.png)
 
+![Wallpapers manager](screenshots/wallpaper-manager.png)
+
+<p align="center"><img src="screenshots/lyrics.png" alt="Lyrics popup with sync offset controls" width="420"></p>
+
 ## Requirements
 
 - Windows 10/11
@@ -99,6 +103,8 @@ widgets/
   Wallpapers/            Wallpapers manager (Wallpaper Engine + Workshop, Wallhaven, Gallery, Favorites)
 screenshots/
   bar.png                screenshot of the bar
+  wallpaper-manager.png  Wallpapers manager (Workshop browse + hero preview)
+  lyrics.png             Lyrics popup with sync offset controls
 ```
 
 ## Notes
