@@ -358,6 +358,8 @@ Item {
     readonly property string wallhavenCfgPath: dataStore.file("wallhaven.json")
     readonly property string hiddenPath: dataStore.file("hidden.json")
     readonly property string wePlaybackStatePath: dataStore.file("we_playback_state.json")
+    readonly property string staticWallpaperStatePath: dataStore.file("static_wallpaper.txt")
+    property string staticWallpaperPath: ""
     readonly property string whCacheDir: dataStore.file("wallhaven_cache")
     readonly property string wePropsOverridesPath: dataStore.file("we_props_overrides.json")
 
@@ -1138,6 +1140,21 @@ Item {
 
     function saveWePlaybackState() {
         FileStore.write(wePlaybackStatePath, JSON.stringify({ muted: weMuted, paused: wePaused }))
+    }
+
+    // Last static wallpaper applied through YASB (full-screen applies only).
+    // OS registry alone is not enough at boot: WE autostart covers the
+    // desktop with its worker window, so boot-settle re-asserts this state.
+    function loadStaticWallpaperState() {
+        try {
+            const raw = String(FileStore.read(staticWallpaperStatePath) || "").trim()
+            if (raw !== "" && FileStore.exists(raw))
+                staticWallpaperPath = raw
+        } catch (e) {}
+    }
+
+    function saveStaticWallpaperState() {
+        FileStore.write(staticWallpaperStatePath, staticWallpaperPath || "")
     }
 
     function hideItem(item: var) {
@@ -1975,6 +1992,10 @@ Item {
             return false
         const ok = screen < 0 ? library.setWallpaper(filePath) : library.setWallpaperOn(filePath, screen)
         if (ok) {
+            if (screen < 0) {
+                staticWallpaperPath = filePath
+                saveStaticWallpaperState()
+            }
             if (weActive || weRunning)
                 closeWeWallpaper(screen, false)
             if (screen < 0) {
@@ -2059,6 +2080,10 @@ Item {
         // preview popup on success unless turned off in Settings. Assigned
         // (not just set) so toggling the setting mid-flight is honored.
         weClosePreviewAfterApply = closePreviewOnApply
+        if (screen < 0 && staticWallpaperPath !== "") {
+            staticWallpaperPath = ""
+            saveStaticWallpaperState()
+        }
         if (weApplyProc.running) {
             pendingWeApply = { item: item, screen: screen }
             return
@@ -3090,6 +3115,7 @@ Item {
         loadHidden()
         loadWePlaybackState()
         loadWePropsOverrides()
+        loadStaticWallpaperState()
         scanWallpaperEngine()
         refreshLocalMtimes()
         syncCurrentPalette()
@@ -3300,7 +3326,7 @@ Item {
             console.warn("wallpaper-engine.ps1 -Scan", weScanProc.error)
             if (!wallpapers.weBootSettled && wallpapers.weBootScanRetries < 3) {
                 wallpapers.weBootScanRetries++
-                wallpapers.weBootRescanTimer.restart()
+                weBootRescanTimer.restart()
             }
         }
         onFinished: {
@@ -3341,11 +3367,27 @@ Item {
                 wallpapers.weBootScanRetries = 0
                 if (wallpapers.weActiveProjectPath !== wallpapers.weSeenActivePath) {
                     wallpapers.weSeenActivePath = wallpapers.weActiveProjectPath
-                    wallpapers.scheduleWeRestore()
+                    if (wallpapers.staticWallpaperPath !== "") {
+                        // Last YASB-applied state was a static wallpaper, but
+                        // WE autostarted at boot and covers the desktop with
+                        // its worker window (often black while starting):
+                        // stop WE and re-assert the static wallpaper instead
+                        // of restoring WE playback state
+                        wallpapers.closeWeWallpaper(-1, true)
+                        library.setWallpaper(wallpapers.staticWallpaperPath)
+                    } else {
+                        wallpapers.scheduleWeRestore()
+                    }
                 }
             } else if (wallpapers.weInstalled && !wallpapers.weBootSettled && wallpapers.weBootScanRetries < 3) {
                 wallpapers.weBootScanRetries++
-                wallpapers.weBootRescanTimer.restart()
+                weBootRescanTimer.restart()
+            } else if (wallpapers.weInstalled && !wallpapers.weBootSettled && wallpapers.staticWallpaperPath !== "" && wallpapers.weRunning) {
+                // WE is up but never became active (black worker window):
+                // after the bounded boot retries, stop it so the static shows
+                wallpapers.weBootSettled = true
+                wallpapers.closeWeWallpaper(-1, true)
+                library.setWallpaper(wallpapers.staticWallpaperPath)
             }
             // Downloads-panel "Apply" on a just-finished download whose scan
             // was stale: consume the queued auto-apply once the item appears
