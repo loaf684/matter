@@ -17,6 +17,8 @@
 #   -ApplyProperties <json>           Apply properties live via -control applyProperties
 #   -Control <cmd>                    pause | play | stop | mute | unmute | nextWallpaper | openUI
 #   -GetGlobalSettings                Read global Wallpaper Engine settings from config.json
+#   -SetAutostart <true|false>        Sync WE's autostart flag with the last-applied intent
+#   -SetStatic <image>                Set a static wallpaper straight via SPI (no transition)
 #   -SetGlobalSettings <json>         Save global WE settings to config.json (restarts WE cleanly)
 param(
     [switch]$Scan,
@@ -34,6 +36,8 @@ param(
     [string]$Control = "",
     [switch]$GetGlobalSettings,
     [string]$SetGlobalSettings = "",
+    [string]$SetAutostart = "",
+    [string]$SetStatic = "",
     [string]$ScanMtimes = ""
 )
 
@@ -423,6 +427,68 @@ function Get-GlobalSettingsObj([string]$ConfigPath) {
     return $defaults
 }
 
+function Set-WeAutostartValue([string]$ConfigPath, [bool]$Value) {
+    if (-not $ConfigPath -or -not (Test-Path -LiteralPath $ConfigPath)) { return $false }
+    try {
+        Copy-Item -LiteralPath $ConfigPath -Destination ($ConfigPath + ".yasb.bak") -Force
+        $raw = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8)
+        $cfg = $raw | ConvertFrom-Json
+        $userEntry = Get-WeUserConfigEntry $cfg
+        if (-not $userEntry -or -not $userEntry.general -or -not $userEntry.general.user) { return $false }
+        $u = $userEntry.general.user
+        if ($u.PSObject.Properties["autostart"]) {
+            $u.autostart = $Value
+        } else {
+            $u | Add-Member -NotePropertyName autostart -NotePropertyValue $Value -Force
+        }
+        $outJson = $cfg | ConvertTo-Json -Depth 16
+        [System.IO.File]::WriteAllText($ConfigPath, $outJson, [System.Text.UTF8Encoding]::new($false))
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Stop-WeProcess {
+    # Graceful only: WM_CLOSE + bounded poll for a clean exit (WE flushes
+    # its config and clears faultyShutdown). Never force-kills — a force
+    # kill marks WE faulty and the service relaunches it in -safe mode,
+    # which is exactly the boot "crash" state this must avoid. Returns
+    # $true when WE is gone (or was never running).
+    $procs = @(Get-Process -Name "wallpaper64", "wallpaper32" -ErrorAction SilentlyContinue)
+    if ($procs.Count -eq 0) { return $true }
+    foreach ($proc in $procs) {
+        try { [void]$proc.CloseMainWindow() } catch {}
+    }
+    for ($i = 0; $i -lt 13; $i++) {
+        if (-not (Get-Process -Name "wallpaper64", "wallpaper32" -ErrorAction SilentlyContinue)) { return $true }
+        Start-Sleep -Milliseconds 200
+    }
+    return $false
+}
+
+function Reset-WeFaultyShutdown {
+    try {
+        Set-ItemProperty -Path "HKCU:\Software\WallpaperEngine" -Name "faultyShutdown" -Value 0 -ErrorAction SilentlyContinue
+    } catch {}
+}
+
+function Restart-WeProcess {
+    # Last-resort stop for paths that must restart WE (explicit settings
+    # save / autostart-on / -safe recovery): graceful WM_CLOSE first, and
+    # only if WE ignored it, force-kill — then clear the faulty-shutdown
+    # flag that a force-kill would otherwise leave behind. Boot/static
+    # paths must never call this.
+    if (Stop-WeProcess) { return $true }
+    Get-Process -Name "wallpaper64", "wallpaper32" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    for ($i = 0; $i -lt 15; $i++) {
+        if (-not (Get-Process -Name "wallpaper64", "wallpaper32" -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 150
+    }
+    Reset-WeFaultyShutdown
+    return [bool](-not (Get-Process -Name "wallpaper64", "wallpaper32" -ErrorAction SilentlyContinue))
+}
+
 function Get-ActiveWeFromConfig([string]$ConfigPath) {
     $result = [PSCustomObject]@{
         ActiveDir         = ""
@@ -689,6 +755,105 @@ if ($Control) {
     return
 }
 
+# ── -SetAutostart mode ───────────────────────────────────────────────────────
+# Sync WE's own autostart flag with YASB's last-applied intent. Turning it off
+# (static choice) stops WE from reclaiming the desktop at the next boot; it
+# also stops any currently shown WE wallpaper. Editing the config needs WE
+# stopped first (it rewrites config.json on exit): static intent exits WE
+# gracefully only, while turning autostart back on may restart WE as a last
+# resort (see Restart-WeProcess) and relaunches it if it was running.
+if ($SetAutostart -ne "") {
+    if (-not $we.Installed -or -not (Test-Path -LiteralPath $we.ConfigPath)) {
+        Write-Output (ConvertTo-AsciiJson @{ ok = $false; error = "Wallpaper Engine config.json not found" })
+        return
+    }
+    $desired = ($SetAutostart -ieq "true" -or $SetAutostart -ieq "1")
+    $wasRunning = [bool](Get-Process -Name "wallpaper64", "wallpaper32" -ErrorAction SilentlyContinue)
+    $wasActive = Test-WeDesktopWindowActive
+    $current = Normalize-BoolVal ((Get-GlobalSettingsObj $we.ConfigPath).autostart) $true
+    if ($current -eq $desired) {
+        if (-not $desired -and $wasRunning) {
+            & $we.Exe -control stop 2>$null
+        }
+        Write-Output (ConvertTo-AsciiJson @{
+            ok        = $true
+            changed   = $false
+            autostart = $desired
+            settings  = (Get-GlobalSettingsObj $we.ConfigPath)
+        })
+        return
+    }
+    $exitedCleanly = $true
+    if ($wasRunning -and -not $desired) {
+        # Static intent: graceful exit only, never force (a force-kill
+        # marks WE faulty -> windowless -safe relaunch next boot). Edit
+        # best-effort either way: the boot fast-stop is the real
+        # protection, this flag is belt-and-suspenders.
+        $exitedCleanly = Stop-WeProcess
+    } elseif ($wasRunning) {
+        $exitedCleanly = Restart-WeProcess
+    }
+    if (-not (Set-WeAutostartValue $we.ConfigPath $desired)) {
+        Write-Output (ConvertTo-AsciiJson @{ ok = $false; error = "Failed to update Wallpaper Engine config.json" })
+        return
+    }
+    $relaunched = $false
+    if ($desired -and $wasRunning) {
+        Start-Process -FilePath $we.Exe -WindowStyle Hidden
+        $relaunched = $true
+        [void](Test-WeDesktopWindowActive)
+        for ($i = 0; $i -lt 25; $i++) {
+            Start-Sleep -Milliseconds 200
+            try { if ([YasbWpeProbe]::HasTrayWindow()) { break } } catch {}
+        }
+        if (-not $wasActive) {
+            Start-Sleep -Milliseconds 350
+            [void](Invoke-WeExeRaw $we.Exe "-control stop")
+        }
+    }
+    Write-Output (ConvertTo-AsciiJson @{
+        ok         = $true
+        changed    = $true
+        autostart  = $desired
+        relaunched = $relaunched
+        exited     = $exitedCleanly
+        settings   = (Get-GlobalSettingsObj $we.ConfigPath)
+    })
+    return
+}
+
+# ── -SetStatic mode ──────────────────────────────────────────────────────────
+# Set a static wallpaper straight via SPI_SETDESKWALLPAPER: no transition
+# window and no blank phase (boot enforcement only). Fast path: if the
+# registry already points at this file, Windows is already showing it once
+# WE stops — skip the SPI call (and its Add-Type compile) entirely.
+if ($SetStatic -ne "") {
+    $target = Normalize-FullPath $SetStatic
+    if (-not $target -or -not (Test-Path -LiteralPath $target -PathType Leaf)) {
+        Write-Output (ConvertTo-AsciiJson @{ ok = $false; error = "static wallpaper file not found" })
+        return
+    }
+    $regWallpaper = (Get-ItemProperty "HKCU:\Control Panel\Desktop" -ErrorAction SilentlyContinue).Wallpaper
+    if ($regWallpaper -and (Normalize-FullPath $regWallpaper).Equals($target, [System.StringComparison]::OrdinalIgnoreCase)) {
+        Write-Output (ConvertTo-AsciiJson @{ ok = $true; already = $true; path = $target })
+        return
+    }
+    if (-not ("YasbStaticWallpaper" -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class YasbStaticWallpaper {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool SystemParametersInfoW(uint uiAction, uint uiParam, string pvParam, uint fWinIni);
+}
+"@
+    }
+    $okSet = [YasbStaticWallpaper]::SystemParametersInfoW(20, 0, $target, 0x01 -bor 0x02)
+    Write-Output (ConvertTo-AsciiJson @{ ok = [bool]$okSet; path = $target })
+    return
+}
+
 # ── -GetGlobalSettings mode ──────────────────────────────────────────────────
 if ($GetGlobalSettings) {
     $settings = Get-GlobalSettingsObj $we.ConfigPath
@@ -717,17 +882,12 @@ if ($SetGlobalSettings) {
     $wasRunning = [bool](Get-Process -Name "wallpaper64", "wallpaper32" -ErrorAction SilentlyContinue)
     $wasActive = Test-WeDesktopWindowActive
 
-    # Gracefully stop WE first so it flushes its own config.json and doesn't overwrite our edit on exit
-    if ($wasRunning) {
-        Get-Process -Name "wallpaper64", "wallpaper32" -ErrorAction SilentlyContinue | ForEach-Object {
-            try { [void]$_.CloseMainWindow() } catch {}
-        }
-        Start-Sleep -Milliseconds 350
-        Get-Process -Name "wallpaper64", "wallpaper32" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-        for ($i = 0; $i -lt 15; $i++) {
-            if (-not (Get-Process -Name "wallpaper64", "wallpaper32" -ErrorAction SilentlyContinue)) { break }
-            Start-Sleep -Milliseconds 150
-        }
+    # Stop WE first so it flushes its own config.json and doesn't overwrite
+    # our edit on exit: graceful WM_CLOSE first, force only as last resort
+    # (with faulty-shutdown reset). Abort rather than edit under a live WE.
+    if ($wasRunning -and -not (Restart-WeProcess)) {
+        Write-Output (ConvertTo-AsciiJson @{ ok = $false; error = "Wallpaper Engine did not exit; settings not saved" })
+        return
     }
 
     try {
@@ -1016,16 +1176,25 @@ if ($ApplyProperties) {
 
 # ── -Close mode ──────────────────────────────────────────────────────────────
 if ($Close) {
+    $closed = $false
     if ($we.Installed -and $we.Running) {
+        $closed = $true
         if ($Monitor -ge 0) {
             & $we.Exe -control closeWallpaper -monitor "$Monitor" 2>$null
         } else {
             # Use -control stop when clearing all monitors so WE does not reclaim
             # the desktop when Windows broadcasts WM_SETTINGCHANGE (SPI_SETDESKWALLPAPER).
-            & $we.Exe -control stop 2>$null
+            # A still-loading WE ignores stop as "reentrant", so retry while
+            # its desktop window is still up (bounded; never force-kill here).
+            for ($attempt = 1; $attempt -le 4; $attempt++) {
+                & $we.Exe -control stop 2>$null
+                if ($attempt -eq 4) { break }
+                Start-Sleep -Milliseconds 400
+                if (-not (Test-WeDesktopWindowActive)) { break }
+            }
         }
     }
-    Write-Output (ConvertTo-AsciiJson @{ ok = $true; closed = ($we.Installed -and $we.Running) })
+    Write-Output (ConvertTo-AsciiJson @{ ok = $true; closed = $closed })
     return
 }
 
@@ -1041,8 +1210,37 @@ if ($Apply) {
         return
     }
 
+    # A previous force-kill (or crash) left WE in windowless -safe mode:
+    # openWallpaper is ignored there, so restart it cleanly first.
+    try {
+        $weProcNow = Get-CimInstance Win32_Process -Filter "Name='wallpaper64.exe' OR Name='wallpaper32.exe'" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($weProcNow -and $weProcNow.CommandLine -match "-safe") {
+            if ((Restart-WeProcess)) {
+                Reset-WeFaultyShutdown
+                Start-Process -FilePath $we.Exe -WindowStyle Hidden
+                [void](Test-WeDesktopWindowActive)
+                for ($i = 0; $i -lt 30; $i++) {
+                    Start-Sleep -Milliseconds 200
+                    try {
+                        if ([YasbWpeProbe]::HasTrayWindow()) { break }
+                    } catch {}
+                }
+                Start-Sleep -Milliseconds 350
+            }
+        }
+    } catch {}
+
     # Ensure Wallpaper Engine is running before sending -control openWallpaper
     if (-not $we.Running) {
+        # Dead WE: re-enable its autostart so this live choice survives the
+        # next boot. Safe here because WE is not running to overwrite the
+        # config edit on exit; a running WE keeps whatever the user set.
+        try {
+            $curAuto = Normalize-BoolVal ((Get-GlobalSettingsObj $we.ConfigPath).autostart) $true
+            if (-not $curAuto) {
+                [void](Set-WeAutostartValue $we.ConfigPath $true)
+            }
+        } catch {}
         Start-Process -FilePath $we.Exe -WindowStyle Hidden
         [void](Test-WeDesktopWindowActive)
         for ($i = 0; $i -lt 30; $i++) {

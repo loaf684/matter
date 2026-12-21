@@ -239,6 +239,12 @@ Item {
     property string weSeenActivePath: ""
     property bool weBootSettled: false
     property int weBootScanRetries: 0
+    // Last wallpaper applied through this widget: "static" (intentWallpaperPath
+    // is the image) or "we" (a project.json). Persisted because WE autostarts
+    // at boot and re-grabs the desktop with its config-selected wallpaper,
+    // silently replacing a static choice it knows nothing about.
+    property string intentKind: ""
+    property string intentWallpaperPath: ""
     property var weControlQueue: []
     property var pendingWeApply: null
     property int stateRev: 0
@@ -358,8 +364,7 @@ Item {
     readonly property string wallhavenCfgPath: dataStore.file("wallhaven.json")
     readonly property string hiddenPath: dataStore.file("hidden.json")
     readonly property string wePlaybackStatePath: dataStore.file("we_playback_state.json")
-    readonly property string staticWallpaperStatePath: dataStore.file("static_wallpaper.txt")
-    property string staticWallpaperPath: ""
+    readonly property string lastIntentFilePath: dataStore.file("last_wallpaper_intent.json")
     readonly property string whCacheDir: dataStore.file("wallhaven_cache")
     readonly property string wePropsOverridesPath: dataStore.file("we_props_overrides.json")
 
@@ -1142,19 +1147,105 @@ Item {
         FileStore.write(wePlaybackStatePath, JSON.stringify({ muted: weMuted, paused: wePaused }))
     }
 
-    // Last static wallpaper applied through YASB (full-screen applies only).
-    // OS registry alone is not enough at boot: WE autostart covers the
-    // desktop with its worker window, so boot-settle re-asserts this state.
-    function loadStaticWallpaperState() {
+    function loadLastIntent() {
         try {
-            const raw = String(FileStore.read(staticWallpaperStatePath) || "").trim()
-            if (raw !== "" && FileStore.exists(raw))
-                staticWallpaperPath = raw
+            const raw = FileStore.read(lastIntentFilePath)
+            if (!raw)
+                return
+            const parsed = JSON.parse(raw)
+            if (parsed && (parsed.kind === "static" || parsed.kind === "we")) {
+                intentKind = parsed.kind
+                intentWallpaperPath = parsed.path || ""
+            }
         } catch (e) {}
     }
 
-    function saveStaticWallpaperState() {
-        FileStore.write(staticWallpaperStatePath, staticWallpaperPath || "")
+    function saveLastIntent(kind: string, path: string) {
+        intentKind = kind || ""
+        intentWallpaperPath = path || ""
+        try {
+            FileStore.write(lastIntentFilePath, JSON.stringify({ kind: intentKind, path: intentWallpaperPath }))
+        } catch (e) {}
+    }
+
+    // Boot scans keep retrying while WE's own autostart may still be on its
+    // way; a static intent gets a longer window because that autostart is
+    // exactly what must be caught and undone.
+    function bootMaxRetries(): int {
+        return intentKind === "static" ? 6 : 3
+    }
+
+    // A WE autostart won the desktop over the user's static choice during
+    // boot. Re-assert the static wallpaper so the boot ends on what the
+    // user last picked, not black or whatever WE had selected.
+    function enforceStaticIntentAtBoot() {
+        if (intentKind !== "static")
+            return
+        if (intentWallpaperPath !== "" && FileStore.exists(intentWallpaperPath)) {
+            // Stop WE first, then set the static straight (no transition):
+            // the registry wallpaper is normally already this file, so the
+            // desktop is correct the moment WE lets go — no blank phase.
+            if (weActive || weRunning) {
+                closeWeWallpaper(-1, false, true, intentWallpaperPath)
+            } else {
+                setStaticStraight(intentWallpaperPath)
+                setWeAutostart(false)
+            }
+        } else {
+            // Saved static file is gone: stop WE so the registry wallpaper
+            // shows through, and forget the stale intent.
+            saveLastIntent("", "")
+            closeWeWallpaper(-1, false, true, "")
+        }
+    }
+
+    // Earliest possible boot action for a static intent: stop any WE
+    // autostart before the first full scan finishes. PS -Close retries
+    // stop while WE's window is up (a loading WE ignores the first stop
+    // as "reentrant"); the desktop then falls back to the registry
+    // static underneath — straight, no transition, no blank.
+    // (The WE service relaunches WE next boot regardless of the config
+    // autostart flag, so this runs every boot. Never force-kill WE here:
+    // that marks it faulty and it relaunches in -safe mode.)
+    function stopWeForStaticBoot() {
+        const script = widgetFile("wallpaper-engine.ps1")
+        if (script === "" || weCloseProc.running)
+            return
+        weCloseProc.syncAfter = false
+        weCloseProc.closedAll = true
+        weCloseProc.autostartOffAfter = true
+        weCloseProc.staticAfterClose = (intentWallpaperPath !== "" && FileStore.exists(intentWallpaperPath)) ? intentWallpaperPath : ""
+        weCloseProc.command = [
+            "powershell", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
+            "-File", script, "-Close"
+        ]
+        weCloseProc.run()
+    }
+
+    function setStaticStraight(filePath: string) {
+        if (!filePath || weStaticSetProc.running)
+            return
+        const script = widgetFile("wallpaper-engine.ps1")
+        if (script === "")
+            return
+        weStaticSetProc.command = [
+            "powershell", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
+            "-File", script, "-SetStatic", filePath
+        ]
+        weStaticSetProc.run()
+    }
+
+    function setWeAutostart(on: bool) {
+        if (!weInstalled || weAutostartProc.running)
+            return
+        const script = widgetFile("wallpaper-engine.ps1")
+        if (script === "")
+            return
+        weAutostartProc.command = [
+            "powershell", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
+            "-File", script, "-SetAutostart", on ? "true" : "false"
+        ]
+        weAutostartProc.run()
     }
 
     function hideItem(item: var) {
@@ -1993,11 +2084,17 @@ Item {
         const ok = screen < 0 ? library.setWallpaper(filePath) : library.setWallpaperOn(filePath, screen)
         if (ok) {
             if (screen < 0) {
-                staticWallpaperPath = filePath
-                saveStaticWallpaperState()
+                // Remember the static choice and turn WE's own autostart
+                // off, so the next boot cannot reclaim the desktop (the
+                // autostart flip runs after -Close stops WE; see weCloseProc).
+                saveLastIntent("static", filePath)
+                if (weActive || weRunning)
+                    closeWeWallpaper(screen, false, true, "")
+                else
+                    setWeAutostart(false)
+            } else if (weActive || weRunning) {
+                closeWeWallpaper(screen, false, false, "")
             }
-            if (weActive || weRunning)
-                closeWeWallpaper(screen, false)
             if (screen < 0) {
                 const normFile = normalizePath(filePath)
                 const normCache = normalizePath(whCacheDir) + "\\"
@@ -2080,10 +2177,6 @@ Item {
         // preview popup on success unless turned off in Settings. Assigned
         // (not just set) so toggling the setting mid-flight is honored.
         weClosePreviewAfterApply = closePreviewOnApply
-        if (screen < 0 && staticWallpaperPath !== "") {
-            staticWallpaperPath = ""
-            saveStaticWallpaperState()
-        }
         if (weApplyProc.running) {
             pendingWeApply = { item: item, screen: screen }
             return
@@ -2109,6 +2202,7 @@ Item {
         weRunning = true
         weActive = true
         weActiveProjectPath = item.path
+        saveLastIntent("we", item.path)
         weActivePreviewPath = item.previewPath || ""
         stateRev++
         if (screen < 0)
@@ -2117,7 +2211,16 @@ Item {
         weApplyProc.run()
     }
 
-    function closeWeWallpaper(screen: int, syncAfter: bool) {
+    function closeWeWallpaper(screen: int, syncAfter: bool, autostartOffAfter: bool, staticAfterClose: string) {
+        if (weCloseProc.running) {
+            // A close is already in flight: fold the follow-ups into it
+            // instead of replacing its command mid-run.
+            if (autostartOffAfter)
+                weCloseProc.autostartOffAfter = true
+            if (staticAfterClose)
+                weCloseProc.staticAfterClose = staticAfterClose
+            return
+        }
         if (!weInstalled || (!weRunning && !weActive))
             return
         const script = widgetFile("wallpaper-engine.ps1")
@@ -2125,6 +2228,8 @@ Item {
             return
         weCloseProc.syncAfter = syncAfter
         weCloseProc.closedAll = screen < 0
+        weCloseProc.autostartOffAfter = !!autostartOffAfter
+        weCloseProc.staticAfterClose = staticAfterClose || ""
         const args = [
             "powershell", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
             "-File", script,
@@ -3114,8 +3219,10 @@ Item {
         loadWallhavenConfig()
         loadHidden()
         loadWePlaybackState()
+        loadLastIntent()
+        if (intentKind === "static")
+            stopWeForStaticBoot()
         loadWePropsOverrides()
-        loadStaticWallpaperState()
         scanWallpaperEngine()
         refreshLocalMtimes()
         syncCurrentPalette()
@@ -3324,7 +3431,7 @@ Item {
         onFailed: {
             wallpapers.weScanning = false
             console.warn("wallpaper-engine.ps1 -Scan", weScanProc.error)
-            if (!wallpapers.weBootSettled && wallpapers.weBootScanRetries < 3) {
+            if (!wallpapers.weBootSettled && wallpapers.weBootScanRetries < wallpapers.bootMaxRetries()) {
                 wallpapers.weBootScanRetries++
                 weBootRescanTimer.restart()
             }
@@ -3362,32 +3469,53 @@ Item {
             // Boot/external-switch restore: push persisted mute/pause and
             // per-wallpaper overrides once WE is actually rendering (it may
             // autostart after YASB, hence bounded re-scans until it settles).
-            if (wallpapers.weActive && wallpapers.weActiveProjectPath !== "") {
+            if (!wallpapers.weBootSettled && wallpapers.intentKind === "static" && wallpapers.weActive) {
+                // WE autostarted ahead of this scan and grabbed the desktop
+                // over the user's last static choice: undo it instead of
+                // restoring WE mute/pause onto a wallpaper that should not
+                // be showing at all.
                 wallpapers.weBootSettled = true
                 wallpapers.weBootScanRetries = 0
+                wallpapers.enforceStaticIntentAtBoot()
+            } else if (wallpapers.weActive && wallpapers.weActiveProjectPath !== "") {
+                const firstBootSettle = !wallpapers.weBootSettled
+                wallpapers.weBootSettled = true
+                wallpapers.weBootScanRetries = 0
+                if (firstBootSettle && wallpapers.intentKind === "")
+                    wallpapers.saveLastIntent("we", wallpapers.weActiveProjectPath)
                 if (wallpapers.weActiveProjectPath !== wallpapers.weSeenActivePath) {
                     wallpapers.weSeenActivePath = wallpapers.weActiveProjectPath
-                    if (wallpapers.staticWallpaperPath !== "") {
-                        // Last YASB-applied state was a static wallpaper, but
-                        // WE autostarted at boot and covers the desktop with
-                        // its worker window (often black while starting):
-                        // stop WE and re-assert the static wallpaper instead
-                        // of restoring WE playback state
-                        wallpapers.closeWeWallpaper(-1, true)
-                        library.setWallpaper(wallpapers.staticWallpaperPath)
-                    } else {
-                        wallpapers.scheduleWeRestore()
-                    }
+                    wallpapers.scheduleWeRestore()
                 }
-            } else if (wallpapers.weInstalled && !wallpapers.weBootSettled && wallpapers.weBootScanRetries < 3) {
+            } else if (wallpapers.weInstalled && !wallpapers.weBootSettled && wallpapers.weBootScanRetries < wallpapers.bootMaxRetries()) {
                 wallpapers.weBootScanRetries++
                 weBootRescanTimer.restart()
-            } else if (wallpapers.weInstalled && !wallpapers.weBootSettled && wallpapers.staticWallpaperPath !== "" && wallpapers.weRunning) {
-                // WE is up but never became active (black worker window):
-                // after the bounded boot retries, stop it so the static shows
+            } else if (!wallpapers.weBootSettled) {
+                // Boot retries exhausted with WE nowhere to be seen: settle
+                // and, on first ever run, seed the intent from whatever
+                // static wallpaper Windows currently has so later boots
+                // enforce correctly.
                 wallpapers.weBootSettled = true
-                wallpapers.closeWeWallpaper(-1, true)
-                library.setWallpaper(wallpapers.staticWallpaperPath)
+                wallpapers.weBootScanRetries = 0
+                if (wallpapers.intentKind === "") {
+                    const scrName = wallpapers.Screen ? wallpapers.Screen.name : ""
+                    const idx = library.currentIndex(scrName)
+                    if (idx >= 0 && idx < library.images.length) {
+                        wallpapers.saveLastIntent("static", library.images[idx].path)
+                    } else {
+                        // YASB core records the last static it set here; a
+                        // Wallhaven cache file may not be in the gallery
+                        // folders, so library.currentIndex can miss it.
+                        const coreStatic = String(FileStore.read(wallpapers.dataStore.file("static_wallpaper.txt")) || "").trim()
+                        if (coreStatic !== "" && FileStore.exists(coreStatic))
+                            wallpapers.saveLastIntent("static", coreStatic)
+                    }
+                }
+                // Retries exhausted with WE up but never active (tray-only
+                // or an undetected loading window): still enforce a static
+                // intent once, instead of settling with WE left running.
+                if (wallpapers.intentKind === "static" && wallpapers.weRunning)
+                    wallpapers.enforceStaticIntentAtBoot()
             }
             // Downloads-panel "Apply" on a just-finished download whose scan
             // was stale: consume the queued auto-apply once the item appears
@@ -3465,10 +3593,23 @@ Item {
 
         property bool syncAfter: false
         property bool closedAll: true
+        property bool autostartOffAfter: false
+        property string staticAfterClose: ""
 
         format: "json"
         timeout: 8000
-        onFailed: console.warn("wallpaper-engine.ps1 -Close", weCloseProc.error)
+        onFailed: {
+            console.warn("wallpaper-engine.ps1 -Close", weCloseProc.error)
+            if (autostartOffAfter) {
+                autostartOffAfter = false
+                wallpapers.setWeAutostart(false)
+            }
+            if (staticAfterClose !== "") {
+                const p = staticAfterClose
+                staticAfterClose = ""
+                wallpapers.setStaticStraight(p)
+            }
+        }
         onFinished: {
             if (closedAll) {
                 wallpapers.weActive = false
@@ -3477,6 +3618,47 @@ Item {
                 wallpapers.stateRev++
             }
             if (syncAfter)
+                wallpapers.syncCurrentPalette()
+            if (autostartOffAfter) {
+                autostartOffAfter = false
+                wallpapers.setWeAutostart(false)
+            }
+            if (staticAfterClose !== "") {
+                const p = staticAfterClose
+                staticAfterClose = ""
+                // Skip the straight-set when WE wasn't even running:
+                // the registry static is already showing.
+                const d = weCloseProc.data
+                if (!d || d.closed !== false)
+                    wallpapers.setStaticStraight(p)
+            }
+        }
+    }
+
+    Process {
+        id: weAutostartProc
+
+        format: "json"
+        timeout: 20000
+        onFailed: console.warn("wallpaper-engine.ps1 -SetAutostart", weAutostartProc.error)
+        onFinished: {
+            const d = weAutostartProc.data
+            if (d && d.ok && d.settings && typeof d.settings.autostart !== "undefined")
+                wallpapers.weGlobalSettings = Object.assign({}, wallpapers.weGlobalSettings, { autostart: !!d.settings.autostart })
+            else if (d && !d.ok)
+                console.warn("wallpaper-engine.ps1 -SetAutostart", d.error || "failed")
+        }
+    }
+
+    Process {
+        id: weStaticSetProc
+
+        format: "json"
+        timeout: 15000
+        onFailed: console.warn("wallpaper-engine.ps1 -SetStatic", weStaticSetProc.error)
+        onFinished: {
+            const d = weStaticSetProc.data
+            if (d && d.ok)
                 wallpapers.syncCurrentPalette()
         }
     }
@@ -10111,7 +10293,7 @@ Item {
                                                 activeColor: wallpapers.theme.colors.critical
                                                 glyph: wallpapers.theme.icons.stop
                                                 tip: qsTr("Stop live wallpaper")
-                                                onTapped: wallpapers.closeWeWallpaper(-1, true)
+                                                onTapped: wallpapers.closeWeWallpaper(-1, true, false, "")
                                             }
 
                                             ToolIconButton {
@@ -13046,7 +13228,7 @@ Item {
                                                     implicitHeight: 28
                                                     label: qsTr("Stop Live")
                                                     glyph: wallpapers.theme.icons.stop
-                                                    onTapped: wallpapers.closeWeWallpaper(-1, true)
+                                                    onTapped: wallpapers.closeWeWallpaper(-1, true, false, "")
                                                 }
 
                                                 ActionPill {
