@@ -14,11 +14,12 @@ bars:
     widgets:
       left:
         - Clock
-        - Lyrics
+        - Weather
         - Wallpapers
       center:
         - Taskbar
       right:
+        - Lyrics
         - Systray
         - Bluetooth
         - Network

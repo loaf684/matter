@@ -6,9 +6,9 @@
 //     main-bar:
 //       layout: macbar
 //       widgets:
-//         left: [Clock, Lyrics, Wallpapers]
+//         left: [Clock, Weather, Wallpapers]
 //         center: [Taskbar]
-//         right: [Systray, Bluetooth, Network, ControlPanel, BatteryIcon, Notifications]
+//         right: [Lyrics, Systray, Bluetooth, Network, ControlPanel, BatteryIcon, Notifications]
 import QtQuick
 import Yasb.Bar
 

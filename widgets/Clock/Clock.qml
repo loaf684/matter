@@ -673,7 +673,7 @@ Label {
         // Fixed to the calendar grid width: the footer text below must wrap
         // inside it instead of stretching the popup (and the whole grid)
         width: 7 * 34 + (clock.settings.showWeekNumbers ? 26 : 0) + 32
-        height: popupContent.implicitHeight + 24
+        height: popupContent.implicitHeight + 22
         anchor: clock
         font: clock.settings.popupFont
         theme: clock.theme
@@ -880,24 +880,33 @@ Label {
                     }
                 }
 
+                // Subtle footer divider matching the header
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.leftMargin: -16
+                    Layout.rightMargin: -16
+                    Layout.topMargin: -2
+                    implicitHeight: 1
+                    color: clock.settings.popupDividerColor
+                }
+
                 Text {
                     Layout.fillWidth: true
-                    // Always reserve two lines so the popup height is stable
-                    // and the text never sits on/clips past the bottom edge
-                    Layout.minimumHeight: 32
+                    Layout.topMargin: -1
+                    Layout.minimumHeight: 16
                     wrapMode: Text.Wrap
+                    verticalAlignment: Text.AlignVCenter
                     text: {
                         const date = clock.hoverDate ?? clock.selectedDate ?? calendar.today
                         if (!date)
                             return ""
-                        const dateText = date.toLocaleDateString(calendar.locale, "ddd, d MMM yyyy")
                         const infos = clock.holidays[clock.dateKey(date)]
                         if (!infos)
-                            return dateText
+                            return date.toLocaleDateString(calendar.locale, "ddd, d MMM yyyy")
                         const suffix = infos[1]
                             ? (clock.holidayCountryCode === "ID" ? " (cuti bersama)" : " (regional / joint leave)")
                             : ""
-                        return `${dateText} — ${infos[0]}${suffix}`
+                        return `${infos[0]}${suffix}`
                     }
                     color: {
                         const date = clock.hoverDate ?? clock.selectedDate ?? calendar.today

@@ -41,11 +41,10 @@ Item {
         property color textOnAccentColor: theme.colors.textOnAccent
         property color cardColor: theme.colors.card
         property color cardBorderColor: theme.colors.cardBorder
-        property color dividerColor: theme.colors.divider
         property color hoverColor: theme.colors.hover
         property font iconFont
         iconFont.family: theme.iconFontFamily
-        iconFont.pixelSize: theme.bar.iconFont.pixelSize + theme.iconSizeAdjust
+        iconFont.pixelSize: 16 + theme.iconSizeAdjust
         iconFont.weight: theme.bar.iconFont.weight
         iconFont.variableAxes: theme.bar.iconFont.variableAxes
 
@@ -80,13 +79,14 @@ Item {
     // Last in-popup Original/Romanized/Translated choice, restored at boot
     readonly property DataFolder modeStore: DataFolder {}
     readonly property string modePath: modeStore.file("lyrics_mode.txt")
-    readonly property string offsetPath: modeStore.file("sync_offset.txt")
+    readonly property string pinPath: modeStore.file("lyrics_pinned.txt")
 
     readonly property string edge: bar.edge
     readonly property bool isPlaying: player.playing
     readonly property bool shown: player.available && (player.playing || popup.visible) && player.title !== ""
+    property bool pinned: false
 
-    // Synced lines as [{time, text}], or plain lines as [text] when no sync exists
+    // Synced lines as [{time, endTime, text, words}], or plain lines as [text] when no sync exists
     property var synced: []
     property var plain: []
     // idle, loading, ok or none for the current track
@@ -95,8 +95,6 @@ Item {
     property int requestId: 0
     // Whether the user manually scrolled away from the active line
     property bool manualScroll: false
-    property bool programmaticScroll: false
-    property real openedAt: 0
     property bool hydrated: false
     // Playback time anchored to real wall-clock (Date.now()) so Qt timer jitter never
     // causes cumulative sync drift, tightly tracked to Windows SMTC (player.position).
@@ -733,7 +731,8 @@ Item {
                 }, settings.browserUserAgent)
             }, settings.browserUserAgent)
         }
-        attempt(0)
+        // Try Apple/Musixmatch word-level sync via LyricsPlus first, then fall back to LRCLIB -> lyrics.ovh
+        loadLyricsPlus(id, title, artist, () => attempt(0))
     }
 
     function fetchRomanized() {
@@ -884,6 +883,37 @@ Item {
         return text.split("\n").map(line => line.trim()).filter(line => line.length > 0)
     }
 
+    function parseEnhancedLrcWords(body: string, lineStart: real): var {
+        const tagRe = /<(\d+):([\d.]+)>/g
+        if (!tagRe.test(body))
+            return null
+        tagRe.lastIndex = 0
+        const rawParts = []
+        let lastIdx = 0
+        let curTime = lineStart
+        let m = tagRe.exec(body)
+        while (m !== null) {
+            const chunk = body.slice(lastIdx, m.index)
+            if (chunk !== "")
+                rawParts.push({ time: curTime, text: chunk })
+            curTime = parseFloat(m[1]) * 60 + parseFloat(m[2])
+            lastIdx = tagRe.lastIndex
+            m = tagRe.exec(body)
+        }
+        const tail = body.slice(lastIdx)
+        if (tail !== "")
+            rawParts.push({ time: curTime, text: tail })
+        if (rawParts.length < 2)
+            return null
+        const syllabus = []
+        for (let i = 0; i < rawParts.length; i++) {
+            const start = rawParts[i].time
+            const end = i + 1 < rawParts.length ? Math.max(start + 0.04, rawParts[i + 1].time) : start + 0.45
+            syllabus.push({ time: start * 1000, duration: (end - start) * 1000, text: rawParts[i].text, isBackground: false })
+        }
+        return buildWordsFromSyllabus(syllabus)
+    }
+
     function parseLrc(text: string): var {
         const out = []
         let offsetSec = 0
@@ -900,14 +930,230 @@ Item {
             }
             if (times.length === 0)
                 continue
-            const body = rawLine.replace(/\[\d+:[\d.]+\]/g, "").trim()
+            const rawBody = rawLine.replace(/\[\d+:[\d.]+\]/g, "").trim()
+            const body = rawBody.replace(/<\d+:[\d.]+>/g, "").replace(/\s{2,}/g, " ").trim()
             if (body === "")
                 continue
-            for (const t of times)
-                out.push({ time: Math.max(0, t - offsetSec), text: body })
+            for (const t of times) {
+                const start = Math.max(0, t - offsetSec)
+                const words = parseEnhancedLrcWords(rawBody, start)
+                out.push({ time: start, endTime: 0, text: body, words: words })
+            }
         }
         out.sort((a, b) => a.time - b.time)
         return out
+    }
+
+    // Group syllable timings into unbreakable visual word tokens (preserving sub-word syllable timing)
+    function buildWordsFromSyllabus(syllabus: var): var {
+        if (!Array.isArray(syllabus) || syllabus.length === 0)
+            return null
+        const tokens = []
+        let cur = null
+        const flush = () => {
+            if (!cur)
+                return
+            let totalLen = 0
+            for (const s of cur.syllables)
+                totalLen += Math.max(1, s.text.length)
+            let accLen = 0
+            for (const s of cur.syllables) {
+                const w = Math.max(1, s.text.length)
+                s.p0 = accLen / totalLen
+                accLen += w
+                s.p1 = accLen / totalLen
+            }
+            tokens.push(cur)
+            cur = null
+        }
+        const isCjkChunk = txt => /[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/.test(txt)
+        for (let i = 0; i < syllabus.length; i++) {
+            const s = syllabus[i]
+            const rawText = String(s.text || "")
+            if (rawText === "")
+                continue
+            const hasLeadingSpace = /^\s+/.test(rawText)
+            const hasTrailingSpace = /\s+$/.test(rawText)
+            const clean = rawText.trim()
+            const sStart = Math.max(0, (Number(s.time) || 0) / 1000)
+            const sDur = Math.max(0.04, (Number(s.duration) || 0) / 1000)
+            const sEnd = sStart + sDur
+            const bg = !!s.isBackground
+
+            if (hasLeadingSpace && cur) {
+                cur.trailingSpace = true
+                flush()
+            }
+            if (clean === "") {
+                if (cur) {
+                    cur.trailingSpace = true
+                    flush()
+                }
+                continue
+            }
+            if (cur && (cur.bg !== bg || isCjkChunk(clean) || isCjkChunk(cur.text)))
+                flush()
+            if (!cur) {
+                cur = {
+                    text: clean,
+                    trailingSpace: hasTrailingSpace,
+                    bg: bg,
+                    start: sStart,
+                    end: sEnd,
+                    syllables: [{ text: clean, start: sStart, end: sEnd, p0: 0, p1: 1 }]
+                }
+            } else {
+                cur.text += clean
+                cur.trailingSpace = hasTrailingSpace
+                cur.start = Math.min(cur.start, sStart)
+                cur.end = Math.max(cur.end, sEnd)
+                cur.syllables.push({ text: clean, start: sStart, end: sEnd, p0: 0, p1: 1 })
+            }
+            if (hasTrailingSpace || isCjkChunk(clean))
+                flush()
+        }
+        flush()
+        if (tokens.length > 0)
+            tokens[tokens.length - 1].trailingSpace = false
+        return tokens.length > 0 ? tokens : null
+    }
+
+    // Smooth estimated word tokens for line-synced lyrics or translated/romanized modes
+    function synthesizeWords(text: string, startSec: real, endSec: real): var {
+        const clean = (text || "").trim()
+        if (clean === "")
+            return []
+        const parts = []
+        if (/\s/.test(clean)) {
+            const split = clean.split(/\s+/).filter(p => p.length > 0)
+            for (let i = 0; i < split.length; i++)
+                parts.push({ text: split[i], trailingSpace: i < split.length - 1 })
+        } else {
+            // CJK or single-token string: split into 1-2 char chunks for smooth sweep
+            const chars = Array.from(clean)
+            const step = chars.length > 10 ? 2 : 1
+            for (let i = 0; i < chars.length; i += step)
+                parts.push({ text: chars.slice(i, i + step).join(""), trailingSpace: false })
+        }
+        if (parts.length === 0)
+            return []
+        const weights = parts.map(p => {
+            const base = Math.max(1, p.text.replace(/[^\p{L}\p{N}]/gu, "").length || p.text.length)
+            const pause = /[,;:\u3001]$/.test(p.text) ? 1.1 : /[.!?\u3002\uFF01\uFF1F]$/.test(p.text) ? 1.4 : 0
+            return base + pause
+        })
+        const totalW = weights.reduce((a, b) => a + b, 0)
+        const dur = Math.max(0.45, endSec - startSec)
+        let cursor = startSec
+        const out = []
+        for (let i = 0; i < parts.length; i++) {
+            const span = dur * (weights[i] / totalW)
+            const wStart = cursor
+            const wEnd = i === parts.length - 1 ? startSec + dur : cursor + span
+            cursor = wEnd
+            out.push({
+                text: parts[i].text,
+                trailingSpace: parts[i].trailingSpace,
+                bg: false,
+                start: wStart,
+                end: Math.max(wStart + 0.04, wEnd),
+                syllables: [{ text: parts[i].text, start: wStart, end: Math.max(wStart + 0.04, wEnd), p0: 0, p1: 1 }]
+            })
+        }
+        return out
+    }
+
+    function wordProgress(word: var, t: real): real {
+        if (!word)
+            return 0
+        if (t <= word.start)
+            return 0
+        if (t >= word.end)
+            return 1
+        const syls = word.syllables
+        if (!syls || syls.length <= 1)
+            return Math.max(0, Math.min(1, (t - word.start) / Math.max(0.03, word.end - word.start)))
+        let p = 0
+        for (let i = 0; i < syls.length; i++) {
+            const s = syls[i]
+            if (t < s.start)
+                break
+            if (t >= s.end) {
+                p = s.p1
+            } else {
+                const frac = Math.max(0, Math.min(1, (t - s.start) / Math.max(0.03, s.end - s.start)))
+                p = s.p0 + (s.p1 - s.p0) * frac
+                break
+            }
+        }
+        return Math.max(0, Math.min(1, p))
+    }
+
+    function parseLyricsPlus(data: var): var {
+        if (!data || !Array.isArray(data.lyrics) || data.lyrics.length === 0)
+            return null
+        const source = String(data.metadata?.source || "").toLowerCase()
+        const lines = []
+        for (let i = 0; i < data.lyrics.length; i++) {
+            const entry = data.lyrics[i]
+            const text = String(entry?.text || "").trim()
+            if (text === "")
+                continue
+            const start = Math.max(0, (Number(entry.time) || 0) / 1000)
+            const dur = Math.max(0, (Number(entry.duration) || 0) / 1000)
+            // Skip stray credit headers from non-Apple catalogs at the very start
+            if (start < 3.0 && source !== "apple" && /^(lyrics\s*by|作词|作曲|编曲)/i.test(text))
+                continue
+            const words = buildWordsFromSyllabus(entry.syllabus)
+            const endTime = dur > 0 ? start + dur : 0
+            lines.push({ time: start, endTime: endTime, text: text, words: words })
+        }
+        if (lines.length === 0)
+            return null
+        if (player.duration > 90 && lines.length < 4)
+            return null
+        const lastTime = lines[lines.length - 1].time
+        if (player.duration > 30 && lastTime > player.duration + 25)
+            return null
+        lines.sort((a, b) => a.time - b.time)
+        return lines
+    }
+
+    function loadLyricsPlus(id: int, title: string, artist: string, onMiss: var) {
+        let settled = false
+        const finishMiss = () => {
+            if (settled)
+                return
+            settled = true
+            lpTimeout.stop()
+            if (id === requestId)
+                onMiss()
+        }
+        lpTimeout.onMissCallback = finishMiss
+        lpTimeout.restart()
+
+        let url = `https://lyricsplus.binimum.org/v2/lyrics/get?title=${encodeURIComponent(title)}&artist=${encodeURIComponent(artist)}&source=apple,lyricsplus,musixmatch`
+        if (player.duration > 0)
+            url += `&duration=${Math.round(player.duration)}`
+        get(url, (status, text) => {
+            if (settled || id !== requestId)
+                return
+            if (status === 200) {
+                try {
+                    const parsed = parseLyricsPlus(JSON.parse(text))
+                    if (parsed !== null) {
+                        settled = true
+                        lpTimeout.stop()
+                        fetchState = "ok"
+                        synced = parsed
+                        syncFromPlayer(false)
+                        return
+                    }
+                } catch (e) {
+                }
+            }
+            finishMiss()
+        })
     }
 
     function get(url: string, done: var, ua: string) {
@@ -1081,12 +1327,12 @@ Item {
         }
         advanceClock()
         const diff = pos - elapsedSec
-        // Snap immediately when lagging behind SMTC (>0.25s) or on backward jumps/seeks (>0.5s ahead);
-        // gently close minor forward lag (0.08–0.25s) without jittering backward on delayed SMTC packets
-        if (diff > 0.25 || diff < -0.5)
+        // Snap immediately when lagging behind SMTC (>0.25s) or on backward jumps/seeks (>0.45s ahead);
+        // gently close minor forward lag (0.05–0.25s) without jittering backward on delayed SMTC packets
+        if (diff > 0.25 || diff < -0.45)
             setClock(pos)
-        else if (diff > 0.08)
-            setClock(elapsedSec + diff * 0.5)
+        else if (diff > 0.05)
+            setClock(elapsedSec + diff * 0.45)
     }
 
     function seekTo(target: real) {
@@ -1109,6 +1355,7 @@ Item {
         requestedKey = trackKey
         synced = []
         plain = []
+        lpTimeout.stop()
         fetchState = "loading"
         translations = []
         translating = false
@@ -1157,7 +1404,8 @@ Item {
                 attempt(index + 1)
             })
         }
-        attempt(0)
+        // Try Apple/Musixmatch word-level sync via LyricsPlus first, then fall back to LRCLIB -> lyrics.ovh
+        loadLyricsPlus(id, title, artist, () => attempt(0))
     }
 
     readonly property int activeIndex: {
@@ -1172,6 +1420,81 @@ Item {
     }
 
     readonly property int modeIndex: displayMode === "romanized" ? 1 : displayMode === "translated" ? 2 : 0
+
+    readonly property var activeList: displayMode === "romanized" && romSynced.length > 0 ? romSynced
+        : displayMode === "romanized" && romPlain.length > 0 ? romPlain
+        : displayMode === "translated" && transSynced.length > 0 ? transSynced
+        : displayMode === "translated" && transPlain.length > 0 ? transPlain
+        : synced.length > 0 ? synced : plain
+
+    readonly property int pinnedBaseIndex: {
+        const list = activeList
+        if (!list || list.length === 0)
+            return -1
+        return activeIndex >= 0 ? Math.min(activeIndex, list.length - 1) : 0
+    }
+
+    function formattedLineAt(idx: int): string {
+        void translations
+        void displayMode
+        const list = activeList
+        if (!list || idx < 0 || idx >= list.length)
+            return ""
+        const item = list[idx]
+        const raw = typeof item === "string" ? item : (item && item.text ? item.text : "")
+        if (displayMode === "romanized" && romPlain.length === 0 && romSynced.length === 0)
+            return romanizeLine(raw)
+        if (displayMode === "translated" && transPlain.length === 0 && transSynced.length === 0)
+            return (idx >= 0 && translations[idx]) ? translations[idx] : romanizeLine(raw)
+        return raw
+    }
+
+    // Word tokens for karaoke rendering (never reads lyricSec so Repeaters only rebuild on line changes)
+    function wordsForIndex(idx: int): var {
+        void translations
+        void displayMode
+        void romSynced
+        void transSynced
+        const list = activeList
+        if (!list || idx < 0 || idx >= list.length)
+            return []
+        const item = list[idx]
+        if (typeof item !== "object" || item === null || typeof item.time !== "number")
+            return []
+        if (displayMode === "original" && item.words && item.words.length > 0)
+            return item.words
+        const text = formattedLineAt(idx)
+        if (text === "")
+            return []
+        const startSec = item.time
+        let endSec = (typeof item.endTime === "number" && item.endTime > startSec) ? item.endTime : 0
+        if (endSec <= startSec) {
+            const nextItem = idx + 1 < list.length ? list[idx + 1] : null
+            const nextTime = (nextItem && typeof nextItem === "object" && typeof nextItem.time === "number")
+                ? nextItem.time
+                : (player.duration > startSec ? player.duration : startSec + 4.0)
+            const gap = Math.max(0.5, nextTime - startSec)
+            const naturalMax = Math.max(1.8, Math.min(8.5, text.length * 0.125 + 1.1))
+            endSec = startSec + Math.min(gap * 0.94, naturalMax)
+        }
+        return synthesizeWords(text, startSec, endSec)
+    }
+
+    function timeAt(idx: int): real {
+        const list = activeList
+        if (!list || idx < 0 || idx >= list.length)
+            return NaN
+        const item = list[idx]
+        return (typeof item === "object" && item !== null && typeof item.time === "number") ? item.time : NaN
+    }
+
+    function togglePinned(closePopupOnPin: bool) {
+        pinned = !pinned
+        if (hydrated)
+            FileStore.write(pinPath, pinned ? "1" : "0")
+        if (pinned && closePopupOnPin && popup.visible)
+            popup.close()
+    }
 
     function formatTime(sec: real): string {
         const s = Math.max(0, Math.floor(sec))
@@ -1201,17 +1524,13 @@ Item {
             return
         if (instant) {
             followAnim.stop()
-            programmaticScroll = true
             lineList.positionViewAtIndex(index, ListView.Center)
-            programmaticScroll = false
             return
         }
         const item = lineList.itemAtIndex(index)
         if (!item) {
             followAnim.stop()
-            programmaticScroll = true
             lineList.positionViewAtIndex(index, ListView.Center)
-            programmaticScroll = false
             return
         }
         const at = item.mapToItem(lineList.contentItem, 0, 0).y
@@ -1268,24 +1587,19 @@ Item {
         const savedMode = String(FileStore.read(modePath) || "").trim()
         if (savedMode === "original" || savedMode === "romanized" || savedMode === "translated")
             displayMode = savedMode
-        const savedOffset = parseFloat(FileStore.read(offsetPath))
-        if (!isNaN(savedOffset))
-            syncOffset = Math.max(-10, Math.min(10, savedOffset))
+        const savedPin = String(FileStore.read(pinPath) || "").trim()
+        pinned = savedPin === "1" || savedPin === "true"
+        syncOffset = settings.syncOffset
         hydrated = true
         load()
     }
-    Component.onDestruction: popup.hide()
-
-    Timer {
-        id: offsetSaveTimer
-
-        interval: 300
-        onTriggered: FileStore.write(lyrics.offsetPath, String(lyrics.syncOffset))
+    Component.onDestruction: {
+        popup.hide()
+        pinnedOverlay.hide()
     }
 
-    onSyncOffsetChanged: if (hydrated) offsetSaveTimer.restart()
-
     onTrackKeyChanged: {
+        syncOffset = settings.syncOffset
         manualScroll = false
         resumeFollowTimer.stop()
         load()
@@ -1301,8 +1615,10 @@ Item {
             anchorMs = 0
         }
     }
-    onShownChanged: if (!shown)
+    onShownChanged: if (!shown) {
         popup.hide()
+        pinnedOverlay.hide()
+    }
     onActiveIndexChanged: {
         if (popup.visible && !manualScroll)
             follow(false)
@@ -1337,12 +1653,26 @@ Item {
     onPlainChanged: whenLinesArrived()
 
     Timer {
-        interval: 100
+        id: lpTimeout
+
+        property var onMissCallback: null
+
+        interval: 4500
+        repeat: false
+        onTriggered: {
+            if (onMissCallback)
+                onMissCallback()
+        }
+    }
+
+    Timer {
+        interval: (popup.visible || pinnedOverlay.visible) ? 16 : 100
         repeat: true
         running: player.playing && player.available && (lyrics.synced.length > 0 || lyrics.plain.length > 0 || popup.visible)
         onTriggered: {
             lyrics.advanceClock()
-            lyrics.syncFromPlayer(false)
+            if (interval >= 100)
+                lyrics.syncFromPlayer(false)
         }
     }
 
@@ -1359,8 +1689,10 @@ Item {
         ignoreUnknownSignals: true
 
         function onVisibleChanged() {
-            if (!lyrics.Window.window?.visible)
+            if (!lyrics.Window.window?.visible) {
                 popup.hide()
+                pinnedOverlay.hide()
+            }
         }
         function onXChanged() { if (popup.visible) lyrics.placePopup() }
         function onYChanged() { if (popup.visible) lyrics.placePopup() }
@@ -1369,7 +1701,13 @@ Item {
     MouseArea {
         anchors.fill: parent
         cursorShape: Qt.PointingHandCursor
-        onClicked: lyrics.togglePopup()
+        acceptedButtons: Qt.LeftButton | Qt.MiddleButton
+        onClicked: mouse => {
+            if (mouse.button === Qt.MiddleButton)
+                lyrics.togglePinned(true)
+            else
+                lyrics.togglePopup()
+        }
     }
 
     Row {
@@ -1380,17 +1718,12 @@ Item {
 
         Label {
             anchors.verticalCenter: parent.verticalCenter
-            text: lyrics.theme.icons.music
-            color: lyrics.settings.secondaryTextColor
-            font: lyrics.settings.iconFont
-        }
-
-        Label {
-            anchors.verticalCenter: parent.verticalCenter
+            visible: !lyrics.pinned && text !== ""
             width: Math.min(implicitWidth, lyrics.settings.barMaxWidth)
             text: lyrics.currentLine
             textFormat: Text.PlainText
             elide: Text.ElideRight
+            horizontalAlignment: Text.AlignRight
             color: lyrics.settings.textColor
             opacity: lyrics.fetchState === "none" ? 0.6 : 1
 
@@ -1399,6 +1732,262 @@ Item {
             }
         }
 
+        Label {
+            anchors.verticalCenter: parent.verticalCenter
+            text: lyrics.theme.icons.music
+            color: lyrics.settings.secondaryTextColor
+            font: lyrics.settings.iconFont
+        }
+
+    }
+
+    // Spicy-Lyrics-style centered word/syllable karaoke line with soft-feathered fill sweep & subtle float lift
+    component KaraokeLine: Item {
+        id: kLine
+
+        property var words: []
+        property real timeSec: 0
+        property real maxWidth: 360
+        property int maxRows: 0
+        property font font
+        property real lineHeight: 1.2
+        property real liftPx: 1.8
+        property color textColor: lyrics.settings.textColor
+        property color unsungColor: Qt.alpha(textColor, lyrics.theme.dark ? 0.36 : 0.34)
+        property real bgScale: 0.88
+
+        readonly property var wrappedRows: {
+            void kLine.font
+            void kFm.font
+            void kFm.height
+            void kBgFm.height
+            const list = words || []
+            const usableW = Math.max(40, maxWidth - 10)
+            if (list.length === 0 || maxWidth <= 20)
+                return []
+            const measureWord = (fm, txt) => Math.ceil(Math.max(fm.advanceWidth(txt), fm.boundingRect(txt).width) * 1.04) + 1
+            const spaceW = Math.ceil(kFm.advanceWidth(" "))
+            const bgSpaceW = Math.ceil(kBgFm.advanceWidth(" "))
+            const rows = []
+            let row = []
+            let rowW = 0
+            for (let i = 0; i < list.length; i++) {
+                const w = list[i]
+                const adv = w.bg ? measureWord(kBgFm, w.text) : measureWord(kFm, w.text)
+                const sp = w.trailingSpace ? (w.bg ? bgSpaceW : spaceW) : 0
+                if (row.length > 0 && rowW + adv > usableW) {
+                    rows.push(row)
+                    if (maxRows > 0 && rows.length >= maxRows)
+                        break
+                    row = [w]
+                    rowW = adv + sp
+                } else {
+                    row.push(w)
+                    rowW += adv + sp
+                }
+            }
+            if (row.length > 0 && (maxRows <= 0 || rows.length < maxRows))
+                rows.push(row)
+            return rows
+        }
+
+        FontMetrics {
+            id: kFm
+
+            font.family: kLine.font.family
+            font.pixelSize: kLine.font.pixelSize
+            font.weight: kLine.font.weight
+            font.variableAxes: kLine.font.variableAxes
+        }
+
+        FontMetrics {
+            id: kBgFm
+
+            font.family: kLine.font.family
+            font.pixelSize: Math.max(9, Math.round(kLine.font.pixelSize * kLine.bgScale))
+            font.weight: 600
+            font.variableAxes: kLine.font.variableAxes
+        }
+
+        implicitWidth: maxWidth
+        implicitHeight: kCol.implicitHeight
+
+        Column {
+            id: kCol
+
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Math.max(1, Math.round(kLine.font.pixelSize * (kLine.lineHeight - 1)))
+
+            Repeater {
+                model: kLine.wrappedRows
+
+                delegate: Row {
+                    id: kRow
+
+                    required property var modelData
+                    readonly property var rowWords: modelData
+
+                    anchors.horizontalCenter: parent ? parent.horizontalCenter : undefined
+                    spacing: 0
+
+                    Repeater {
+                        model: kRow.rowWords
+
+                        delegate: Item {
+                            id: kWord
+
+                            required property int index
+                            required property var modelData
+
+                            readonly property bool isLastInRow: index === kRow.rowWords.length - 1
+                            readonly property bool isBg: !!modelData.bg
+                            readonly property real prog: lyrics.wordProgress(modelData, kLine.timeSec)
+                            readonly property bool active: prog > 0.001 && prog < 0.999
+                            readonly property bool done: prog >= 0.999
+                            readonly property real wordW: Math.min(kLine.maxWidth, baseLbl.implicitWidth)
+                            readonly property real spaceW: {
+                                void kFm.height
+                                void kBgFm.height
+                                return (!isLastInRow && modelData.trailingSpace)
+                                    ? Math.ceil(isBg ? kBgFm.advanceWidth(" ") : kFm.advanceWidth(" ")) : 0
+                            }
+                            readonly property real feather: Math.min(18, Math.max(7, wordW * 0.28))
+                            readonly property real solidX: prog * (wordW + feather) - feather
+                            readonly property real bandStep: feather / 3
+
+                            width: wordW + spaceW
+                            height: baseLbl.implicitHeight
+                            anchors.verticalCenter: parent ? parent.verticalCenter : undefined
+
+                            Item {
+                                id: wordVisual
+
+                                width: kWord.wordW
+                                height: kWord.height
+                                y: kWord.active ? -kLine.liftPx : (kWord.done ? -kLine.liftPx * 0.2 : 0)
+                                scale: kWord.active ? 1.03 : 1.0
+                                transformOrigin: Item.Center
+
+                                Behavior on y {
+                                    NumberAnimation { duration: 190; easing.type: Easing.OutCubic }
+                                }
+                                Behavior on scale {
+                                    NumberAnimation { duration: 180; easing.type: Easing.OutCubic }
+                                }
+
+                                // Base unsung / completed label
+                                Label {
+                                    id: baseLbl
+
+                                    width: Math.min(implicitWidth, kLine.maxWidth)
+                                    text: kWord.modelData.text
+                                    textFormat: Text.PlainText
+                                    elide: Text.ElideRight
+                                    color: kWord.done
+                                        ? (kWord.isBg ? Qt.alpha(kLine.textColor, 0.80) : kLine.textColor)
+                                        : (kWord.isBg ? Qt.alpha(kLine.unsungColor, 0.85) : kLine.unsungColor)
+                                    font.family: kLine.font.family
+                                    font.pixelSize: kWord.isBg ? Math.max(9, Math.round(kLine.font.pixelSize * kLine.bgScale)) : kLine.font.pixelSize
+                                    font.weight: kWord.isBg ? 600 : kLine.font.weight
+                                    font.variableAxes: kLine.font.variableAxes
+                                }
+
+                                // Solid lit portion of the currently singing word
+                                Item {
+                                    visible: kWord.active
+                                    x: 0
+                                    y: 0
+                                    width: Math.max(0, Math.min(kWord.wordW, kWord.solidX))
+                                    height: parent.height
+                                    clip: true
+
+                                    Label {
+                                        width: kWord.wordW
+                                        text: baseLbl.text
+                                        textFormat: Text.PlainText
+                                        elide: Text.ElideRight
+                                        color: kWord.isBg ? Qt.alpha(kLine.textColor, 0.82) : kLine.textColor
+                                        font: baseLbl.font
+                                    }
+                                }
+
+                                // Soft feathered gradient edge (3 bands: 72%, 44%, 20% over base unsung)
+                                Item {
+                                    readonly property real x0: Math.max(0, Math.min(kWord.wordW, kWord.solidX))
+                                    readonly property real x1: Math.max(0, Math.min(kWord.wordW, kWord.solidX + kWord.bandStep))
+
+                                    visible: kWord.active && x1 > x0
+                                    x: x0
+                                    y: 0
+                                    width: x1 - x0
+                                    height: parent.height
+                                    clip: true
+                                    opacity: 0.72
+
+                                    Label {
+                                        x: -parent.x
+                                        width: kWord.wordW
+                                        text: baseLbl.text
+                                        textFormat: Text.PlainText
+                                        elide: Text.ElideRight
+                                        color: kWord.isBg ? Qt.alpha(kLine.textColor, 0.82) : kLine.textColor
+                                        font: baseLbl.font
+                                    }
+                                }
+
+                                Item {
+                                    readonly property real x0: Math.max(0, Math.min(kWord.wordW, kWord.solidX + kWord.bandStep))
+                                    readonly property real x1: Math.max(0, Math.min(kWord.wordW, kWord.solidX + kWord.bandStep * 2))
+
+                                    visible: kWord.active && x1 > x0
+                                    x: x0
+                                    y: 0
+                                    width: x1 - x0
+                                    height: parent.height
+                                    clip: true
+                                    opacity: 0.44
+
+                                    Label {
+                                        x: -parent.x
+                                        width: kWord.wordW
+                                        text: baseLbl.text
+                                        textFormat: Text.PlainText
+                                        elide: Text.ElideRight
+                                        color: kWord.isBg ? Qt.alpha(kLine.textColor, 0.82) : kLine.textColor
+                                        font: baseLbl.font
+                                    }
+                                }
+
+                                Item {
+                                    readonly property real x0: Math.max(0, Math.min(kWord.wordW, kWord.solidX + kWord.bandStep * 2))
+                                    readonly property real x1: Math.max(0, Math.min(kWord.wordW, kWord.solidX + kWord.bandStep * 3))
+
+                                    visible: kWord.active && x1 > x0
+                                    x: x0
+                                    y: 0
+                                    width: x1 - x0
+                                    height: parent.height
+                                    clip: true
+                                    opacity: 0.20
+
+                                    Label {
+                                        x: -parent.x
+                                        width: kWord.wordW
+                                        text: baseLbl.text
+                                        textFormat: Text.PlainText
+                                        elide: Text.ElideRight
+                                        color: kWord.isBg ? Qt.alpha(kLine.textColor, 0.82) : kLine.textColor
+                                        font: baseLbl.font
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Compact transport button inside the popup header
@@ -1517,7 +2106,6 @@ Item {
                 openCenterTimer.stop()
                 resumeFollowTimer.stop()
             } else {
-                lyrics.openedAt = Date.now()
                 lyrics.manualScroll = false
                 Qt.callLater(() => lyrics.follow(true))
                 openCenterTimer.restart()
@@ -1674,11 +2262,10 @@ Item {
                             }
                         }
 
-                        // Compact media controls
+                        // Compact media controls + Pin button
                         Row {
                             Layout.alignment: Qt.AlignVCenter
                             spacing: 4
-                            visible: player.canPrevious || player.canPlayPause || player.canNext
 
                             TransportButton {
                                 anchors.verticalCenter: parent.verticalCenter
@@ -1703,6 +2290,15 @@ Item {
                                 glyph: lyrics.theme.icons.skipNext
                                 glyphSize: 18
                                 onTapped: player.next()
+                            }
+
+                            TransportButton {
+                                anchors.verticalCenter: parent.verticalCenter
+                                primary: lyrics.pinned
+                                filled: lyrics.pinned
+                                glyph: lyrics.pinned ? lyrics.theme.icons.unpin : lyrics.theme.icons.pin
+                                glyphSize: 15
+                                onTapped: lyrics.togglePinned(true)
                             }
                         }
                     }
@@ -1812,7 +2408,7 @@ Item {
 
                         anchors.fill: parent
                         anchors.leftMargin: 8
-                        anchors.rightMargin: 6
+                        anchors.rightMargin: 8
                         topMargin: 10
                         bottomMargin: 10
                         spacing: 3
@@ -1838,10 +2434,15 @@ Item {
 
                         WheelHandler {
                             acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
-                            onWheel: {
+                            onWheel: event => {
                                 followAnim.stop()
                                 lyrics.manualScroll = true
                                 resumeFollowTimer.restart()
+                                const minY = lineList.originY - lineList.topMargin
+                                const maxY = Math.max(minY, lineList.originY + lineList.contentHeight + lineList.bottomMargin - lineList.height)
+                                const step = event.pixelDelta.y !== 0 ? event.pixelDelta.y : (event.angleDelta.y / 120) * 68
+                                lineList.contentY = Math.max(minY, Math.min(maxY, lineList.contentY - step))
+                                event.accepted = true
                             }
                         }
 
@@ -1873,8 +2474,10 @@ Item {
                                 return fade
                             }
 
-                            width: lineList.width - (lyricsScroll.visible ? 10 : 2)
-                            height: lineLabel.implicitHeight + 14
+                            readonly property bool useKaraoke: current && seekable && popup.visible
+
+                            width: lineList.width
+                            height: Math.max(28, (useKaraoke && karaokeLoader.item ? karaokeLoader.item.implicitHeight : lineLabel.implicitHeight) + 16)
                             radius: 9
                             opacity: edgeFade
                             color: rowHover.containsMouse && seekable && !current ? lyrics.settings.hoverColor : "transparent"
@@ -1883,18 +2486,46 @@ Item {
                                 ColorAnimation { duration: 180; easing.type: Easing.OutCubic }
                             }
 
-                            Label {
-                                id: lineLabel
+                            Loader {
+                                id: karaokeLoader
 
+                                active: lyricRow.useKaraoke
+                                visible: lyricRow.useKaraoke
                                 anchors.left: parent.left
                                 anchors.right: parent.right
                                 anchors.leftMargin: 14
-                                anchors.rightMargin: 12
+                                anchors.rightMargin: 14
                                 anchors.verticalCenter: parent.verticalCenter
+                                sourceComponent: Component {
+                                    KaraokeLine {
+                                        words: lyrics.wordsForIndex(lyricRow.index)
+                                        timeSec: lyrics.lyricSec
+                                        maxWidth: karaokeLoader.width
+                                        lineHeight: 1.26
+                                        liftPx: 2.0
+                                        font.family: lyrics.settings.popupFont.family
+                                        font.pixelSize: 16
+                                        font.weight: 750
+                                        font.variableAxes: lyrics.settings.popupFont.variableAxes
+                                    }
+                                }
+                            }
+
+                            Label {
+                                id: lineLabel
+
+                                visible: !lyricRow.useKaraoke
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.leftMargin: 14
+                                anchors.rightMargin: 14
+                                anchors.verticalCenter: parent.verticalCenter
+                                horizontalAlignment: Text.AlignHCenter
                                 text: {
                                     void lyrics.translations
                                     return lyrics.displayMode === "romanized" && lyrics.romPlain.length === 0 && lyrics.romSynced.length === 0 ? lyrics.romanizeLine(lyricRow.line)
-                                        : lyrics.displayMode === "translated" && lyrics.transPlain.length === 0 && lyrics.transSynced.length === 0 ? lyrics.displayLine(lyricRow.line, lyricRow.index)
+                                        : lyrics.displayMode === "translated" && lyrics.transPlain.length === 0 && lyrics.transSynced.length === 0
+                                            ? (lyricRow.index >= 0 && lyrics.translations[lyricRow.index] ? lyrics.translations[lyricRow.index] : lyrics.romanizeLine(lyricRow.line))
                                         : lyricRow.line
                                 }
                                 textFormat: Text.PlainText
@@ -1904,14 +2535,14 @@ Item {
                                     : rowHover.containsMouse && lyricRow.seekable ? lyrics.settings.textColor
                                     : lyrics.settings.secondaryTextColor
                                 font.family: lyrics.settings.popupFont.family
-                                font.pixelSize: lyricRow.current ? 14.5 : 13.5
+                                font.pixelSize: lyricRow.current ? 16 : 14
                                 font.weight: lyricRow.current ? 750 : lyrics.settings.popupFont.weight
                                 font.variableAxes: lyrics.settings.popupFont.variableAxes
                                 opacity: lyricRow.current ? 1
                                     : rowHover.containsMouse && lyricRow.seekable ? 0.92
-                                    : lyricRow.dist === 1 ? 0.72
-                                    : lyricRow.dist === 2 ? 0.52
-                                    : lyricRow.past ? 0.34 : 0.40
+                                    : lyricRow.dist === 1 ? 0.65
+                                    : lyricRow.dist === 2 ? 0.44
+                                    : lyricRow.past ? 0.28 : 0.34
 
                                 Behavior on opacity {
                                     NumberAnimation { duration: 220; easing.type: Easing.OutCubic }
@@ -2183,6 +2814,232 @@ Item {
                         font.weight: 600
                         font.variableAxes: lyrics.settings.popupSmallFont.variableAxes
                     }
+                }
+            }
+        }
+    }
+
+    // ── Pinned 3-Row Floating Lyrics Overlay (centered below app bar) ────────
+    PopupWindow {
+        id: pinnedOverlay
+
+        readonly property var barWin: lyrics.Window.window
+        readonly property bool shouldShow: lyrics.pinned && lyrics.shown && !popup.visible
+            && (lyrics.activeList.length > 0 || lyrics.fetchState === "loading")
+
+        flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.NoDropShadowWindowHint
+            | Qt.WindowDoesNotAcceptFocus
+        width: 480
+        height: Math.round(pinnedSurface.implicitHeight)
+        x: barWin ? Math.round(barWin.x + (barWin.width - width) / 2) : 0
+        y: barWin
+            ? (lyrics.edge === "bottom"
+                ? Math.round(barWin.y - height - lyrics.settings.popupGap)
+                : Math.round(barWin.y + barWin.height + lyrics.settings.popupGap))
+            : 0
+        visible: shouldShow
+
+        Backdrop {
+            bar: pinnedOverlay.visible ? pinnedOverlay.barWin : null
+            item: pinnedSurface
+        }
+
+        Rectangle {
+            id: pinnedSurface
+
+            anchors.left: parent.left
+            anchors.right: parent.right
+            implicitHeight: pinnedCol.implicitHeight + 16
+            height: implicitHeight
+            radius: lyrics.settings.popupRadius
+            color: lyrics.settings.popupColor
+            border.width: 1
+            border.color: lyrics.settings.popupBorderColor
+            clip: true
+
+            HoverHandler {
+                id: pinnedHover
+            }
+
+            Column {
+                id: pinnedCol
+
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: 24
+                anchors.rightMargin: 24
+                spacing: 3
+
+                // Row 1: Previous lyric line
+                Label {
+                    id: prevRow
+
+                    readonly property int lineIdx: lyrics.pinnedBaseIndex - 1
+                    readonly property real lineTime: lyrics.timeAt(lineIdx)
+
+                    width: parent.width
+                    height: Math.max(17, implicitHeight)
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                    text: lyrics.pinnedBaseIndex >= 0 ? lyrics.formattedLineAt(lineIdx) : ""
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                    lineHeight: 1.14
+                    color: lyrics.settings.secondaryTextColor
+                    opacity: prevHover.containsMouse && !isNaN(lineTime) ? 0.85 : 0.45
+                    font.family: lyrics.settings.popupSmallFont.family
+                    font.pixelSize: 13
+                    font.weight: lyrics.settings.popupSmallFont.weight
+                    font.variableAxes: lyrics.settings.popupSmallFont.variableAxes
+
+                    Behavior on opacity {
+                        NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
+                    }
+
+                    MouseArea {
+                        id: prevHover
+
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: !isNaN(prevRow.lineTime) ? Qt.PointingHandCursor : Qt.ArrowCursor
+                        onClicked: {
+                            if (!isNaN(prevRow.lineTime))
+                                lyrics.seekTo(prevRow.lineTime)
+                        }
+                    }
+                }
+
+                // Row 2: Active / Current lyric line (Spicy-Lyrics-style karaoke sweep)
+                Item {
+                    id: pinnedActiveWrap
+
+                    readonly property bool hasWords: pinnedActiveKaraoke.words.length > 0
+                        && !(lyrics.fetchState === "loading" && lyrics.activeList.length === 0)
+
+                    width: parent.width
+                    height: Math.max(22, hasWords ? pinnedActiveKaraoke.implicitHeight : pinnedActiveFallback.implicitHeight)
+
+                    KaraokeLine {
+                        id: pinnedActiveKaraoke
+
+                        visible: pinnedActiveWrap.hasWords
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        words: pinnedOverlay.visible && lyrics.pinnedBaseIndex >= 0
+                            ? lyrics.wordsForIndex(lyrics.pinnedBaseIndex) : []
+                        timeSec: lyrics.lyricSec
+                        maxWidth: parent.width
+                        maxRows: 3
+                        lineHeight: 1.18
+                        liftPx: 1.8
+                        font.family: lyrics.settings.popupFont.family
+                        font.pixelSize: 16
+                        font.weight: 750
+                        font.variableAxes: lyrics.settings.popupFont.variableAxes
+                    }
+
+                    Label {
+                        id: pinnedActiveFallback
+
+                        visible: !pinnedActiveWrap.hasWords
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                        text: lyrics.fetchState === "loading" && lyrics.activeList.length === 0
+                            ? "Fetching lyrics…"
+                            : lyrics.pinnedBaseIndex >= 0 ? lyrics.formattedLineAt(lyrics.pinnedBaseIndex) : ""
+                        textFormat: Text.PlainText
+                        wrapMode: Text.Wrap
+                        maximumLineCount: 3
+                        elide: Text.ElideRight
+                        lineHeight: 1.16
+                        color: lyrics.settings.textColor
+                        font.family: lyrics.settings.popupFont.family
+                        font.pixelSize: 16
+                        font.weight: 750
+                        font.variableAxes: lyrics.settings.popupFont.variableAxes
+                    }
+                }
+
+                // Row 3: Next lyric line
+                Label {
+                    id: nextRow
+
+                    readonly property int lineIdx: lyrics.pinnedBaseIndex + 1
+                    readonly property real lineTime: lyrics.timeAt(lineIdx)
+
+                    width: parent.width
+                    height: Math.max(17, implicitHeight)
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                    text: lyrics.pinnedBaseIndex >= 0 ? lyrics.formattedLineAt(lineIdx) : ""
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                    lineHeight: 1.14
+                    color: lyrics.settings.secondaryTextColor
+                    opacity: nextHover.containsMouse && !isNaN(lineTime) ? 0.88 : 0.56
+                    font.family: lyrics.settings.popupSmallFont.family
+                    font.pixelSize: 13
+                    font.weight: lyrics.settings.popupSmallFont.weight
+                    font.variableAxes: lyrics.settings.popupSmallFont.variableAxes
+
+                    Behavior on opacity {
+                        NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
+                    }
+
+                    MouseArea {
+                        id: nextHover
+
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: !isNaN(nextRow.lineTime) ? Qt.PointingHandCursor : Qt.ArrowCursor
+                        onClicked: {
+                            if (!isNaN(nextRow.lineTime))
+                                lyrics.seekTo(nextRow.lineTime)
+                        }
+                    }
+                }
+            }
+
+            // Hover-only subtle unpin button in top-right corner
+            Rectangle {
+                anchors.top: parent.top
+                anchors.right: parent.right
+                anchors.margins: 5
+                width: 20
+                height: 20
+                radius: 6
+                opacity: pinnedHover.hovered || unpinHover.containsMouse ? 1 : 0
+                visible: opacity > 0
+                color: unpinHover.containsMouse ? lyrics.settings.hoverColor : Qt.alpha(lyrics.settings.textColor, 0.08)
+
+                Behavior on opacity {
+                    NumberAnimation { duration: 140; easing.type: Easing.OutCubic }
+                }
+
+                Label {
+                    anchors.centerIn: parent
+                    text: lyrics.theme.icons.unpin
+                    color: unpinHover.containsMouse ? lyrics.settings.textColor : lyrics.settings.secondaryTextColor
+                    font.family: lyrics.theme.iconFontFamily
+                    font.pixelSize: 12 + lyrics.theme.iconSizeAdjust
+                }
+
+                MouseArea {
+                    id: unpinHover
+
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: lyrics.togglePinned(false)
                 }
             }
         }
