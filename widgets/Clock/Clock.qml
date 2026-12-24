@@ -17,6 +17,7 @@ Label {
         property string format: "HH:mm  ddd, d MMM"
         property string alternateFormat: "HH:mm  dddd, d MMMM yyyy"
         property string locale: ""
+        property string holidayCountry: "" // "" = auto-detect from Windows Region (ISO 3166-1 alpha-2, e.g. "ID", "US", "JP")
         property var timeZones: []
         property bool showWeekNumbers: false
         // The clock's text takes the bar's font, each part unless set here
@@ -66,11 +67,11 @@ Label {
         property color popupDividerColor: theme.colors.divider
     }
 
-    // Indonesian national holidays (libur nasional) and joint leave (cuti bersama), SKB 3 Menteri 2026 & 2027
-    // Built in as the offline fallback; newer years sync in below from the
-    // TanggalMerah API and Google's Indonesian holidays feed
-    // Value: [name, joint] where joint is 1 for cuti bersama
-    readonly property var builtinHolidays: ({
+    // Offline Indonesian national holidays (libur nasional) and joint leave (cuti bersama), SKB 3 Menteri 2026 & 2027.
+    // Used only when the detected/configured country is "ID"; every other country automatically fetches
+    // its own public holidays from Nager.Date (200+ countries) + Google Calendar's public holiday iCal feeds.
+    // Value: [name, joint] where joint is 1 for joint leave / cuti bersama
+    readonly property var builtinIdHolidays: ({
         "2026-01-01": ["Tahun Baru Masehi", 0], "2026-01-16": ["Isra Mikraj Nabi Muhammad SAW", 0],
         "2026-02-16": ["Tahun Baru Imlek 2577 Kongzili", 1], "2026-02-17": ["Tahun Baru Imlek 2577 Kongzili", 0],
         "2026-03-18": ["Hari Suci Nyepi (Tahun Baru Saka 1948)", 1], "2026-03-19": ["Hari Suci Nyepi (Tahun Baru Saka 1948)", 0],
@@ -100,26 +101,83 @@ Label {
         "2027-12-24": ["Kelahiran Yesus Kristus (Natal)", 1], "2027-12-25": ["Kelahiran Yesus Kristus (Natal)", 0],
         "2027-12-26": ["Isra Mikraj Nabi Muhammad SAW 1449 Hijriah", 0]
     })
-    // Live map: the built-in dates above, plus whatever the sync feeds add
-    property var holidays: {
-        const copy = {}
-        for (const key in builtinHolidays)
-            copy[key] = builtinHolidays[key]
-        return copy
+    // Google Calendar public holiday calendar slugs for countries whose slug differs from lowercase ISO code;
+    // any country not listed here automatically falls back to `en.<iso_lower>` (which Google supports for ~180+ countries)
+    readonly property var googleHolidaySlugs: ({
+        AR: "argentinian", AT: "austrian", AU: "australian", BE: "belgian",
+        BG: "bulgarian", BR: "brazilian", CA: "canadian", CN: "china",
+        CZ: "czech", DE: "german", DK: "danish", ES: "spain",
+        FI: "finnish", FR: "french", GB: "uk", GR: "greek",
+        HK: "hong_kong", HU: "hungarian", ID: "indonesian", IE: "irish",
+        IN: "indian", IT: "italian", JP: "japanese", KR: "south_korea",
+        LT: "lithuanian", LV: "latvian", MX: "mexican", MY: "malaysia",
+        NL: "dutch", NO: "norwegian", NZ: "new_zealand", PH: "philippines",
+        PL: "polish", PT: "portuguese", RO: "romanian", RU: "russian",
+        SA: "saudiarabian", SE: "swedish", SG: "singapore", SK: "slovak",
+        TR: "turkish", TW: "taiwan", UA: "ukrainian", US: "usa",
+        VN: "vietnamese", ZA: "sa"
+    })
+
+    // Active ISO 3166-1 alpha-2 country code (auto-detected from Windows Region or overridden via settings.holidayCountry)
+    property string holidayCountryCode: ""
+    property var holidays: ({})
+    property var holidayYearsFetched: ({})
+
+    function localeFallbackCountry(): string {
+        const locName = String((clock.settings.locale ? Qt.locale(clock.settings.locale) : Qt.locale()).name || "")
+        const parts = locName.split(/[_-]/)
+        if (parts.length >= 2 && /^[A-Za-z]{2}$/.test(parts[1]))
+            return parts[1].toUpperCase()
+        return "US"
     }
-    property var holidayYearsFetched: ({ 2026: true, 2027: true })
+
+    function applyHolidayCountry(rawCode: string) {
+        const cc = String(rawCode || "").trim().toUpperCase()
+        const resolved = /^[A-Z]{2}$/.test(cc) ? cc : localeFallbackCountry()
+        if (holidayCountryCode === resolved && Object.keys(holidayYearsFetched).length > 0)
+            return
+        holidayCountryCode = resolved
+        if (resolved === "ID") {
+            const copy = {}
+            for (const key in builtinIdHolidays)
+                copy[key] = builtinIdHolidays[key]
+            holidays = copy
+            holidayYearsFetched = { "ID:2026": true, "ID:2027": true }
+        } else {
+            holidays = ({})
+            holidayYearsFetched = ({})
+        }
+        fetchGoogleHolidays(resolved, false)
+        const y = new Date().getFullYear()
+        ensureHolidayYear(y)
+        ensureHolidayYear(y + 1)
+        if (resolved === "ID")
+            ensureHolidayYear(y + 2)
+    }
+
+    function detectHolidayCountry() {
+        const explicit = String(settings.holidayCountry || "").trim().toUpperCase()
+        if (/^[A-Z]{2}$/.test(explicit)) {
+            applyHolidayCountry(explicit)
+            return
+        }
+        // Windows Region ("Country or region") stays accurate even when Windows UI language is English (en-US)
+        geoRegionProc.command = ["reg.exe", "query", "HKCU\\Control Panel\\International\\Geo", "/v", "Name"]
+        geoRegionProc.run()
+    }
 
     function fetchTanggalMerahYear(year: int) {
-        if (holidayYearsFetched[year])
+        const k = `ID:${year}`
+        if (holidayYearsFetched[k])
             return
-        holidayYearsFetched[year] = true
+        holidayYearsFetched[k] = true
         const xhr = new XMLHttpRequest()
         xhr.open("GET", `https://tanggalmerah.upset.dev/api/holidays?year=${year}`)
         xhr.onreadystatechange = () => {
-            if (xhr.readyState !== XMLHttpRequest.DONE || !clock)
+            if (xhr.readyState !== XMLHttpRequest.DONE || !clock || clock.holidayCountryCode !== "ID")
                 return
             if (xhr.status !== 200) {
-                delete clock.holidayYearsFetched[year]
+                delete clock.holidayYearsFetched[k]
                 return
             }
             try {
@@ -128,7 +186,7 @@ Label {
                     return
                 const merged = Object.assign({}, clock.holidays)
                 for (const item of parsed.data) {
-                    if (!(item.date in clock.builtinHolidays))
+                    if (!(item.date in clock.builtinIdHolidays))
                         merged[item.date] = [item.name, item.type === "leave" ? 1 : 0]
                 }
                 clock.holidays = merged
@@ -138,39 +196,119 @@ Label {
         xhr.send()
     }
 
-    function ensureHolidayYear(year: int) {
-        fetchTanggalMerahYear(year)
+    // Worldwide public holidays via Nager.Date (200+ countries, ISO 3166-1 alpha-2, no API key)
+    function fetchNagerYear(cc: string, year: int) {
+        const k = `${cc}:${year}`
+        if (holidayYearsFetched[k])
+            return
+        holidayYearsFetched[k] = true
+        const xhr = new XMLHttpRequest()
+        xhr.open("GET", `https://date.nager.at/api/v3/PublicHolidays/${year}/${cc}`)
+        xhr.onreadystatechange = () => {
+            if (xhr.readyState !== XMLHttpRequest.DONE || !clock || clock.holidayCountryCode !== cc)
+                return
+            if (xhr.status !== 200) {
+                if (xhr.status !== 404 && xhr.status !== 204)
+                    delete clock.holidayYearsFetched[k]
+                return
+            }
+            try {
+                const list = JSON.parse(xhr.responseText)
+                if (!Array.isArray(list) || !clock)
+                    return
+                const locLang = String((clock.settings.locale ? Qt.locale(clock.settings.locale) : Qt.locale()).name || "").toLowerCase()
+                const preferEnglish = locLang.startsWith("en_") || locLang === "en"
+                const merged = Object.assign({}, clock.holidays)
+                for (const item of list) {
+                    if (!item || !item.date)
+                        continue
+                    const types = Array.isArray(item.types) ? item.types : []
+                    if (types.length > 0 && types.indexOf("Public") < 0 && types.indexOf("Bank") < 0 && types.indexOf("National") < 0)
+                        continue
+                    const label = preferEnglish
+                        ? String(item.name || item.localName || "").trim()
+                        : String(item.localName || item.name || "").trim()
+                    if (!label)
+                        continue
+                    const isRegional = item.global === false ? 1 : 0
+                    if (!merged[item.date] || (merged[item.date][1] === 1 && isRegional === 0))
+                        merged[item.date] = [label, isRegional]
+                }
+                clock.holidays = merged
+            } catch (e) {
+            }
+        }
+        xhr.send()
     }
 
-    // Google's Indonesian holidays feed: a rolling window that always
-    // covers the coming year, Joint Holiday entries become cuti bersama
-    function fetchGoogleHolidays() {
+    function ensureHolidayYear(year: int) {
+        const cc = holidayCountryCode
+        if (!cc)
+            return
+        if (cc === "ID")
+            fetchTanggalMerahYear(year)
+        else
+            fetchNagerYear(cc, year)
+    }
+
+    // Google Calendar's public holidays iCal feed for any country (also covers countries Nager.Date lacks,
+    // such as MY, IN, TH, AE, SA, TW, and filters out non-holiday "Observance" entries)
+    function fetchGoogleHolidays(cc: string, fallbackIsoOnly: bool) {
+        if (!cc)
+            return
+        const mapped = googleHolidaySlugs[cc] || ""
+        const slug = (!fallbackIsoOnly && mapped !== "") ? mapped : cc.toLowerCase()
         const xhr = new XMLHttpRequest()
-        xhr.open("GET", "https://calendar.google.com/calendar/ical/en.indonesian%23holiday@group.v.calendar.google.com/public/basic.ics")
+        xhr.open("GET", `https://calendar.google.com/calendar/ical/en.${slug}%23holiday@group.v.calendar.google.com/public/basic.ics`)
         xhr.onreadystatechange = () => {
-            if (xhr.readyState !== XMLHttpRequest.DONE || xhr.status !== 200 || !clock)
+            if (xhr.readyState !== XMLHttpRequest.DONE || !clock || clock.holidayCountryCode !== cc)
                 return
+            if (xhr.status !== 200) {
+                if (!fallbackIsoOnly && mapped !== "" && mapped !== cc.toLowerCase())
+                    clock.fetchGoogleHolidays(cc, true)
+                return
+            }
             const merged = Object.assign({}, clock.holidays)
-            let date = null
-            for (const rawLine of xhr.responseText.replace(/\r?\n[ \t]/g, "").split(/\r?\n/)) {
-                const line = rawLine.trim()
-                if (line.startsWith("DTSTART")) {
+            let evDate = null
+            let evSummary = ""
+            let evDesc = ""
+            const lines = xhr.responseText.replace(/\r?\n[ \t]/g, "").split(/\r?\n/)
+            for (let i = 0; i < lines.length; i++) {
+                const line = lines[i].trim()
+                if (line === "BEGIN:VEVENT") {
+                    evDate = null
+                    evSummary = ""
+                    evDesc = ""
+                } else if (line.startsWith("DTSTART")) {
                     const value = line.slice(line.lastIndexOf(":") + 1)
-                    date = value.length === 8 ? `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6, 8)}` : null
-                } else if (date && line.startsWith("SUMMARY:")) {
-                    let name = line.slice(8).trim()
-                    if (!/Ramadan Start|New Year's Eve/.test(name)) {
-                        const joint = name.includes("Joint Holiday") ? 1 : 0
-                        name = name.replace(/^Joint Holiday (?:for |after )/, "").replace(/ Joint Holiday$/, "").replace(/ \(tentative\)$/, "").trim()
-                        if (name && !merged[date])
-                            merged[date] = [name, joint]
-                    }
-                    date = null
+                    evDate = value.length === 8 ? `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6, 8)}` : null
+                } else if (line.startsWith("SUMMARY:")) {
+                    evSummary = line.slice(8).replace(/\\,/g, ",").trim()
+                } else if (line.startsWith("DESCRIPTION:")) {
+                    evDesc = line.slice(12).trim()
                 } else if (line === "END:VEVENT") {
-                    date = null
+                    if (evDate && evSummary) {
+                        const isObservance = /^Observance\b/i.test(evDesc)
+                        const isJoint = /Joint Holiday|Cuti Bersama/i.test(evSummary)
+                        if (!isObservance || isJoint) {
+                            let name = evSummary
+                                .replace(/^Joint Holiday (?:for |after )/i, "")
+                                .replace(/ Joint Holiday$/i, "")
+                                .replace(/ \(tentative\)$/i, "")
+                                .trim()
+                            if (name && !/Ramadan Start|New Year's Eve/i.test(name)) {
+                                const joint = isJoint ? 1 : 0
+                                if (!merged[evDate])
+                                    merged[evDate] = [name, joint]
+                            }
+                        }
+                    }
+                    evDate = null
+                    evSummary = ""
+                    evDesc = ""
                 }
             }
-            holidays = merged
+            clock.holidays = merged
         }
         xhr.send()
     }
@@ -193,6 +331,7 @@ Label {
     readonly property Settings settings: Settings {
         theme: clock.theme
         onLocaleChanged: clock.refresh()
+        onHolidayCountryChanged: clock.detectHolidayCountry()
     }
 
     property bool showAlternate: false
@@ -405,15 +544,24 @@ Label {
 
     Component.onCompleted: {
         refresh()
-        fetchGoogleHolidays()
-        const year = new Date().getFullYear()
-        ensureHolidayYear(year)
-        ensureHolidayYear(year + 1)
-        ensureHolidayYear(year + 2)
+        detectHolidayCountry()
     }
     onActiveFormatChanged: refresh()
     onTimeZoneChanged: refresh()
     Component.onDestruction: { clock.stopRing(); calendar.hide(); timerPopup.hide() }
+
+    Process {
+        id: geoRegionProc
+
+        format: "text"
+        timeout: 4000
+        onFinished: {
+            const raw = String(geoRegionProc.output || geoRegionProc.data || "")
+            const m = raw.match(/\bName\s+REG_SZ\s+([A-Za-z]{2})\b/i)
+            clock.applyHolidayCountry(m ? m[1] : "")
+        }
+        onFailed: clock.applyHolidayCountry("")
+    }
 
     TimeZones {
         id: zones
@@ -739,15 +887,20 @@ Label {
                     Layout.minimumHeight: 32
                     wrapMode: Text.Wrap
                     text: {
-                        const date = clock.hoverDate ?? clock.selectedDate
+                        const date = clock.hoverDate ?? clock.selectedDate ?? calendar.today
                         if (!date)
                             return ""
                         const dateText = date.toLocaleDateString(calendar.locale, "ddd, d MMM yyyy")
                         const infos = clock.holidays[clock.dateKey(date)]
-                        return infos ? `${dateText} — ${infos[0]}${infos[1] ? " (cuti bersama)" : ""}` : dateText
+                        if (!infos)
+                            return dateText
+                        const suffix = infos[1]
+                            ? (clock.holidayCountryCode === "ID" ? " (cuti bersama)" : " (regional / joint leave)")
+                            : ""
+                        return `${dateText} — ${infos[0]}${suffix}`
                     }
                     color: {
-                        const date = clock.hoverDate ?? clock.selectedDate
+                        const date = clock.hoverDate ?? clock.selectedDate ?? calendar.today
                         const infos = date ? clock.holidays[clock.dateKey(date)] : null
                         return infos ? (infos[1] ? "#FFA940" : "#FF5F57") : clock.settings.popupTextColor
                     }
