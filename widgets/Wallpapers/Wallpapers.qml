@@ -17,7 +17,7 @@ Item {
         required property Theme theme
 
         // Default local folders searched for static wallpapers; users can add/remove folders in the UI
-        property list<string> folders: ["C:\\MyFiles\\Images\\Wallpaper\\A", "C:\\MyFiles\\Images\\Wallpaper\\B"]
+        property list<string> folders: []
         // Default transition before a static wallpaper is set ("sweep", "zoom", "hyperspeed", or "")
         property string transition: "sweep"
         property int transitionDuration: 800
