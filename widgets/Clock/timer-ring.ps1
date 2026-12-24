@@ -15,10 +15,13 @@ if ($Stop) {
         Start-Sleep -Milliseconds 100
     }
     if (Test-Path $pidPath) {
-        $target = Get-Content $pidPath -ErrorAction SilentlyContinue
-        $proc = if ($target) { Get-Process -Id ([int]$target) -ErrorAction SilentlyContinue }
-        if ($proc -and $proc.Name -eq 'powershell') {
-            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        $targetRaw = (Get-Content $pidPath -ErrorAction SilentlyContinue | Select-Object -First 1)
+        $targetPid = 0
+        if ($targetRaw -and [int]::TryParse($targetRaw.Trim(), [ref]$targetPid) -and $targetPid -gt 0) {
+            $proc = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+            if ($proc -and $proc.Name -eq 'powershell') {
+                Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            }
         }
         Remove-Item $pidPath -Force -ErrorAction SilentlyContinue
     }
@@ -27,22 +30,26 @@ if ($Stop) {
 
 # One ringer at a time: if a live copy already holds the PID file, leave it be
 if (Test-Path $pidPath) {
-    $existing = Get-Content $pidPath -ErrorAction SilentlyContinue
-    if ($existing -and (Get-Process -Id ([int]$existing) -ErrorAction SilentlyContinue)) {
+    $existingRaw = (Get-Content $pidPath -ErrorAction SilentlyContinue | Select-Object -First 1)
+    $existingPid = 0
+    if ($existingRaw -and [int]::TryParse($existingRaw.Trim(), [ref]$existingPid) -and $existingPid -gt 0 -and (Get-Process -Id $existingPid -ErrorAction SilentlyContinue)) {
         return
     }
 }
 
 $PID | Set-Content $pidPath
+$player = $null
 try {
-    Add-Type -AssemblyName System.Windows.Forms
+    $wav = Join-Path $env:WINDIR "Media\Alarm02.wav"
+    if (-not (Test-Path -LiteralPath $wav)) { return }
     $player = New-Object System.Media.SoundPlayer
-    $player.SoundLocation = Join-Path $env:WINDIR "Media\Alarm02.wav"
+    $player.SoundLocation = $wav
     $player.Load()
     for ($i = 0; $i -lt 12; $i++) {
         $player.PlaySync()
         Start-Sleep -Milliseconds 500
     }
 } finally {
+    if ($player) { $player.Dispose() }
     Remove-Item $pidPath -Force -ErrorAction SilentlyContinue
 }

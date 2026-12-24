@@ -162,7 +162,7 @@ Theme {
             mic: "\ue029",
             micOff: "\ue02b",
             speaker: "\ue32d",
-            wifi0: "\ue4ca",
+            wifi0: "\uf0b0",
             wifi1: "\ue4ca",
             wifi2: "\ue4d9",
             wifi3: "\ue63e",
@@ -315,7 +315,6 @@ Theme {
     property string dynamicAccent: ""
     property string dynamicOnAccent: ""
     property string dynamicAccentContainer: ""
-    property string dynamicOnAccentContainer: ""
 
     readonly property string palettePath: decodeURIComponent(
         Qt.resolvedUrl("matugen-colors.json").toString().replace(/^file:\/{2,3}/, "").replace(/\//g, "\\")
@@ -324,21 +323,31 @@ Theme {
     function reloadPalette() {
         try {
             const raw = FileStore.read(palettePath)
-            if (!raw)
+            if (!raw) {
+                dynamicAccent = ""
+                dynamicOnAccent = ""
+                dynamicAccentContainer = ""
                 return
+            }
             const parsed = JSON.parse(raw)
             const mode = root.dark ? "dark" : "light"
             const primary = parsed?.colors?.primary?.[mode]?.color || ""
             const onPrimary = parsed?.colors?.on_primary?.[mode]?.color || ""
             const container = parsed?.colors?.primary_container?.[mode]?.color || ""
-            const onContainer = parsed?.colors?.on_primary_container?.[mode]?.color || ""
             if (primary !== "") {
                 dynamicAccent = primary
                 dynamicOnAccent = onPrimary
                 dynamicAccentContainer = container
-                dynamicOnAccentContainer = onContainer
+            } else {
+                dynamicAccent = ""
+                dynamicOnAccent = ""
+                dynamicAccentContainer = ""
             }
-        } catch (e) {}
+        } catch (e) {
+            dynamicAccent = ""
+            dynamicOnAccent = ""
+            dynamicAccentContainer = ""
+        }
     }
 
     Component.onCompleted: reloadPalette()

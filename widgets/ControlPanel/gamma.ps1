@@ -10,6 +10,16 @@ param(
     [switch]$Watchdog
 )
 
+$lock = $null
+if ($Watchdog) {
+    # Acquire exclusive lock BEFORE compiling Add-Type so rapid slider drags
+    # never spawn duplicate csc.exe watchdog processes.
+    $lockPath = Join-Path $env:TEMP "yasb-gamma-watchdog.lock"
+    try {
+        $lock = [System.IO.File]::Open($lockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    } catch { return }
+}
+
 Add-Type -TypeDefinition @"
 using System;
 using System.Collections.Generic;
@@ -61,7 +71,7 @@ public static class YasbGamma {
         try {
             if (devices.Count == 0) devices.Add(null);
             foreach (string dev in devices) {
-                IntPtr hdc = CreateDC(null, dev, null, IntPtr.Zero);
+                IntPtr hdc = CreateDC("DISPLAY", dev, null, IntPtr.Zero);
                 if (hdc != IntPtr.Zero) {
                     SetDeviceGammaRamp(hdc, pinned.AddrOfPinnedObject());
                     DeleteDC(hdc);
@@ -73,15 +83,21 @@ public static class YasbGamma {
 "@
 
 if ($Watchdog) {
-    # One watchdog at a time (exclusive lock file); it only resets the ramp
-    $lockPath = Join-Path $env:TEMP "yasb-gamma-watchdog.lock"
-    try {
-        $lock = [System.IO.File]::Open($lockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
-    } catch { return }
     try {
         while (Get-Process -Name yasb -ErrorAction SilentlyContinue) { Start-Sleep -Seconds 2 }
-        [YasbGamma]::SetLevel(1.0)
-    } finally { $lock.Dispose() }
+        $dimFile = Join-Path $env:LOCALAPPDATA "YASB\data\ControlPanel\dimmer.txt"
+        $savedDim = 1
+        if (Test-Path -LiteralPath $dimFile) {
+            $raw = (Get-Content -LiteralPath $dimFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+            $parsed = 0
+            if ($raw -and [int]::TryParse($raw.Trim(), [ref]$parsed)) { $savedDim = $parsed }
+        }
+        if ($savedDim -gt 0) {
+            [YasbGamma]::SetLevel(1.0)
+        }
+    } finally {
+        if ($lock) { $lock.Dispose() }
+    }
     return
 }
 

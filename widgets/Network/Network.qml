@@ -76,7 +76,7 @@ Network {
             refresh: theme.icons.refresh
             wifi: theme.icons.wifi3
             // Wi-Fi networks in the list, with and without a password, weakest signal first
-            secured: [theme.icons.lock, theme.icons.lock, theme.icons.lock, theme.icons.lock]
+            secured: [theme.icons.wifi0, theme.icons.wifi1, theme.icons.wifi2, theme.icons.wifi3]
             unsecured: [theme.icons.wifi0, theme.icons.wifi1, theme.icons.wifi2, theme.icons.wifi3]
         }
         popupIconFont.family: theme.iconFontFamily

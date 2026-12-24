@@ -194,16 +194,30 @@ Item {
         }
 
         WheelHandler {
+            property real wheelAccum: 0
+
             enabled: slider.enabled && slider.wheelStepping
             acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
             onWheel: event => {
-                const delta = event.angleDelta.y
-                if (delta === 0)
+                const dy = event.angleDelta.y !== 0 ? event.angleDelta.y : event.pixelDelta.y * 2
+                if (dy === 0)
                     return
-                const dir = delta > 0 ? 1 : -1
-                const next = Math.max(slider.from, Math.min(slider.to, Math.round(slider.value) + dir * slider.wheelStep))
-                if (next !== Math.round(slider.value))
-                    slider.stepped(next)
+                wheelAccum += dy
+                let cur = Math.round(slider.value)
+                let changed = false
+                while (wheelAccum >= 120) {
+                    const next = Math.min(slider.to, cur + slider.wheelStep)
+                    if (next !== cur) { cur = next; changed = true }
+                    wheelAccum -= 120
+                }
+                while (wheelAccum <= -120) {
+                    const next = Math.max(slider.from, cur - slider.wheelStep)
+                    if (next !== cur) { cur = next; changed = true }
+                    wheelAccum += 120
+                }
+                if (changed)
+                    slider.stepped(cur)
+                event.accepted = true
             }
         }
     }
@@ -292,7 +306,7 @@ Item {
 
     function queryNight() {
         const path = nightScript()
-        if (path === "")
+        if (path === "" || nightProc.running)
             return
         nightProc.command = ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", path, "-Query"]
         nightProc.run()
@@ -369,16 +383,25 @@ Item {
 
         format: "json"
         timeout: 8000
-        onFailed: console.warn("nightlight.ps1", nightProc.error)
-        onFinished: {
-            if (nightProc.data) {
-                panel.nightOn = nightProc.data.enabled
-                panel.nightIntensity = nightProc.data.intensity
-            }
+        onFailed: {
+            console.warn("nightlight.ps1", nightProc.error)
             if (panel.pendingNight) {
                 const pending = panel.pendingNight
                 panel.pendingNight = null
                 panel.runNight(pending[0], pending[1])
+            }
+        }
+        onFinished: {
+            if (panel.pendingNight) {
+                const pending = panel.pendingNight
+                panel.pendingNight = null
+                panel.runNight(pending[0], pending[1])
+                return
+            }
+            if (nightProc.data) {
+                panel.nightOn = !!nightProc.data.enabled
+                if (typeof nightProc.data.intensity === "number" && nightProc.data.intensity >= 0)
+                    panel.nightIntensity = nightProc.data.intensity
             }
         }
     }
@@ -389,7 +412,14 @@ Item {
         id: gammaProc
 
         timeout: 20000
-        onFailed: console.warn("gamma.ps1", gammaProc.error)
+        onFailed: {
+            console.warn("gamma.ps1", gammaProc.error)
+            if (panel.pendingGamma !== null) {
+                const pending = panel.pendingGamma
+                panel.pendingGamma = null
+                panel.applyGamma(pending)
+            }
+        }
         onFinished: {
             if (panel.pendingGamma !== null) {
                 const pending = panel.pendingGamma
@@ -1244,7 +1274,9 @@ Item {
 
                             Label {
                                 anchors.verticalCenter: parent.verticalCenter
-                                text: `${battery.data.percent}% · ${battery.data.pluggedIn ? "Plugged in" : battery.data.timeNatural !== "" ? battery.data.timeNatural + " left" : "Discharging"}`
+                                text: (battery.available && battery.data)
+                                    ? `${battery.data.percent}% · ${battery.data.pluggedIn ? "Plugged in" : battery.data.timeNatural ? battery.data.timeNatural + " left" : "Discharging"}`
+                                    : ""
                                 color: panel.settings.tertiaryTextColor
                                 font: panel.settings.popupMicroFont
                             }

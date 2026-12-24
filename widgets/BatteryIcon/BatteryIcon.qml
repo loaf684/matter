@@ -72,10 +72,12 @@ Item {
         required property int secs
 
         readonly property bool expanded: batteryIcon.expandedKind === kind
+        readonly property real listHeight: Math.min(208, presets.implicitHeight)
 
         width: parent.width
-        height: 28 + (expanded ? presets.implicitHeight + 6 : 0)
+        height: 28 + (expanded ? listHeight + 6 : 0)
         visible: value !== ""
+        clip: true
 
         Behavior on height {
             NumberAnimation { duration: 200; easing.type: Easing.OutCubic }
@@ -140,15 +142,24 @@ Item {
             }
         }
 
-        Column {
-            id: presets
-
+        Flickable {
             anchors.top: header.bottom
             anchors.topMargin: 6
             anchors.left: parent.left
             anchors.right: parent.right
-            visible: expanded
+            height: parent.listHeight
+            contentWidth: width
+            contentHeight: presets.implicitHeight
+            visible: parent.height > 30
             clip: true
+            boundsBehavior: Flickable.StopAtBounds
+
+            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+            Column {
+                id: presets
+
+                width: parent.width
 
             Repeater {
                 model: batteryIcon.timeoutPresets
@@ -198,6 +209,7 @@ Item {
                     }
                 }
             }
+            }
         }
     }
 
@@ -211,10 +223,11 @@ Item {
     readonly property bool charging: monitor.available && info.charging
     readonly property color fillColor: charging ? settings.successColor
         : percent <= settings.lowPercent ? settings.dangerColor : settings.textColor
-    // Dark on the light fill once the fill reaches the middle where the number sits, white over the empty part
-    readonly property color labelColor: charging || percent <= settings.lowPercent || percent < 50 ? settings.textColor : "#14161F"
+    // Invert label over the light/dark bar fill once the fill reaches the middle where the number sits
+    readonly property color labelColor: charging || percent <= settings.lowPercent || percent < 50
+        ? settings.textColor : (theme.dark ? "#14161F" : "#FFFFFF")
 
-    implicitWidth: shown ? barRow.implicitWidth + (charging ? -1 : 1) : 0
+    implicitWidth: shown ? barRow.implicitWidth + 2 : 0
     implicitHeight: shown ? settings.bodyHeight + 8 : 0
     visible: shown
 
@@ -262,16 +275,15 @@ Item {
     property string expandedKind: ""
     property var lastReportAt: 0
 
-    DataFolder {
-        id: dataFolder
-    }
-
     Process {
         id: reportProc
 
         format: "none"
         timeout: 15000
-        onFinished: batteryIcon.parseReport()
+        onFinished: {
+            batteryIcon.lastReportAt = Date.now()
+            batteryIcon.parseReport()
+        }
     }
 
     Process {
@@ -287,8 +299,8 @@ Item {
 
         format: "none"
         timeout: 8000
-        onFinished: batteryIcon.refreshReports()
-        onFailed: batteryIcon.refreshReports()
+        onFinished: batteryIcon.drainTimeoutQueue()
+        onFailed: batteryIcon.drainTimeoutQueue()
     }
 
     Process {
@@ -328,8 +340,7 @@ Item {
 
     function refreshReports() {
         const now = Date.now()
-        if (now - lastReportAt > 300000) {
-            lastReportAt = now
+        if (now - lastReportAt > 300000 && !reportProc.running) {
             reportProc.command = ["powercfg", "/batteryreport", "/output", batteryIcon.reportPath]
             reportProc.run()
         }
@@ -372,7 +383,9 @@ Item {
         if (!text)
             return
         const picked = info.pluggedIn ? text.match(/Current AC Power Setting Index:\s*0x([0-9a-f]+)/i) : text.match(/Current DC Power Setting Index:\s*0x([0-9a-f]+)/i)
-        const secs = parseInt((picked && picked[1]) || "0", 16)
+        if (!picked || !picked[1])
+            return
+        const secs = parseInt(picked[1], 16)
         const label = batteryIcon.formatSecs(secs)
         if (kind === "screen") {
             screenSecs = secs
@@ -392,24 +405,22 @@ Item {
 
     readonly property var timeoutPresets: [0, 60, 120, 180, 300, 600, 900, 1200, 1800, 2700, 3600, 7200, 10800, 14400, 18000]
 
-    function cycleTimeout(kind: string, dir: int) {
-        const cur = kind === "screen" ? screenSecs : kind === "sleep" ? sleepSecs : hibernateSecs
-        let next
-        if (dir > 0) {
-            next = timeoutPresets.find(value => value > cur)
-            if (next === undefined)
-                next = 0
-        } else {
-            const reversed = timeoutPresets.slice().reverse()
-            next = reversed.find(value => value < cur)
-            if (next === undefined)
-                next = timeoutPresets[timeoutPresets.length - 1]
+    function drainTimeoutQueue() {
+        if (timeoutQueue.length > 0) {
+            const next = timeoutQueue.shift()
+            runTimeoutCommand(next[0], next[1])
+            return
         }
-        batteryIcon.setTimeoutValue(kind, next)
+        refreshReports()
+    }
+
+    function runTimeoutCommand(kind: string, secs: int) {
+        const setting = kind === "screen" ? ["SUB_VIDEO", "VIDEOIDLE"] : kind === "sleep" ? ["SUB_SLEEP", "STANDBYIDLE"] : ["SUB_SLEEP", "HIBERNATEIDLE"]
+        timeoutProc.command = ["cmd", "/c", `powercfg /setacvalueindex SCHEME_CURRENT ${setting[0]} ${setting[1]} ${secs} && powercfg /setdcvalueindex SCHEME_CURRENT ${setting[0]} ${setting[1]} ${secs} && powercfg /setactive SCHEME_CURRENT`]
+        timeoutProc.run()
     }
 
     function setTimeoutValue(kind: string, secs: int) {
-        const setting = kind === "screen" ? ["SUB_VIDEO", "VIDEOIDLE"] : kind === "sleep" ? ["SUB_SLEEP", "STANDBYIDLE"] : ["SUB_SLEEP", "HIBERNATEIDLE"]
         const label = batteryIcon.formatSecs(secs)
         if (kind === "screen") {
             screenSecs = secs
@@ -421,8 +432,11 @@ Item {
             hibernateSecs = secs
             hibernateTimeout = label
         }
-        timeoutProc.command = ["cmd", "/c", `powercfg /setacvalueindex SCHEME_CURRENT ${setting[0]} ${setting[1]} ${secs} && powercfg /setdcvalueindex SCHEME_CURRENT ${setting[0]} ${setting[1]} ${secs} && powercfg /setactive SCHEME_CURRENT`]
-        timeoutProc.run()
+        if (timeoutProc.running) {
+            timeoutQueue = timeoutQueue.filter(e => e[0] !== kind).concat([[kind, secs]])
+            return
+        }
+        runTimeoutCommand(kind, secs)
     }
 
     function togglePopup() {
@@ -441,7 +455,7 @@ Item {
         target: batteryIcon.Window.window
 
         function onVisibleChanged() {
-            if (!batteryIcon.Window.visible)
+            if (!batteryIcon.Window.window?.visible)
                 popup.hide()
         }
         function onXChanged() {
@@ -570,6 +584,10 @@ Item {
                 reveal = 0
                 batteryIcon.expandedKind = ""
             }
+        }
+        onHeightChanged: {
+            if (visible)
+                popup.place(batteryIcon, batteryIcon.bar.edge, batteryIcon.settings.popupGap, "center")
         }
 
         Rectangle {

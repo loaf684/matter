@@ -278,7 +278,7 @@ PopupWindow {
             return
         switchAnimation.stop()
         const animated = key !== "" && previewWindow.animation && previewWindow.animationDuration > 0
-        if (visible && animated) {
+        if (visible && animated && previewWindow.previewKey !== "" && !hiding) {
             previewWindow.stopPeek()
             fromSize = Qt.size(surface.width, surface.height)
             reservedSize = Qt.size(width, height)

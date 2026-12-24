@@ -97,7 +97,7 @@ Item {
     property bool manualScroll: false
     property bool programmaticScroll: false
     property real openedAt: 0
-    property real lastScrollAt: 0
+    property bool hydrated: false
     // Playback time anchored to real wall-clock (Date.now()) so Qt timer jitter never
     // causes cumulative sync drift, tightly tracked to Windows SMTC (player.position).
     property real elapsedSec: 0
@@ -606,9 +606,9 @@ Item {
                         const markerOk = kind === "romanized" ? name.includes("romanized") || name.includes("romaji") : name.includes(marker)
                         if (!markerOk || item.instrumental)
                             continue
-                        const first = `${item.plainLyrics || item.syncedLyrics || ""}`.split("\n")
-                            .map(line => line.replace(/^\[[^\]]*\]/, "").trim()).find(line => line !== "") || ""
-                        if (detectScript(first) !== "en")
+                        const sampleLines = `${item.plainLyrics || item.syncedLyrics || ""}`.split("\n")
+                            .map(line => line.replace(/^\[[^\]]*\]/, "").trim()).filter(line => line !== "").slice(0, 6).join(" ")
+                        if ((kind === "romanized" || settings.targetLang === "en") && detectScript(sampleLines) !== "en")
                             continue
                         const timed = parseLrc(item.syncedLyrics || "")
                         const plainLines = splitPlain(item.plainLyrics || "")
@@ -747,8 +747,8 @@ Item {
         fetchVariant("romanized", id, ok => {
             if (id !== requestId)
                 return
-            if (!ok)
-                romFetched = false
+            // Keep romFetched = true after a completed miss so repeated tab clicks don't spam LRCLIB/Genius
+            void ok
         })
     }
 
@@ -756,7 +756,8 @@ Item {
     function translateLine(line: string, src: string, done: var) {
         const useMyMemory = () => {
             const email = settings.translateEmail !== "" ? `&email=${encodeURIComponent(settings.translateEmail)}` : ""
-            get(`https://api.mymemory.translated.net/get?q=${encodeURIComponent(line)}&langpair=${src}|${settings.targetLang}${email}`, (status2, text2) => {
+            const mmSrc = (src === "auto" || src === settings.targetLang) ? "autodetect" : src
+            get(`https://api.mymemory.translated.net/get?q=${encodeURIComponent(line)}&langpair=${mmSrc}|${settings.targetLang}${email}`, (status2, text2) => {
                 let result = line
                 if (status2 === 200) {
                     try {
@@ -773,7 +774,8 @@ Item {
             useMyMemory()
             return
         }
-        get(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=${src}&tl=${settings.targetLang}&dt=t&q=${encodeURIComponent(line)}`, (status, text) => {
+        const gSrc = src === "en" ? "auto" : src
+        get(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=${gSrc}&tl=${settings.targetLang}&dt=t&q=${encodeURIComponent(line)}`, (status, text) => {
             if (status === 200) {
                 try {
                     const parsed = JSON.parse(text)
@@ -801,11 +803,6 @@ Item {
         const src = sourceLang()
         translations = lines.map(() => "")
         translatedFetched = true
-        if (src === settings.targetLang) {
-            translations = lines.slice()
-            translating = false
-            return
-        }
         // Start from the currently playing line so the visible line translates first,
         // and deduplicate identical lines (choruses) so each unique line is requested once
         const start = Math.max(0, Math.min(lines.length - 1, currentIndex))
@@ -823,8 +820,6 @@ Item {
             const cacheKey = `${src}|${settings.targetLang}|${line}`
             if (translationCache[cacheKey]) {
                 filled[idx] = translationCache[cacheKey]
-            } else if (settings.targetLang === "en" && detectScript(line) === "en") {
-                filled[idx] = line
             } else {
                 if (!queuedIndices[cacheKey]) {
                     queuedIndices[cacheKey] = []
@@ -848,9 +843,9 @@ Item {
                 if (id !== requestId)
                     return
                 if (translated !== job.line) {
-                    const cache = Object.assign({}, translationCache)
-                    cache[job.key] = translated
-                    translationCache = cache
+                    if (Object.keys(translationCache).length > 2000)
+                        translationCache = ({})
+                    translationCache[job.key] = translated
                 }
                 const copy = translations.slice()
                 for (const idx of queuedIndices[job.key])
@@ -920,7 +915,7 @@ Item {
         xhr.open("GET", url)
         xhr.setRequestHeader("User-Agent", ua || settings.userAgent)
         xhr.onreadystatechange = () => {
-            if (xhr.readyState === XMLHttpRequest.DONE)
+            if (xhr.readyState === XMLHttpRequest.DONE && lyrics)
                 done(xhr.status, xhr.responseText)
         }
         xhr.send()
@@ -1220,8 +1215,9 @@ Item {
             return
         }
         const at = item.mapToItem(lineList.contentItem, 0, 0).y
-        const maxY = Math.max(0, lineList.contentHeight - lineList.height)
-        const target = Math.max(0, Math.min(maxY, at - (lineList.height - item.height) / 2))
+        const minY = lineList.originY - lineList.topMargin
+        const maxY = Math.max(minY, lineList.originY + lineList.contentHeight + lineList.bottomMargin - lineList.height)
+        const target = Math.max(minY, Math.min(maxY, at - (lineList.height - item.height) / 2))
         followAnim.stop()
         followAnim.from = lineList.contentY
         followAnim.to = target
@@ -1275,11 +1271,19 @@ Item {
         const savedOffset = parseFloat(FileStore.read(offsetPath))
         if (!isNaN(savedOffset))
             syncOffset = Math.max(-10, Math.min(10, savedOffset))
+        hydrated = true
         load()
     }
     Component.onDestruction: popup.hide()
 
-    onSyncOffsetChanged: FileStore.write(offsetPath, String(syncOffset))
+    Timer {
+        id: offsetSaveTimer
+
+        interval: 300
+        onTriggered: FileStore.write(lyrics.offsetPath, String(lyrics.syncOffset))
+    }
+
+    onSyncOffsetChanged: if (hydrated) offsetSaveTimer.restart()
 
     onTrackKeyChanged: {
         manualScroll = false
@@ -1304,7 +1308,8 @@ Item {
             follow(false)
     }
     onDisplayModeChanged: {
-        FileStore.write(modePath, displayMode)
+        if (hydrated)
+            FileStore.write(modePath, displayMode)
         manualScroll = false
         resumeFollowTimer.stop()
         if (fetchState === "ok") {
@@ -1334,7 +1339,7 @@ Item {
     Timer {
         interval: 100
         repeat: true
-        running: player.playing && player.available
+        running: player.playing && player.available && (lyrics.synced.length > 0 || lyrics.plain.length > 0 || popup.visible)
         onTriggered: {
             lyrics.advanceClock()
             lyrics.syncFromPlayer(false)
@@ -1783,13 +1788,7 @@ Item {
                                     anchors.fill: parent
                                     hoverEnabled: true
                                     cursorShape: Qt.PointingHandCursor
-                                    onClicked: {
-                                        lyrics.displayMode = modeSeg.modelData.id
-                                        if (modeSeg.modelData.id === "translated")
-                                            lyrics.fetchTranslations()
-                                        else if (modeSeg.modelData.id === "romanized")
-                                            lyrics.fetchRomanized()
-                                    }
+                                    onClicked: lyrics.displayMode = modeSeg.modelData.id
                                 }
                             }
                         }
@@ -1819,10 +1818,10 @@ Item {
                         spacing: 3
                         clip: true
                         boundsBehavior: Flickable.StopAtBounds
-                        model: lyrics.displayMode === "romanized" && lyrics.romPlain.length > 0 ? lyrics.romPlain
-                            : lyrics.displayMode === "romanized" && lyrics.romSynced.length > 0 ? lyrics.romSynced
-                            : lyrics.displayMode === "translated" && lyrics.transPlain.length > 0 ? lyrics.transPlain
+                        model: lyrics.displayMode === "romanized" && lyrics.romSynced.length > 0 ? lyrics.romSynced
+                            : lyrics.displayMode === "romanized" && lyrics.romPlain.length > 0 ? lyrics.romPlain
                             : lyrics.displayMode === "translated" && lyrics.transSynced.length > 0 ? lyrics.transSynced
+                            : lyrics.displayMode === "translated" && lyrics.transPlain.length > 0 ? lyrics.transPlain
                             : lyrics.synced.length > 0 ? lyrics.synced : lyrics.plain
 
                         ScrollBar.vertical: ScrollBar {
@@ -1837,19 +1836,19 @@ Item {
                             }
                         }
 
-                        onMovementStarted: {
-                            followAnim.stop()
-                            lyrics.lastScrollAt = Date.now()
-                            lyrics.manualScroll = true
-                            resumeFollowTimer.restart()
-                        }
-
-                        onContentYChanged: {
-                            if (!lyrics.programmaticScroll && !followAnim.running && popup.visible && lineList.count > 0 && Date.now() - lyrics.openedAt > 300) {
-                                lyrics.lastScrollAt = Date.now()
+                        WheelHandler {
+                            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                            onWheel: {
+                                followAnim.stop()
                                 lyrics.manualScroll = true
                                 resumeFollowTimer.restart()
                             }
+                        }
+
+                        onMovementStarted: {
+                            followAnim.stop()
+                            lyrics.manualScroll = true
+                            resumeFollowTimer.restart()
                         }
 
                         delegate: Rectangle {

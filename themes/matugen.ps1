@@ -13,10 +13,11 @@ param(
 )
 
 $ErrorActionPreference = "SilentlyContinue"
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
 function Normalize-ImagePath([string]$Path) {
     if (-not $Path) { return "" }
-    $p = $Path.Trim() -replace '^[/\\]\?[/\\]', ''
+    $p = $Path.Trim() -replace '^[/\\]{1,2}\?[/\\]', ''
     $p = $p -replace '/', '\'
     try { $p = [System.IO.Path]::GetFullPath($p) } catch {}
     return $p.ToLowerInvariant()
@@ -27,7 +28,20 @@ function Get-ActiveWallpaperEnginePreview {
     if (-not $proc -or -not $proc.Path) { return "" }
 
     # Verify Wallpaper Engine actually has a live desktop window (not closed via closeWallpaper)
-    if (-not ("YasbMatugenWpeProbe" -as [type])) {
+    # Fast path (~25ms) via precompiled we-steam-bridge.exe before falling back to Add-Type
+    $hasActive = $null
+    $fastBridge = Join-Path $env:LOCALAPPDATA "YASB\data\Wallpapers\we-steam-bridge.exe"
+    if (Test-Path -LiteralPath $fastBridge) {
+        try {
+            $probeOut = & $fastBridge probe-active 2>$null
+            if ($probeOut) {
+                $probeObj = $probeOut | ConvertFrom-Json
+                if ($probeObj -and $probeObj.ok) { $hasActive = [bool]$probeObj.active }
+            }
+        } catch {}
+    }
+    if ($null -eq $hasActive) {
+        if (-not ("YasbMatugenWpeProbe" -as [type])) {
         Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
@@ -93,12 +107,14 @@ public static class YasbMatugenWpeProbe {
     }
 }
 "@ -ErrorAction SilentlyContinue
+        }
+        try {
+            $hasActive = [YasbMatugenWpeProbe]::HasActiveWallpaper()
+        } catch {
+            $hasActive = $false
+        }
     }
-    try {
-        if (-not [YasbMatugenWpeProbe]::HasActiveWallpaper()) { return "" }
-    } catch {
-        return ""
-    }
+    if (-not $hasActive) { return "" }
 
     $weDir = Split-Path -Parent $proc.Path
     $cfgPath = Join-Path $weDir "config.json"
@@ -171,7 +187,7 @@ if (-not $Image -or -not (Test-Path -LiteralPath $Image)) { return }
 
 if ($SyncCurrent -and (Test-Path -LiteralPath $out)) {
     try {
-        $existing = Get-Content -LiteralPath $out -Raw | ConvertFrom-Json
+        $existing = [System.IO.File]::ReadAllText($out, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
         $existingImg = Normalize-ImagePath $existing.image
         $targetImg = Normalize-ImagePath $Image
         if ($existingImg -and $existingImg -eq $targetImg -and $existing.colors.primary.dark.color) {
@@ -187,6 +203,6 @@ if (-not $matugen) { return }
 $json = & $matugen.Source image $Image --prefer=saturation -j hex -q 2>$null
 if ($LASTEXITCODE -ne 0 -or -not $json) { return }
 
-$tmp = "$out.tmp"
+$tmp = "$out.$PID.tmp"
 [System.IO.File]::WriteAllText($tmp, ($json -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
 Move-Item -LiteralPath $tmp -Destination $out -Force

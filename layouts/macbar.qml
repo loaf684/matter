@@ -6,7 +6,7 @@
 //     main-bar:
 //       layout: macbar
 //       widgets:
-//         left: [Clock, Wallpapers, Lyrics]
+//         left: [Clock, Lyrics, Wallpapers]
 //         center: [Taskbar]
 //         right: [Systray, Bluetooth, Network, ControlPanel, BatteryIcon, Notifications]
 import QtQuick
@@ -52,9 +52,4 @@ BarBase {
         height: parent.height
     }
 }
-
-
-
-
-
 

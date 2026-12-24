@@ -201,14 +201,14 @@ Label {
     readonly property string activeFormat: showAlternate ? settings.alternateFormat : settings.format
     readonly property string timeZone: settings.timeZones.length > 0
         ? settings.timeZones[timeZoneIndex % settings.timeZones.length] : ""
-    readonly property bool dark: theme.dark
     readonly property string edge: bar.edge
 
     function nextTick(): int {
         const time = new Date()
-        if (activeFormat.includes("s"))
-            return 1000 - time.getMilliseconds()
-        return 60000 - time.getSeconds() * 1000 - time.getMilliseconds()
+        const rem = activeFormat.includes("s")
+            ? 1000 - time.getMilliseconds()
+            : 60000 - time.getSeconds() * 1000 - time.getMilliseconds()
+        return Math.max(25, rem + 25)
     }
 
     function refresh() {
@@ -275,11 +275,9 @@ Label {
 
     property bool timerEditing: false
     property bool timerEditDirty: false
-    // Set only by Enter/Return in the time field: closing the popup (focus
-    // loss) must discard an uncommitted edit instead of resetting the timer
-    property bool timerEditCommitted: false
 
     function adjustTimer(deltaSec: int) {
+        timerEditing = false
         timerEditDirty = false
         if (timerRunning) {
             timerEndMs = Math.max(Date.now() + 1000, timerEndMs + deltaSec * 1000)
@@ -434,6 +432,7 @@ Label {
         // The ring loop ends by itself after 12 plays (~50s); this only bounds it
         timeout: 90000
         onFinished: clock.timerRinging = false
+        onFailed: clock.timerRinging = false
     }
 
     Process {
@@ -450,8 +449,11 @@ Label {
         running: clock.timerRunning
         repeat: true
         onTriggered: {
-            clock.timerRemainingSec = Math.max(0, Math.ceil((clock.timerEndMs - Date.now()) / 1000))
-            if (clock.timerRemainingSec === 0) {
+            const next = Math.max(0, Math.ceil((clock.timerEndMs - Date.now()) / 1000))
+            if (next === clock.timerRemainingSec)
+                return
+            clock.timerRemainingSec = next
+            if (next === 0) {
                 clock.timerRunning = false
                 clock.timerFinished = true
                 clock.alertTimerTimeout()
@@ -536,6 +538,10 @@ Label {
                 clock.hoverDate = null
                 clock.selectedDate = null
             }
+        }
+        onHeightChanged: {
+            if (visible)
+                clock.placePopup()
         }
 
         Rectangle {
@@ -719,7 +725,8 @@ Label {
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: clock.selectedDate = model.date
                                 onEntered: clock.hoverDate = model.date
-                                onExited: clock.hoverDate = null
+                                onExited: if (clock.hoverDate && clock.dateKey(clock.hoverDate) === clock.dateKey(model.date))
+                                    clock.hoverDate = null
                             }
                         }
                     }
@@ -769,8 +776,7 @@ Label {
                 reveal = 0
                 clock.timerEditing = false
                 clock.timerEditDirty = false
-            }
-            if (!visible) {
+                clock.timerWheelAccum = 0
                 // Dismissing the popup silences a finished timer's alarm
                 if (clock.timerFinished)
                     clock.stopRing()
@@ -891,17 +897,8 @@ Label {
                     }
 
                     Item {
-                        width: 136
-                        height: 48
-
-                        WheelHandler {
-                            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
-                            onWheel: event => {
-                                const dy = event.angleDelta.y !== 0 ? event.angleDelta.y : event.pixelDelta.y * 2
-                                clock.timerWheelAdjust(dy, clock.timerWheelStepSec(event))
-                                event.accepted = true
-                            }
-                        }
+                        Layout.preferredWidth: 136
+                        Layout.preferredHeight: 48
 
                         Text {
                             anchors.centerIn: parent
@@ -917,7 +914,6 @@ Label {
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: {
                                     clock.timerEditing = true
-                                    clock.timerEditCommitted = false
                                     clock.timerEditDirty = false
                                     timerEditField.text = clock.formatDuration(clock.timerRemainingSec)
                                     timerEditField.forceActiveFocus()
@@ -939,17 +935,10 @@ Label {
                             font.weight: 600
                             validator: RegularExpressionValidator { regularExpression: /^\d{0,3}(:\d{0,2})?$/ }
                             background: Rectangle { color: "transparent" }
-                            onEditingFinished: {
-                                if (clock.timerEditCommitted) {
-                                    clock.timerEditCommitted = false
-                                    clock.applyTimerEdit()
-                                } else {
-                                    clock.timerEditing = false
-                                }
-                            }
+                            onEditingFinished: clock.timerEditing = false
                             onTextEdited: clock.timerEditDirty = true
-                            Keys.onReturnPressed: { clock.timerEditCommitted = true; clock.applyTimerEdit() }
-                            Keys.onEnterPressed: { clock.timerEditCommitted = true; clock.applyTimerEdit() }
+                            Keys.onReturnPressed: clock.applyTimerEdit()
+                            Keys.onEnterPressed: clock.applyTimerEdit()
                             Keys.onEscapePressed: { clock.timerEditing = false; clock.timerEditDirty = false }
                         }
                     }

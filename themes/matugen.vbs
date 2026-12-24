@@ -10,7 +10,9 @@ For i = 1 To args.Count - 1
     If Left(a, 1) = "-" Then
         cmd = cmd & " " & a
     Else
-        cmd = cmd & " """ & Replace(a, """", """""") & """"
+        a = Replace(a, """", "\""")
+        If Right(a, 1) = "\" Then a = a & "\"
+        cmd = cmd & " """ & a & """"
     End If
 Next
-shell.Run cmd, 0, True
+WScript.Quit shell.Run(cmd, 0, True)

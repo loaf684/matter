@@ -124,7 +124,6 @@ Item {
 
     property bool showAlternate: false
 
-    readonly property bool dark: theme.dark
     readonly property string edge: bar.edge
 
     // Whether Bluetooth is on, and the names of the connected devices
@@ -432,9 +431,11 @@ Item {
         popupType: Popup.Window
         visible: bluetooth.settings.tooltip && area.containsMouse && !popup.visible
         delay: 400
-        text: bluetooth.names.length > 0
-            ? [qsTr("Connected devices"), ...bluetooth.names.map(name => `\u2022 ${name}`)].join("\n")
-            : bluetooth.settings.noDeviceLabel
+        text: !bluetooth.radioOn
+            ? qsTr("Bluetooth is turned off")
+            : bluetooth.names.length > 0
+                ? [qsTr("Connected devices"), ...bluetooth.names.map(name => `\u2022 ${name}`)].join("\n")
+                : bluetooth.settings.noDeviceLabel
         // Away from the bar's edge
         y: bluetooth.edge === "bottom" ? -implicitHeight - 6 : bluetooth.height + 6
     }

@@ -38,7 +38,6 @@ namespace WeSteamBridge
         private const int Q_RANKED_BY_UPDATED_DATE = 19;
 
         // EUGCMatchingUGCType
-        private const int MATCH_ITEMS = 0;
         private const int MATCH_ITEMS_READY = 2;
 
         // EItemStatistic
@@ -213,13 +212,11 @@ namespace WeSteamBridge
                     FileName = exePath,
                     Arguments = rawArgs,
                     UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true
+                    CreateNoWindow = true
                 };
                 using (var p = Process.Start(psi))
                 {
-                    if (p != null) { p.WaitForExit(timeoutMs); return true; }
+                    if (p != null) return p.WaitForExit(timeoutMs);
                 }
             }
             catch { }
@@ -254,8 +251,9 @@ namespace WeSteamBridge
             string c = (ctlCmd ?? "").Trim().ToLowerInvariant();
             if (c == "openui")
             {
-                try { Process.Start(weExe); } catch { }
-                Console.WriteLine("{\"ok\":true,\"control\":\"openUI\"}");
+                bool started = false;
+                try { started = Process.Start(weExe) != null; } catch { }
+                Console.WriteLine("{\"ok\":" + (started ? "true" : "false") + ",\"control\":\"openUI\"}");
                 return;
             }
             var allowed = new Dictionary<string, string>
@@ -603,10 +601,14 @@ namespace WeSteamBridge
 
         private static string ReadUtf8Ptr(IntPtr ptr, int maxLen)
         {
-            if (ptr == IntPtr.Zero) return "";
-            byte[] buf = new byte[maxLen];
-            Marshal.Copy(ptr, buf, 0, maxLen);
-            return ReadUtf8(buf);
+            if (ptr == IntPtr.Zero || maxLen <= 0) return "";
+            int len = 0;
+            while (len < maxLen && Marshal.ReadByte(ptr, len) != 0)
+                len++;
+            if (len == 0) return "";
+            byte[] buf = new byte[len];
+            Marshal.Copy(ptr, buf, 0, len);
+            return Encoding.UTF8.GetString(buf, 0, len);
         }
 
         private static bool InitSteam(string weDir, out string errMsg)
@@ -981,6 +983,307 @@ namespace WeSteamBridge
             return result;
         }
 
+        private struct AuthorSortEntry
+        {
+            public ulong Id;
+            public ulong Subs;
+            public uint VotesUp;
+            public uint Created;
+            public string JsonPrefix;
+        }
+
+        private static string ComputeSimpleHash(string input)
+        {
+            ulong h = 14695981039346656037UL;
+            byte[] bytes = Encoding.UTF8.GetBytes(input ?? "");
+            for (int i = 0; i < bytes.Length; i++)
+            {
+                h ^= bytes[i];
+                h *= 1099511628211UL;
+            }
+            return h.ToString("x16", CultureInfo.InvariantCulture);
+        }
+
+        private static string BuildItemJsonPrefix(ulong handle, uint i, SteamUGCDetails_t d, IntPtr urlBuf, string authorName, out ulong subs)
+        {
+            string title = ReadUtf8(d.m_rgchTitle).Trim();
+            string desc = ReadUtf8(d.m_rgchDescription).Trim();
+            if (desc.Length > 800) desc = desc.Substring(0, 800) + "...";
+
+            string previewUrl = "";
+            Marshal.WriteByte(urlBuf, 0, 0);
+            if (fnGetPreviewUrl(pUGC, handle, i, urlBuf, 1024))
+                previewUrl = ReadUtf8Ptr(urlBuf, 1024).Trim();
+
+            string rawTags = ReadUtf8(d.m_rgchTags);
+            string[] tags = string.IsNullOrEmpty(rawTags)
+                ? new string[0]
+                : rawTags.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
+            string wpType, rating, resolution;
+            ParseTagMeta(tags, out wpType, out rating, out resolution);
+
+            subs = 0;
+            ulong favs = 0;
+            fnGetStat(pUGC, handle, i, STAT_NUM_SUBSCRIPTIONS, out subs);
+            fnGetStat(pUGC, handle, i, STAT_NUM_FAVORITES, out favs);
+
+            ulong fileSize = d.m_ulTotalFilesSize > 0
+                ? d.m_ulTotalFilesSize
+                : (d.m_nFileSize > 0 ? (ulong)d.m_nFileSize : 0UL);
+
+            var sb = new StringBuilder(512);
+            sb.Append("{\"id\":");
+            AppendJsonString(sb, d.m_nPublishedFileId.ToString(CultureInfo.InvariantCulture));
+            sb.Append(",\"title\":");
+            AppendJsonString(sb, title);
+            sb.Append(",\"description\":");
+            AppendJsonString(sb, desc);
+            sb.Append(",\"previewUrl\":");
+            AppendJsonString(sb, previewUrl);
+            sb.Append(",\"type\":");
+            AppendJsonString(sb, wpType);
+            sb.Append(",\"rating\":");
+            AppendJsonString(sb, rating);
+            sb.Append(",\"resolution\":");
+            AppendJsonString(sb, resolution);
+            sb.Append(",\"tags\":[");
+            for (int t = 0; t < tags.Length; t++)
+            {
+                if (t > 0) sb.Append(",");
+                AppendJsonString(sb, tags[t].Trim());
+            }
+            sb.Append("]");
+            sb.Append(",\"fileSize\":").Append(fileSize);
+            sb.Append(",\"votesUp\":").Append(d.m_unVotesUp);
+            sb.Append(",\"votesDown\":").Append(d.m_unVotesDown);
+            sb.Append(",\"score\":").Append(d.m_flScore.ToString("0.####", CultureInfo.InvariantCulture));
+            sb.Append(",\"subscriptions\":").Append(subs);
+            sb.Append(",\"favorites\":").Append(favs);
+            sb.Append(",\"created\":").Append(d.m_rtimeCreated);
+            sb.Append(",\"updated\":").Append(d.m_rtimeUpdated);
+            sb.Append(",\"authorSteamId\":");
+            AppendJsonString(sb, d.m_ulSteamIDOwner.ToString(CultureInfo.InvariantCulture));
+            sb.Append(",\"authorName\":");
+            AppendJsonString(sb, authorName ?? "");
+            return sb.ToString();
+        }
+
+        private static void ApplyQueryTagFilters(ulong hQuery, bool matchAny, List<string> reqTags, List<string> reqGroups, List<string> exclTags)
+        {
+            if (matchAny)
+                fnSetMatchAnyTag(pUGC, hQuery, true);
+
+            foreach (string tag in reqTags)
+            {
+                if (string.IsNullOrWhiteSpace(tag)) continue;
+                IntPtr pTag = AllocUtf8(tag.Trim());
+                try { fnAddRequiredTag(pUGC, hQuery, pTag); }
+                finally { Marshal.FreeHGlobal(pTag); }
+            }
+
+            foreach (string grp in reqGroups)
+                AddTagGroup(hQuery, grp);
+
+            foreach (string tag in exclTags)
+            {
+                if (string.IsNullOrWhiteSpace(tag)) continue;
+                IntPtr pTag = AllocUtf8(tag.Trim());
+                try { fnAddExcludedTag(pUGC, hQuery, pTag); }
+                finally { Marshal.FreeHGlobal(pTag); }
+            }
+        }
+
+        private static void RunAuthorMostSubscribedQuery(ulong authorSteamId, uint page, bool matchAny, List<string> reqTags, List<string> reqGroups, List<string> exclTags)
+        {
+            string keySrc = authorSteamId.ToString(CultureInfo.InvariantCulture)
+                + "|" + (matchAny ? "1" : "0")
+                + "|" + string.Join(",", reqTags)
+                + "|" + string.Join(";", reqGroups)
+                + "|" + string.Join(",", exclTags);
+            string cachePath = Path.Combine(Path.GetTempPath(), "we-author-subs-" + ComputeSimpleHash(keySrc) + ".cache");
+
+            string resolvedAuthorName = "";
+            uint totalMatching = 0;
+            var entries = new List<AuthorSortEntry>();
+            bool loadedFromCache = false;
+
+            try
+            {
+                if (File.Exists(cachePath) && (DateTime.UtcNow - File.GetLastWriteTimeUtc(cachePath)).TotalSeconds < 120)
+                {
+                    string[] lines = File.ReadAllLines(cachePath, Encoding.UTF8);
+                    if (lines.Length >= 2 && uint.TryParse(lines[1], out totalMatching))
+                    {
+                        resolvedAuthorName = lines[0];
+                        for (int idx = 2; idx < lines.Length; idx++)
+                        {
+                            int tab = lines[idx].IndexOf('\t');
+                            if (tab <= 0) continue;
+                            ulong id;
+                            if (!ulong.TryParse(lines[idx].Substring(0, tab), out id)) continue;
+                            entries.Add(new AuthorSortEntry { Id = id, JsonPrefix = lines[idx].Substring(tab + 1) });
+                        }
+                        loadedFromCache = true;
+                    }
+                }
+            }
+            catch { loadedFromCache = false; entries.Clear(); }
+
+            if (!loadedFromCache)
+            {
+                uint accountId = (uint)(authorSteamId & 0xFFFFFFFFUL);
+                if (pFriends != IntPtr.Zero && fnRequestUserInfo != null)
+                    fnRequestUserInfo(pFriends, authorSteamId, true);
+
+                var seenIds = new HashSet<ulong>();
+                var sw = Stopwatch.StartNew();
+                IntPtr urlBuf = Marshal.AllocHGlobal(1024);
+                try
+                {
+                    const uint maxPages = 16;
+                    for (uint scanPage = 1; scanPage <= maxPages; scanPage++)
+                    {
+                        if (scanPage > 1 && sw.ElapsedMilliseconds > 10000)
+                            break;
+
+                        ulong hQuery = fnCreateQueryUser(pUGC, accountId, 0, MATCH_ITEMS_READY, 5, WE_APP_ID, WE_APP_ID, scanPage);
+                        if (hQuery == 0 || hQuery == ulong.MaxValue)
+                        {
+                            if (scanPage == 1)
+                            {
+                                WriteError("Failed to create Steam Workshop query.");
+                                return;
+                            }
+                            break;
+                        }
+
+                        try
+                        {
+                            if (fnSetLongDesc != null) fnSetLongDesc(pUGC, hQuery, true);
+                            if (fnSetAllowCached != null) fnSetAllowCached(pUGC, hQuery, 60);
+                            ApplyQueryTagFilters(hQuery, matchAny, reqTags, reqGroups, exclTags);
+
+                            ulong hCall = fnSendQuery(pUGC, hQuery);
+                            SteamUGCQueryCompleted_t cb;
+                            string callErr;
+                            if (!WaitForApiCall(hCall, CB_UGC_QUERY_COMPLETED, 12000, out cb, out callErr))
+                            {
+                                if (scanPage == 1) { WriteError(callErr); return; }
+                                break;
+                            }
+                            if (cb.m_eResult != 1)
+                            {
+                                if (scanPage == 1) { WriteError("Steam Workshop query returned error code " + cb.m_eResult + "."); return; }
+                                break;
+                            }
+
+                            if (scanPage == 1)
+                            {
+                                totalMatching = cb.m_unTotalMatchingResults;
+                                var aNames = ResolveAuthorNames(new[] { authorSteamId }, 250);
+                                aNames.TryGetValue(authorSteamId, out resolvedAuthorName);
+                            }
+
+                            if (cb.m_unNumResultsReturned == 0)
+                                break;
+
+                            for (uint i = 0; i < cb.m_unNumResultsReturned; i++)
+                            {
+                                SteamUGCDetails_t d;
+                                if (!fnGetQueryResult(pUGC, cb.m_handle, i, out d)) continue;
+                                if (d.m_eResult != 1 || d.m_bBanned || d.m_nPublishedFileId == 0) continue;
+                                if (!seenIds.Add(d.m_nPublishedFileId)) continue;
+                                ulong subs;
+                                string prefix = BuildItemJsonPrefix(cb.m_handle, i, d, urlBuf, resolvedAuthorName ?? "", out subs);
+                                entries.Add(new AuthorSortEntry
+                                {
+                                    Id = d.m_nPublishedFileId,
+                                    Subs = subs,
+                                    VotesUp = d.m_unVotesUp,
+                                    Created = d.m_rtimeCreated,
+                                    JsonPrefix = prefix
+                                });
+                            }
+
+                            if (scanPage * 50 >= cb.m_unTotalMatchingResults || cb.m_unNumResultsReturned < 50)
+                                break;
+                        }
+                        finally
+                        {
+                            fnReleaseQuery(pUGC, hQuery);
+                        }
+                    }
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(urlBuf);
+                }
+
+                entries.Sort((a, b) =>
+                {
+                    int c = b.Subs.CompareTo(a.Subs);
+                    if (c != 0) return c;
+                    c = b.VotesUp.CompareTo(a.VotesUp);
+                    if (c != 0) return c;
+                    return b.Created.CompareTo(a.Created);
+                });
+
+                if (totalMatching < (uint)entries.Count)
+                    totalMatching = (uint)entries.Count;
+
+                // Persist short-lived cache atomically for instant page 2+ pagination
+                try
+                {
+                    string safeName = (resolvedAuthorName ?? "").Replace("\r", " ").Replace("\n", " ");
+                    var cacheLines = new List<string>(entries.Count + 2);
+                    cacheLines.Add(safeName);
+                    cacheLines.Add(totalMatching.ToString(CultureInfo.InvariantCulture));
+                    for (int idx = 0; idx < entries.Count; idx++)
+                        cacheLines.Add(entries[idx].Id.ToString(CultureInfo.InvariantCulture) + "\t" + entries[idx].JsonPrefix);
+                    string tmpCache = cachePath + "." + Process.GetCurrentProcess().Id + ".tmp";
+                    File.WriteAllLines(tmpCache, cacheLines.ToArray(), new UTF8Encoding(false));
+                    if (File.Exists(cachePath)) File.Delete(cachePath);
+                    File.Move(tmpCache, cachePath);
+
+                    // Prune stale cache files (>10 min old)
+                    foreach (string f in Directory.EnumerateFiles(Path.GetTempPath(), "we-author-subs-*.cache"))
+                    {
+                        if (!string.Equals(f, cachePath, StringComparison.OrdinalIgnoreCase)
+                            && (DateTime.UtcNow - File.GetLastWriteTimeUtc(f)).TotalMinutes > 10)
+                        {
+                            try { File.Delete(f); } catch { }
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            int startIdx = (int)((page - 1) * 50);
+            int endIdx = Math.Min(entries.Count, startIdx + 50);
+            int sliceCount = startIdx < entries.Count ? (endIdx - startIdx) : 0;
+            bool hasMore = endIdx < entries.Count;
+
+            var sb = new StringBuilder(32768);
+            sb.Append("{\"ok\":true,\"page\":").Append(page);
+            sb.Append(",\"numReturned\":").Append(sliceCount);
+            sb.Append(",\"totalMatching\":").Append(totalMatching);
+            sb.Append(",\"hasMore\":").Append(hasMore ? "true" : "false");
+            sb.Append(",\"authorSteamId\":");
+            AppendJsonString(sb, authorSteamId.ToString(CultureInfo.InvariantCulture));
+            sb.Append(",\"authorName\":");
+            AppendJsonString(sb, resolvedAuthorName ?? "");
+            sb.Append(",\"items\":[");
+            for (int idx = startIdx; idx < endIdx; idx++)
+            {
+                if (idx > startIdx) sb.Append(",");
+                sb.Append(entries[idx].JsonPrefix);
+                AppendItemStateFields(sb, entries[idx].Id);
+                sb.Append("}");
+            }
+            sb.Append("]}");
+            Console.WriteLine(sb.ToString());
+        }
+
         private static void AppendQueryResults(StringBuilder sb, ulong handle, uint count)
         {
             var validIndices = new List<uint>((int)count);
@@ -1009,67 +1312,12 @@ namespace WeSteamBridge
 
                     if (idx > 0) sb.Append(",");
 
-                    string title = ReadUtf8(d.m_rgchTitle).Trim();
-                    string desc = ReadUtf8(d.m_rgchDescription).Trim();
-                    if (desc.Length > 800) desc = desc.Substring(0, 800) + "...";
-
-                    string previewUrl = "";
-                    Marshal.WriteByte(urlBuf, 0, 0);
-                    if (fnGetPreviewUrl(pUGC, handle, i, urlBuf, 1024))
-                        previewUrl = ReadUtf8Ptr(urlBuf, 1024).Trim();
-
-                    string rawTags = ReadUtf8(d.m_rgchTags);
-                    string[] tags = string.IsNullOrEmpty(rawTags)
-                        ? new string[0]
-                        : rawTags.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
-                    string wpType, rating, resolution;
-                    ParseTagMeta(tags, out wpType, out rating, out resolution);
-
-                    ulong subs = 0, favs = 0;
-                    fnGetStat(pUGC, handle, i, STAT_NUM_SUBSCRIPTIONS, out subs);
-                    fnGetStat(pUGC, handle, i, STAT_NUM_FAVORITES, out favs);
-
-                    ulong fileSize = d.m_ulTotalFilesSize > 0
-                        ? d.m_ulTotalFilesSize
-                        : (d.m_nFileSize > 0 ? (ulong)d.m_nFileSize : 0UL);
-
                     string authorName;
                     if (!authorNames.TryGetValue(d.m_ulSteamIDOwner, out authorName))
                         authorName = "";
 
-                    sb.Append("{\"id\":");
-                    AppendJsonString(sb, d.m_nPublishedFileId.ToString(CultureInfo.InvariantCulture));
-                    sb.Append(",\"title\":");
-                    AppendJsonString(sb, title);
-                    sb.Append(",\"description\":");
-                    AppendJsonString(sb, desc);
-                    sb.Append(",\"previewUrl\":");
-                    AppendJsonString(sb, previewUrl);
-                    sb.Append(",\"type\":");
-                    AppendJsonString(sb, wpType);
-                    sb.Append(",\"rating\":");
-                    AppendJsonString(sb, rating);
-                    sb.Append(",\"resolution\":");
-                    AppendJsonString(sb, resolution);
-                    sb.Append(",\"tags\":[");
-                    for (int t = 0; t < tags.Length; t++)
-                    {
-                        if (t > 0) sb.Append(",");
-                        AppendJsonString(sb, tags[t].Trim());
-                    }
-                    sb.Append("]");
-                    sb.Append(",\"fileSize\":").Append(fileSize);
-                    sb.Append(",\"votesUp\":").Append(d.m_unVotesUp);
-                    sb.Append(",\"votesDown\":").Append(d.m_unVotesDown);
-                    sb.Append(",\"score\":").Append(d.m_flScore.ToString("0.####", CultureInfo.InvariantCulture));
-                    sb.Append(",\"subscriptions\":").Append(subs);
-                    sb.Append(",\"favorites\":").Append(favs);
-                    sb.Append(",\"created\":").Append(d.m_rtimeCreated);
-                    sb.Append(",\"updated\":").Append(d.m_rtimeUpdated);
-                    sb.Append(",\"authorSteamId\":");
-                    AppendJsonString(sb, d.m_ulSteamIDOwner.ToString(CultureInfo.InvariantCulture));
-                    sb.Append(",\"authorName\":");
-                    AppendJsonString(sb, authorName);
+                    ulong subs;
+                    sb.Append(BuildItemJsonPrefix(handle, i, d, urlBuf, authorName, out subs));
                     AppendItemStateFields(sb, d.m_nPublishedFileId);
                     sb.Append("}");
                 }
@@ -1235,6 +1483,12 @@ namespace WeSteamBridge
                     int qType = Q_RANKED_BY_TREND;
                     ulong hQuery = 0;
 
+                    if (byAuthor && (sort == "subscribed" || sort == "subs"))
+                    {
+                        RunAuthorMostSubscribedQuery(authorSteamId, page, matchAny, reqTags, reqGroups, exclTags);
+                        return 0;
+                    }
+
                     if (byAuthor)
                     {
                         // EUserUGCList_Published = 0; EUserUGCListSortOrder: 0=CreationDesc, 2=TitleAsc, 3=LastUpdatedDesc, 5=VoteScoreDesc
@@ -1243,7 +1497,7 @@ namespace WeSteamBridge
                         else if (sort == "updated") uSort = 3;
                         else if (sort == "title") uSort = 2;
                         uint accountId = (uint)(authorSteamId & 0xFFFFFFFFUL);
-                        if (pFriends != null && fnRequestUserInfo != null)
+                        if (pFriends != IntPtr.Zero && fnRequestUserInfo != null)
                             fnRequestUserInfo(pFriends, authorSteamId, true);
                         hQuery = fnCreateQueryUser(pUGC, accountId, 0, MATCH_ITEMS_READY, uSort, WE_APP_ID, WE_APP_ID, page);
                     }
@@ -1258,7 +1512,7 @@ namespace WeSteamBridge
                         else qType = Q_RANKED_BY_TREND;
 
                         // If user typed search text on default "trend" or "relevance", use text search ranking
-                        if (!string.IsNullOrWhiteSpace(searchText) && (sort == "relevance" || sort == "search"))
+                        if (!string.IsNullOrWhiteSpace(searchText) && (sort == "trend" || sort == "relevance" || sort == "search"))
                             qType = Q_RANKED_BY_TEXT_SEARCH;
 
                         hQuery = fnCreateQueryAll(pUGC, qType, MATCH_ITEMS_READY, WE_APP_ID, WE_APP_ID, page);
@@ -1281,9 +1535,6 @@ namespace WeSteamBridge
                         if (fnSetAllowCached != null)
                             fnSetAllowCached(pUGC, hQuery, 30);
 
-                        if (matchAny)
-                            fnSetMatchAnyTag(pUGC, hQuery, true);
-
                         if (!byAuthor && !string.IsNullOrWhiteSpace(searchText))
                         {
                             IntPtr pSearch = AllocUtf8(searchText.Trim());
@@ -1291,24 +1542,7 @@ namespace WeSteamBridge
                             finally { Marshal.FreeHGlobal(pSearch); }
                         }
 
-                        foreach (string tag in reqTags)
-                        {
-                            if (string.IsNullOrWhiteSpace(tag)) continue;
-                            IntPtr pTag = AllocUtf8(tag.Trim());
-                            try { fnAddRequiredTag(pUGC, hQuery, pTag); }
-                            finally { Marshal.FreeHGlobal(pTag); }
-                        }
-
-                        foreach (string grp in reqGroups)
-                            AddTagGroup(hQuery, grp);
-
-                        foreach (string tag in exclTags)
-                        {
-                            if (string.IsNullOrWhiteSpace(tag)) continue;
-                            IntPtr pTag = AllocUtf8(tag.Trim());
-                            try { fnAddExcludedTag(pUGC, hQuery, pTag); }
-                            finally { Marshal.FreeHGlobal(pTag); }
-                        }
+                        ApplyQueryTagFilters(hQuery, matchAny, reqTags, reqGroups, exclTags);
 
                         ulong hCall = fnSendQuery(pUGC, hQuery);
                         SteamUGCQueryCompleted_t cb;
@@ -1395,7 +1629,7 @@ namespace WeSteamBridge
                     }
 
                     // Kick off persona name fetch in parallel with the total-only UserUGC count query
-                    if (pFriends != null && fnRequestUserInfo != null)
+                    if (pFriends != IntPtr.Zero && fnRequestUserInfo != null)
                         fnRequestUserInfo(pFriends, authorSteamId, true);
 
                     uint authorCount = 0;
@@ -1460,6 +1694,11 @@ namespace WeSteamBridge
                         if (!WaitForApiCall(hCall, CB_UGC_QUERY_COMPLETED, 12000, out cb, out callErr))
                         {
                             WriteError(callErr);
+                            return 0;
+                        }
+                        if (cb.m_eResult != 1)
+                        {
+                            WriteError("Steam Workshop details query returned error code " + cb.m_eResult + ".");
                             return 0;
                         }
                         var sb = new StringBuilder(8192);

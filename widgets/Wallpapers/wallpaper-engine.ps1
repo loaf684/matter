@@ -32,7 +32,6 @@ param(
     [switch]$Close,
     [string]$GetProperties = "",
     [string]$ApplyProperties = "",
-    [string]$ProjectPath = "",
     [string]$Control = "",
     [switch]$GetGlobalSettings,
     [string]$SetGlobalSettings = "",
@@ -83,20 +82,20 @@ function Normalize-FullPath([string]$Path) {
 
 function Invoke-WeExeRaw([string]$ExePath, [string]$RawArguments, [int]$TimeoutMs = 8000) {
     if (-not $ExePath -or -not (Test-Path -LiteralPath $ExePath)) { return $false }
+    $p = $null
     try {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $ExePath
         $psi.Arguments = $RawArguments
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
         $p = [System.Diagnostics.Process]::Start($psi)
         if ($p) {
-            [void]$p.WaitForExit($TimeoutMs)
-            return $true
+            return [bool]$p.WaitForExit($TimeoutMs)
         }
-    } catch {}
+    } catch {} finally {
+        if ($p) { $p.Dispose() }
+    }
     return $false
 }
 
@@ -128,25 +127,32 @@ function Ensure-SteamBridgeExe {
         )
         $csc = $cscCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
         if ($csc) {
-            $tmpExe = Join-Path $outDir "we-steam-bridge.tmp.exe"
+            $tmpExe = Join-Path $outDir "we-steam-bridge.$PID.tmp.exe"
             $psi = New-Object System.Diagnostics.ProcessStartInfo
             $psi.FileName = $csc
             $psi.Arguments = "/nologo /platform:x64 /optimize+ `"/out:$tmpExe`" `"$srcPath`""
             $psi.UseShellExecute = $false
             $psi.CreateNoWindow = $true
-            $psi.RedirectStandardOutput = $true
-            $psi.RedirectStandardError = $true
+            $p = $null
             try {
                 $p = [System.Diagnostics.Process]::Start($psi)
                 if ($p) {
-                    [void]$p.WaitForExit(15000)
-                    if ($p.ExitCode -eq 0 -and (Test-Path -LiteralPath $tmpExe)) {
-                        Move-Item -LiteralPath $tmpExe -Destination $exePath -Force
+                    if ($p.WaitForExit(15000) -and $p.ExitCode -eq 0 -and (Test-Path -LiteralPath $tmpExe)) {
+                        try {
+                            Move-Item -LiteralPath $tmpExe -Destination $exePath -Force -ErrorAction Stop
+                        } catch {
+                            $oldExe = Join-Path $outDir "we-steam-bridge.old.exe"
+                            Remove-Item -LiteralPath $oldExe -Force -ErrorAction SilentlyContinue
+                            Rename-Item -LiteralPath $exePath -NewName "we-steam-bridge.old.exe" -Force -ErrorAction SilentlyContinue
+                            Move-Item -LiteralPath $tmpExe -Destination $exePath -Force -ErrorAction SilentlyContinue
+                        }
                     } elseif (Test-Path -LiteralPath $tmpExe) {
                         Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue
                     }
                 }
-            } catch {}
+            } catch {} finally {
+                if ($p) { $p.Dispose() }
+            }
         }
     }
 
@@ -365,6 +371,25 @@ public static class YasbWpeProbe {
     }
 }
 
+function Test-WeTrayWindow {
+    $fastBridge = Join-Path $env:LOCALAPPDATA "YASB\data\Wallpapers\we-steam-bridge.exe"
+    if (Test-Path -LiteralPath $fastBridge) {
+        try {
+            $out = & $fastBridge probe-active 2>$null
+            if ($out) {
+                $p = $out | ConvertFrom-Json
+                if ($p -and $p.ok) { return [bool]$p.hasTray }
+            }
+        } catch {}
+    }
+    try {
+        if ("YasbWpeProbe" -as [type]) {
+            return [YasbWpeProbe]::HasTrayWindow()
+        }
+    } catch {}
+    return $false
+}
+
 function Resolve-PreviewPath([string]$Dir, [string]$DeclaredPreview) {
     if ($DeclaredPreview) {
         $cand = Join-Path $Dir $DeclaredPreview
@@ -442,7 +467,9 @@ function Set-WeAutostartValue([string]$ConfigPath, [bool]$Value) {
             $u | Add-Member -NotePropertyName autostart -NotePropertyValue $Value -Force
         }
         $outJson = $cfg | ConvertTo-Json -Depth 16
-        [System.IO.File]::WriteAllText($ConfigPath, $outJson, [System.Text.UTF8Encoding]::new($false))
+        $tmpCfg = "$ConfigPath.$PID.tmp"
+        [System.IO.File]::WriteAllText($tmpCfg, $outJson, [System.Text.UTF8Encoding]::new($false))
+        Move-Item -LiteralPath $tmpCfg -Destination $ConfigPath -Force
         return $true
     } catch {
         return $false
@@ -457,9 +484,15 @@ function Stop-WeProcess {
     # $true when WE is gone (or was never running).
     $procs = @(Get-Process -Name "wallpaper64", "wallpaper32" -ErrorAction SilentlyContinue)
     if ($procs.Count -eq 0) { return $true }
+    $sentClose = $false
     foreach ($proc in $procs) {
-        try { [void]$proc.CloseMainWindow() } catch {}
+        try {
+            if ($proc.CloseMainWindow()) { $sentClose = $true }
+        } catch {}
     }
+    # Tray-only WE has MainWindowHandle == 0 so CloseMainWindow() returns $false;
+    # avoid burning 2.6s waiting for a message that was never delivered.
+    if (-not $sentClose) { return $false }
     for ($i = 0; $i -lt 13; $i++) {
         if (-not (Get-Process -Name "wallpaper64", "wallpaper32" -ErrorAction SilentlyContinue)) { return $true }
         Start-Sleep -Milliseconds 200
@@ -769,7 +802,6 @@ if ($SetAutostart -ne "") {
     }
     $desired = ($SetAutostart -ieq "true" -or $SetAutostart -ieq "1")
     $wasRunning = [bool](Get-Process -Name "wallpaper64", "wallpaper32" -ErrorAction SilentlyContinue)
-    $wasActive = Test-WeDesktopWindowActive
     $current = Normalize-BoolVal ((Get-GlobalSettingsObj $we.ConfigPath).autostart) $true
     if ($current -eq $desired) {
         if (-not $desired -and $wasRunning) {
@@ -783,6 +815,7 @@ if ($SetAutostart -ne "") {
         })
         return
     }
+    $wasActive = if ($desired -and $wasRunning) { Test-WeDesktopWindowActive } else { $false }
     $exitedCleanly = $true
     if ($wasRunning -and -not $desired) {
         # Static intent: graceful exit only, never force (a force-kill
@@ -790,6 +823,9 @@ if ($SetAutostart -ne "") {
         # best-effort either way: the boot fast-stop is the real
         # protection, this flag is belt-and-suspenders.
         $exitedCleanly = Stop-WeProcess
+        if (-not $exitedCleanly) {
+            & $we.Exe -control stop 2>$null
+        }
     } elseif ($wasRunning) {
         $exitedCleanly = Restart-WeProcess
     }
@@ -800,16 +836,15 @@ if ($SetAutostart -ne "") {
     $relaunched = $false
     if ($desired -and $wasRunning) {
         Start-Process -FilePath $we.Exe -WindowStyle Hidden
-        $relaunched = $true
-        [void](Test-WeDesktopWindowActive)
         for ($i = 0; $i -lt 25; $i++) {
             Start-Sleep -Milliseconds 200
-            try { if ([YasbWpeProbe]::HasTrayWindow()) { break } } catch {}
+            if (Test-WeTrayWindow) { break }
         }
         if (-not $wasActive) {
             Start-Sleep -Milliseconds 350
             [void](Invoke-WeExeRaw $we.Exe "-control stop")
         }
+        $relaunched = $true
     }
     Write-Output (ConvertTo-AsciiJson @{
         ok         = $true
@@ -922,7 +957,9 @@ if ($SetGlobalSettings) {
         }
 
         $outJson = $cfg | ConvertTo-Json -Depth 16
-        [System.IO.File]::WriteAllText($we.ConfigPath, $outJson, [System.Text.UTF8Encoding]::new($false))
+        $tmpCfg = "$($we.ConfigPath).$PID.tmp"
+        [System.IO.File]::WriteAllText($tmpCfg, $outJson, [System.Text.UTF8Encoding]::new($false))
+        Move-Item -LiteralPath $tmpCfg -Destination $we.ConfigPath -Force
     } catch {
         Write-Output (ConvertTo-AsciiJson @{ ok = $false; error = $_.Exception.Message })
         return
@@ -931,10 +968,9 @@ if ($SetGlobalSettings) {
     # Relaunch Wallpaper Engine cleanly if it was running before
     if ($wasRunning) {
         Start-Process -FilePath $we.Exe -WindowStyle Hidden
-        [void](Test-WeDesktopWindowActive)
         for ($i = 0; $i -lt 25; $i++) {
             Start-Sleep -Milliseconds 200
-            try { if ([YasbWpeProbe]::HasTrayWindow()) { break } } catch {}
+            if (Test-WeTrayWindow) { break }
         }
         if (-not $wasActive) {
             Start-Sleep -Milliseconds 350
@@ -1059,7 +1095,8 @@ if ($GetProperties) {
     $builtinList = New-Object System.Collections.Generic.List[object]
 
     if (-not $seenKeys.Contains("volume")) {
-        $volVal = if ($saved.ContainsKey("volume")) { [int]$saved["volume"] } else { 100 }
+        $volVal = 100
+        if ($saved.ContainsKey("volume")) { try { $volVal = [int]$saved["volume"] } catch { $volVal = 100 } }
         $builtinList.Add([PSCustomObject]@{
             key          = "volume"
             type         = "slider"
@@ -1076,7 +1113,8 @@ if ($GetProperties) {
     }
 
     if ($rawType -in @("video", "scene") -and -not $seenKeys.Contains("rate")) {
-        $rateVal = if ($saved.ContainsKey("rate")) { [int]$saved["rate"] } else { 100 }
+        $rateVal = 100
+        if ($saved.ContainsKey("rate")) { try { $rateVal = [int]$saved["rate"] } catch { $rateVal = 100 } }
         $builtinList.Add([PSCustomObject]@{
             key          = "rate"
             type         = "slider"
@@ -1218,12 +1256,9 @@ if ($Apply) {
             if ((Restart-WeProcess)) {
                 Reset-WeFaultyShutdown
                 Start-Process -FilePath $we.Exe -WindowStyle Hidden
-                [void](Test-WeDesktopWindowActive)
                 for ($i = 0; $i -lt 30; $i++) {
                     Start-Sleep -Milliseconds 200
-                    try {
-                        if ([YasbWpeProbe]::HasTrayWindow()) { break }
-                    } catch {}
+                    if (Test-WeTrayWindow) { break }
                 }
                 Start-Sleep -Milliseconds 350
             }
@@ -1242,12 +1277,9 @@ if ($Apply) {
             }
         } catch {}
         Start-Process -FilePath $we.Exe -WindowStyle Hidden
-        [void](Test-WeDesktopWindowActive)
         for ($i = 0; $i -lt 30; $i++) {
             Start-Sleep -Milliseconds 200
-            try {
-                if ([YasbWpeProbe]::HasTrayWindow()) { break }
-            } catch {}
+            if (Test-WeTrayWindow) { break }
         }
         Start-Sleep -Milliseconds 350
     }

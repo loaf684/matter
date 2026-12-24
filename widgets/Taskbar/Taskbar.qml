@@ -133,7 +133,6 @@ Item {
         theme: taskbar.theme
     }
 
-    readonly property bool dark: theme.dark
     readonly property string edge: bar.edge
     readonly property bool vertical: bar.vertical
 
@@ -167,7 +166,6 @@ Item {
     property var order: []
     // Animations wait for the first buttons, so the bar does not animate every window at start
     property bool ready: false
-    readonly property string mimeType: "application/x-yasb-taskbar-button"
     // The button being dragged to a new place, by key; the buttons follow the pointer until it is dropped
     property string draggedKey: ""
 
@@ -237,7 +235,7 @@ Item {
     property var leaving: ({})
 
     function setLength(key: string, length: real) {
-        if (lengths[key] === length)
+        if (Math.abs((lengths[key] ?? -1) - length) < 0.25)
             return
         const changed = Object.assign({}, lengths)
         changed[key] = length
@@ -326,15 +324,19 @@ Item {
         placed = keys
         const soonest = Math.min(...Object.values(stillLeaving))
         if (Number.isFinite(soonest)) {
-            leaveTimer.interval = Math.max(1, soonest - now)
+            leaveTimer.interval = Math.max(25, soonest - now)
             leaveTimer.restart()
         }
         const kept = {}
+        const keptBase = {}
         for (const key of keys) {
             if (key in lengths)
                 kept[key] = lengths[key]
+            if (key in baseLengths)
+                keptBase[key] = baseLengths[key]
         }
         lengths = kept
+        baseLengths = keptBase
     }
 
     // The button at a point along the bar, by key; a button shrinking away is never one
@@ -380,7 +382,7 @@ Item {
         })
         if (entry.app.pinned)
             apps.move(entry.app.id, pinnedBefore.size)
-        else if (index < lastPinned)
+        else if (index < lastPinned && !entry.app.id.startsWith("window:"))
             apps.pin(entry.app.id, pinnedBefore.size)
         else
             order = keys.filter(key => !(buttonsByKey[key]?.app.pinned ?? true))
@@ -396,7 +398,10 @@ Item {
         sync()
         ready = true
     }
-    Component.onDestruction: previewPopup.dismiss()
+    Component.onDestruction: {
+        menu?.close()
+        previewPopup.dismiss()
+    }
 
     // A hidden widget takes no room on the bar, as its slot keeps the size it asks for
     readonly property bool shown: !settings.hideWhenEmpty || buttons.length > 0
@@ -747,16 +752,7 @@ Item {
         property string fileOver: ""
 
         anchors.fill: strip
-        onEntered: drag => {
-            const key = drag.formats.includes(taskbar.mimeType) ? drag.getDataAsString(taskbar.mimeType) : ""
-            if (key !== "" && !(key in taskbar.buttonsByKey))
-                drag.accepted = false
-        }
         onPositionChanged: drag => {
-            if (taskbar.draggedKey !== "") {
-                taskbar.dragTo(drag.x, drag.y)
-                return
-            }
             const key = taskbar.keyAt(drag.x, drag.y)
             if (key !== fileOver) {
                 fileOver = key
@@ -770,13 +766,7 @@ Item {
         onDropped: drop => {
             fileOver = ""
             fileTimer.stop()
-            if (taskbar.draggedKey === "") {
-                drop.accepted = false
-                return
-            }
-            taskbar.drop()
-            drop.accept(Qt.MoveAction)
-            taskbar.endDrag()
+            drop.accepted = false
         }
 
         Timer {
@@ -840,6 +830,8 @@ Item {
                     const center = basePos + taskbar.settings.buttonPadding + taskbar.settings.iconSize / 2
                     const d = taskbar.pointerAlong - center
                     const range = taskbar.settings.magnificationRange
+                    if (Math.abs(d) > range * 3.5)
+                        return 1
                     return 1 + (taskbar.settings.magnificationFactor - 1) * Math.exp(-(d * d) / (2 * range * range))
                 }
                 // Magnification grows the button by the icon's growth, so neighbours move apart as in the Dock
@@ -1027,7 +1019,7 @@ Item {
                     id: title
 
                     objectName: "title"
-                    x: taskbar.settings.buttonPadding + taskbar.settings.iconSize + 6
+                    x: taskbar.settings.buttonPadding + appIcon.width + 6
                     y: (parent.height - height) / 2
                     visible: !taskbar.vertical && taskbar.settings.titles !== "never"
                     width: Math.min(implicitWidth, taskbar.settings.titleMaxWidth)

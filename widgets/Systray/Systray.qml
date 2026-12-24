@@ -5,7 +5,6 @@ Systray {
     settings {
         // Use labelCollapsed/labelExpanded so the chevron stays full bar-icon size
         // while keeping the app tray icons crisp at 16x16.
-        chevronIcon: theme.icons.chevronDown
         labelCollapsed: theme.icons.chevronDown
         labelExpanded: theme.icons.chevronUp
         font.family: theme.iconFontFamily
