@@ -24,8 +24,6 @@ Item {
         property int popupHeight: 500
         // LRCLIB asks every client to say who it is
         property string userAgent: "YASB-Lyrics/1.0 (YASB widget)"
-        // Genius pages refuse non-browser clients, so its requests go out as a browser
-        property string browserUserAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
         // How lines read on the bar and in the popup: original script, romanized, or translated
         property string defaultMode: "original"
         property string targetLang: "en"
@@ -105,19 +103,18 @@ Item {
     property double lastSeekAt: 0
     property real lastSeekTarget: 0
     property double googleBlockedUntil: 0
-    property double geniusBlockedUntil: 0
     property string displayMode: settings.defaultMode
     property real syncOffset: settings.syncOffset
     property var translations: []
+    property var romanizations: []
     property bool translating: false
+    property bool romanizing: false
     property bool translatedFetched: false
-    // Session cache of machine translations, keyed by source|target|line, so reopening a track never re-translates it
+    // Session caches keyed by source|target|line and source|line so reopening/switching tabs is instant
     property var translationCache: ({})
-    // Lines fetched for the romanized and translated modes, synced when the source had timing
+    property var romanizationCache: ({})
+    // Optional synced romaji sibling cached from LRCLIB search results
     property var romSynced: []
-    property var romPlain: []
-    property var transSynced: []
-    property var transPlain: []
     property bool romFetched: false
 
     readonly property string trackKey: player.title + "|" + player.artist + "|" + player.albumTitle
@@ -142,10 +139,8 @@ Item {
     }
     readonly property string currentLine: {
         void translations
-        void transSynced
-        void transPlain
+        void romanizations
         void romSynced
-        void romPlain
         void displayMode
         if (fetchState === "loading")
             return "Fetching lyrics…"
@@ -359,16 +354,10 @@ Item {
     }
     // ROMANIZE-END
 
-    // The line to highlight: timed variant lines by elapsed time, plain variants proportionally, else the synced index
+    // The line to highlight: timed romaji sibling when present, else the synced index
     function effectiveIndex(): int {
         if (displayMode === "romanized" && romSynced.length > 0)
             return timedIndex(romSynced)
-        if (displayMode === "romanized" && romPlain.length > 0)
-            return plainIndexFor(romPlain.length)
-        if (displayMode === "translated" && transSynced.length > 0)
-            return timedIndex(transSynced)
-        if (displayMode === "translated" && transPlain.length > 0)
-            return plainIndexFor(transPlain.length)
         return currentIndex
     }
 
@@ -383,139 +372,16 @@ Item {
         return idx
     }
 
-    function plainIndexFor(count: int): int {
-        const raw = player.duration > 0 ? lyricSec / player.duration * count : lyricSec / 4.5
-        return Math.max(0, Math.min(count - 1, Math.floor(raw)))
-    }
-
     function displayLine(line: string, index: int): string {
         if (displayMode === "romanized") {
             if (romSynced.length > 0)
                 return romSynced[timedIndex(romSynced)].text
-            if (romPlain.length > 0)
-                return romPlain[plainIndexFor(romPlain.length)]
-            return romanizeLine(line)
+            return (index >= 0 && romanizations[index]) ? romanizations[index] : romanizeLine(line)
         }
         if (displayMode === "translated") {
-            if (transSynced.length > 0)
-                return transSynced[timedIndex(transSynced)].text
-            if (transPlain.length > 0)
-                return transPlain[plainIndexFor(transPlain.length)]
-            return index >= 0 && translations[index] ? translations[index] : romanizeLine(line)
+            return (index >= 0 && translations[index]) ? translations[index] : romanizeLine(line)
         }
         return line
-    }
-
-    function normLatin(s) {
-        return s.toLowerCase().replace(/[^a-z0-9]+/g, " ").replace(/\s+/g, " ").trim()
-    }
-
-    function bigramSim(a, b) {
-        if (!a || !b)
-            return 0
-        const grams = (t) => {
-            const m = new Map()
-            for (let i = 0; i + 1 < t.length; i++) {
-                const g = t.substr(i, 2)
-                m.set(g, (m.get(g) || 0) + 1)
-            }
-            return m
-        }
-        const ga = grams(a), gb = grams(b)
-        let hit = 0
-        for (const entry of ga)
-            hit += Math.min(entry[1], gb.get(entry[0]) || 0)
-        return 2 * hit / (Math.max(1, a.length - 1) + Math.max(1, b.length - 1))
-    }
-
-    // Align plain variant lines onto the synced timeline. Romanized variants align by text
-    // similarity (monotonic DP, unmatched lines interpolated between anchors); translations
-    // align by relative position over the synced timestamps, which follows the song's pacing.
-    function alignTimed(syncedLines, plainLines, useSimilarity) {
-        if (plainLines.length === 0)
-            return []
-        if (syncedLines.length === 0)
-            return plainLines.map((text, i) => ({ "time": i * 4.5, "text": text }))
-        if (!useSimilarity) {
-            return plainLines.map((text, i) => {
-                const f = plainLines.length > 1 ? i / (plainLines.length - 1) : 0
-                const x = f * (syncedLines.length - 1)
-                const lo = Math.floor(x)
-                const hi = Math.min(syncedLines.length - 1, lo + 1)
-                const t = syncedLines[lo].time + (syncedLines[hi].time - syncedLines[lo].time) * (x - lo)
-                return { "time": t, "text": text }
-            })
-        }
-        const aSide = syncedLines.map(entry => normLatin(romanizeLine(entry.text)))
-        const bSide = plainLines.map(text => normLatin(text))
-        const n = aSide.length, m = bSide.length, gap = -0.2
-        const dp = []
-        const choice = []
-        for (let i = 0; i <= n; i++) {
-            dp.push(new Array(m + 1).fill(0))
-            choice.push(new Array(m + 1).fill(0))
-        }
-        for (let i = 1; i <= n; i++) {
-            dp[i][0] = dp[i - 1][0] + gap
-            choice[i][0] = 1
-        }
-        for (let j = 1; j <= m; j++) {
-            dp[0][j] = dp[0][j - 1] + gap
-            choice[0][j] = 2
-        }
-        for (let i = 1; i <= n; i++) {
-            for (let j = 1; j <= m; j++) {
-                const diag = dp[i - 1][j - 1] + bigramSim(aSide[i - 1], bSide[j - 1]) - 0.35
-                const up = dp[i - 1][j] + gap
-                const left = dp[i][j - 1] + gap
-                if (diag >= up && diag >= left) {
-                    dp[i][j] = diag
-                    choice[i][j] = 0
-                } else if (up >= left) {
-                    dp[i][j] = up
-                    choice[i][j] = 1
-                } else {
-                    dp[i][j] = left
-                    choice[i][j] = 2
-                }
-            }
-        }
-        const matchTime = new Array(m).fill(-1)
-        let i = n, j = m
-        while (i > 0 || j > 0) {
-            const c = choice[i][j]
-            if (c === 0 && i > 0 && j > 0) {
-                matchTime[j - 1] = syncedLines[i - 1].time
-                i--
-                j--
-            } else if (c === 1 && i > 0) {
-                i--
-            } else if (j > 0) {
-                j--
-            } else {
-                break
-            }
-        }
-        const out = plainLines.map((text, idx) => ({ "time": matchTime[idx], "text": text }))
-        for (let k = 0; k < m; k++) {
-            if (out[k].time >= 0)
-                continue
-            let p = k - 1
-            while (p >= 0 && out[p].time < 0)
-                p--
-            let q = k + 1
-            while (q < m && out[q].time < 0)
-                q++
-            if (p >= 0 && q < m)
-                out[k].time = out[p].time + (out[q].time - out[p].time) * (k - p) / (q - p)
-            else if (p >= 0)
-                out[k].time = out[p].time + (k - p) * 4
-            else if (q < m)
-                out[k].time = Math.max(0, out[q].time - (q - k) * 4)
-            else
-                out[k].time = k * 4
-        }
-        return out
     }
 
     function lineTexts(): var {
@@ -531,224 +397,12 @@ Item {
         return detectScript(player.title + " " + player.artist)
     }
 
-    // GENIUS-BEGIN
-    function geniusPlain(html) {
-        // The lyrics sit in a JSON string inside the page's own JSON (so quotes are \"-escaped):
-        // find the "html" value after "lyricsData", read to its \" terminator, then JSON-parse it
-        for (let at = html.indexOf("lyricsData"); at >= 0; at = html.indexOf("lyricsData", at + 1)) {
-            const keyAt = html.indexOf("html", at)
-            if (keyAt < 0)
-                return []
-            const colon = html.indexOf(":", keyAt)
-            let i = colon >= 0 ? html.indexOf("\"", colon) : -1
-            if (i < 0)
-                continue
-            i++
-            let raw = ""
-            while (i < html.length) {
-                const ch = html[i]
-                const nx = html[i + 1]
-                if (ch === "\\" && nx === "\"" && (html[i + 2] === "," || html[i + 2] === "}" || html[i + 2] === "]"))
-                    break
-                if (ch === "\\") {
-                    raw += ch + nx
-                    i += 2
-                } else {
-                    raw += ch
-                    i++
-                }
-            }
-            let body
-            try {
-                body = JSON.parse('"' + raw + '"')
-            } catch (e) {
-                continue
-            }
-            if (body.length < 100)
-                continue
-            return finishGenius(body)
-        }
-        return []
-    }
-
-    function finishGenius(body) {
-        const text = body.replace(/\\n/g, "\n").replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]*>/g, "")
-            .replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&#39;/g, "'")
-            .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&nbsp;/g, " ")
-            .replace(/&#x([0-9a-fA-F]+);/g, (whole, hex) => String.fromCodePoint(parseInt(hex, 16)))
-            .replace(/&#(\d+);/g, (whole, dec) => String.fromCodePoint(parseInt(dec, 10)))
-            .replace(/&amp;/g, "&")
-        return text.split("\n").map(line => line.trim()).filter(line => line !== "" && !/^\[.*\]$/.test(line))
-    }
-    // GENIUS-END
-
-    // A community romanized or translated version of this track, searched in LRCLIB first
-    // (synced when the entry has timing), then on Genius (plain lines). Validated by script,
-    // track requestId, duration proximity, and line-count sanity so wrong versions never desync.
-    function fetchVariant(kind: string, id: int, done: var) {
-        if (id !== requestId)
-            return
-        const langName = settings.targetLang === "en" ? "English" : settings.targetLang
-        const marker = kind === "romanized" ? "romanized" : "translation"
-        const query = `${cleanTitle(player.title)} ${cleanArtist(player.artist)} ${kind === "romanized" ? "romanized" : langName + " translation"}`
-        get(`https://lrclib.net/api/search?q=${encodeURIComponent(query)}`, (status, text) => {
-            if (id !== requestId)
-                return
-            if (status === 200) {
-                try {
-                    let bestTimed = null
-                    let bestTimedDiff = 1e9
-                    let bestPlain = null
-                    for (const item of JSON.parse(text)) {
-                        const name = `${item.trackName || item.name || ""}`.toLowerCase()
-                        const markerOk = kind === "romanized" ? name.includes("romanized") || name.includes("romaji") : name.includes(marker)
-                        if (!markerOk || item.instrumental)
-                            continue
-                        const sampleLines = `${item.plainLyrics || item.syncedLyrics || ""}`.split("\n")
-                            .map(line => line.replace(/^\[[^\]]*\]/, "").trim()).filter(line => line !== "").slice(0, 6).join(" ")
-                        if ((kind === "romanized" || settings.targetLang === "en") && detectScript(sampleLines) !== "en")
-                            continue
-                        const timed = parseLrc(item.syncedLyrics || "")
-                        const plainLines = splitPlain(item.plainLyrics || "")
-                        if (timed.length > 0) {
-                            const durDiff = player.duration > 0 && item.duration > 0 ? Math.abs(item.duration - player.duration) : 0
-                            // Skip synced variants from a completely different edit/length
-                            if (durDiff <= 12 && durDiff < bestTimedDiff) {
-                                bestTimedDiff = durDiff
-                                bestTimed = timed
-                            }
-                        } else if (bestPlain === null && plainLines.length > 0) {
-                            bestPlain = plainLines
-                        }
-                    }
-                    if (bestTimed !== null) {
-                        if (kind === "romanized")
-                            romSynced = bestTimed
-                        else
-                            transSynced = bestTimed
-                        done(true)
-                        return
-                    }
-                    if (bestPlain !== null) {
-                        const countOk = synced.length === 0
-                            || (bestPlain.length >= synced.length * 0.65 && bestPlain.length <= synced.length * 1.45)
-                        if (kind === "romanized") {
-                            if (synced.length > 0)
-                                romSynced = alignTimed(synced, bestPlain, true)
-                            else
-                                romPlain = bestPlain
-                            done(true)
-                            return
-                        } else if (countOk) {
-                            if (synced.length > 0)
-                                transSynced = alignTimed(synced, bestPlain, false)
-                            else
-                                transPlain = bestPlain
-                            done(true)
-                            return
-                        }
-                    }
-                } catch (e) {
-                }
-            }
-            fetchGeniusVariant(kind, id, done)
-        })
-    }
-
-    function fetchGeniusVariant(kind: string, id: int, done: var) {
-        if (id !== requestId)
-            return
-        if (Date.now() < geniusBlockedUntil) {
-            done(false)
-            return
-        }
-        const langName = settings.targetLang === "en" ? "English" : settings.targetLang
-        const suffix = kind === "romanized" ? "romanized" : `${langName} Translation`
-        const title = cleanTitle(player.title)
-        const artist = cleanArtist(player.artist)
-        const queries = [`${artist} ${title} ${suffix}`, `${title} ${suffix}`]
-        const attempt = index => {
-            if (id !== requestId)
-                return
-            if (index >= queries.length) {
-                done(false)
-                return
-            }
-            get(`https://genius.com/api/search?q=${encodeURIComponent(queries[index])}`, (status, text) => {
-                if (id !== requestId)
-                    return
-                if (status === 403 || status === 429) {
-                    geniusBlockedUntil = Date.now() + 10 * 60 * 1000
-                    done(false)
-                    return
-                }
-                let url = ""
-                if (status === 200) {
-                    try {
-                        for (const hit of JSON.parse(text).response.hits || []) {
-                            const result = hit.result || {}
-                            const fullTitle = `${result.full_title || ""}`.toLowerCase()
-                            if (kind === "romanized" ? fullTitle.includes("romanized") || fullTitle.includes("romaji") : fullTitle.includes("translation")) {
-                                url = result.url || ""
-                                break
-                            }
-                        }
-                    } catch (e) {
-                    }
-                }
-                if (url === "") {
-                    attempt(index + 1)
-                    return
-                }
-                get(url, (pageStatus, html) => {
-                    if (id !== requestId)
-                        return
-                    const lines = pageStatus === 200 ? geniusPlain(html) : []
-                    if (lines.length === 0) {
-                        done(false)
-                        return
-                    }
-                    if (kind === "romanized") {
-                        if (synced.length > 0)
-                            romSynced = alignTimed(synced, lines, true)
-                        else
-                            romPlain = lines
-                        done(true)
-                    } else {
-                        // Only accept plain Genius translation over synced lyrics when line structure matches;
-                        // otherwise let line-by-line translation preserve exact synced LRC timestamps
-                        if (synced.length > 0) {
-                            if (lines.length < synced.length * 0.65 || lines.length > synced.length * 1.45) {
-                                done(false)
-                                return
-                            }
-                            transSynced = alignTimed(synced, lines, false)
-                        } else {
-                            transPlain = lines
-                        }
-                        done(true)
-                    }
-                }, settings.browserUserAgent)
-            }, settings.browserUserAgent)
-        }
-        // Try Apple/Musixmatch word-level sync via LyricsPlus first, then fall back to LRCLIB -> lyrics.ovh
-        loadLyricsPlus(id, title, artist, () => attempt(0))
-    }
-
-    function fetchRomanized() {
-        if (romFetched)
-            return
-        const lines = lineTexts()
-        if (lines.length === 0 || sourceLang() === "en")
-            return
-        const id = requestId
-        romFetched = true
-        fetchVariant("romanized", id, ok => {
-            if (id !== requestId)
-                return
-            // Keep romFetched = true after a completed miss so repeated tab clicks don't spam LRCLIB/Genius
-            void ok
-        })
+    function googleLangCode(src: string): string {
+        if (src === "zh")
+            return "zh-CN"
+        if (src === "en")
+            return "auto"
+        return src
     }
 
     // One line through Google's endpoint first (with automatic cooldown on 429/403), MyMemory as fallback
@@ -766,24 +420,29 @@ Item {
                     } catch (e) {
                     }
                 }
-                done(result)
+                done(result, "")
             })
         }
         if (Date.now() < googleBlockedUntil) {
             useMyMemory()
             return
         }
-        const gSrc = src === "en" ? "auto" : src
-        get(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=${gSrc}&tl=${settings.targetLang}&dt=t&q=${encodeURIComponent(line)}`, (status, text) => {
+        const gSrc = googleLangCode(src)
+        get(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=${gSrc}&tl=${settings.targetLang}&dt=t&dt=rm&q=${encodeURIComponent(line)}`, (status, text) => {
             if (status === 200) {
                 try {
                     const parsed = JSON.parse(text)
                     let out = ""
-                    for (const seg of parsed[0])
-                        out += seg[0]
+                    let rom = ""
+                    for (const seg of parsed[0] || []) {
+                        if (typeof seg[0] === "string")
+                            out += seg[0]
+                        if (typeof seg[3] === "string" && seg[3].trim() !== "")
+                            rom = seg[3].trim()
+                    }
                     out = out.trim()
-                    if (out !== "") {
-                        done(out)
+                    if (out !== "" || rom !== "") {
+                        done(out || line, rom)
                         return
                     }
                 } catch (e) {
@@ -795,15 +454,18 @@ Item {
         })
     }
 
-    function translateViaMyMemory(id: int) {
+    // Fast batched translation + Kanji/Hanzi/Hangul-aware romanization via Google Translate (dt=t&dt=rm).
+    // Starts from the currently playing line so visible lyrics appear in ~220ms and caches both modes at once.
+    function runBatchTranslateRomanize(id: int, wantRomanize: bool, wantTranslate: bool) {
         if (id !== requestId)
             return
         const lines = lineTexts()
+        if (lines.length === 0)
+            return
         const src = sourceLang()
-        translations = lines.map(() => "")
-        translatedFetched = true
-        // Start from the currently playing line so the visible line translates first,
-        // and deduplicate identical lines (choruses) so each unique line is requested once
+        const tFilled = translations.length === lines.length ? translations.slice() : lines.map(() => "")
+        const rFilled = romanizations.length === lines.length ? romanizations.slice() : lines.map(() => "")
+
         const start = Math.max(0, Math.min(lines.length - 1, currentIndex))
         const order = []
         for (let k = start; k < lines.length; k++)
@@ -811,49 +473,171 @@ Item {
         for (let k = 0; k < start; k++)
             order.push(k)
 
-        const filled = translations.slice()
-        const queue = []
-        const queuedIndices = ({})
+        const pending = []
+        const byLine = ({})
         for (const idx of order) {
             const line = lines[idx]
-            const cacheKey = `${src}|${settings.targetLang}|${line}`
-            if (translationCache[cacheKey]) {
-                filled[idx] = translationCache[cacheKey]
-            } else {
-                if (!queuedIndices[cacheKey]) {
-                    queuedIndices[cacheKey] = []
-                    queue.push({ key: cacheKey, line: line })
+            const tKey = `${src}|${settings.targetLang}|${line}`
+            const rKey = `${src}|${line}`
+            const isLatin = detectScript(line) === "en"
+
+            if (translationCache[tKey])
+                tFilled[idx] = translationCache[tKey]
+            if (isLatin)
+                rFilled[idx] = line
+            else if (romanizationCache[rKey])
+                rFilled[idx] = romanizationCache[rKey]
+
+            const needT = wantTranslate && !tFilled[idx]
+            const needR = wantRomanize && !isLatin && !rFilled[idx]
+            if (needT || needR) {
+                if (!byLine[line]) {
+                    byLine[line] = { line: line, tKey: tKey, rKey: rKey, isLatin: isLatin, indices: [] }
+                    pending.push(byLine[line])
                 }
-                queuedIndices[cacheKey].push(idx)
+                byLine[line].indices.push(idx)
             }
         }
-        translations = filled
+        translations = tFilled
+        romanizations = rFilled
 
-        let pos = 0
-        const step = () => {
+        if (pending.length === 0) {
+            if (wantTranslate)
+                translating = false
+            if (wantRomanize)
+                romanizing = false
+            return
+        }
+
+        // Pack into batches of up to 14 unique lines / ~850 chars
+        const batches = []
+        let curBatch = []
+        let curChars = 0
+        for (const job of pending) {
+            if (curBatch.length >= 14 || (curBatch.length > 0 && curChars + job.line.length > 850)) {
+                batches.push(curBatch)
+                curBatch = []
+                curChars = 0
+            }
+            curBatch.push(job)
+            curChars += job.line.length + 3
+        }
+        if (curBatch.length > 0)
+            batches.push(curBatch)
+
+        const applyJobResult = (job, transText, romText, tArr, rArr) => {
+            if (transText && transText !== "") {
+                if (Object.keys(translationCache).length > 2000)
+                    translationCache = ({})
+                translationCache[job.tKey] = transText
+                for (const idx of job.indices)
+                    tArr[idx] = transText
+            }
+            if (!job.isLatin && romText && romText !== "") {
+                if (Object.keys(romanizationCache).length > 2000)
+                    romanizationCache = ({})
+                romanizationCache[job.rKey] = romText
+                for (const idx of job.indices)
+                    rArr[idx] = romText
+            }
+        }
+
+        const finishAll = () => {
             if (id !== requestId)
                 return
-            if (pos >= queue.length) {
+            if (wantTranslate)
                 translating = false
+            if (wantRomanize)
+                romanizing = false
+        }
+
+        let batchPos = 0
+        const runSingleFallback = (batch, itemPos, onBatchDone) => {
+            if (id !== requestId)
+                return
+            if (itemPos >= batch.length) {
+                onBatchDone()
                 return
             }
-            const job = queue[pos++]
-            translateLine(job.line, src, translated => {
+            const job = batch[itemPos]
+            translateLine(job.line, src, (transText, romText) => {
                 if (id !== requestId)
                     return
-                if (translated !== job.line) {
-                    if (Object.keys(translationCache).length > 2000)
-                        translationCache = ({})
-                    translationCache[job.key] = translated
-                }
-                const copy = translations.slice()
-                for (const idx of queuedIndices[job.key])
-                    copy[idx] = translated
-                translations = copy
-                step()
+                const tCopy = translations.slice()
+                const rCopy = romanizations.slice()
+                applyJobResult(job, transText, romText, tCopy, rCopy)
+                translations = tCopy
+                romanizations = rCopy
+                runSingleFallback(batch, itemPos + 1, onBatchDone)
             })
         }
-        step()
+
+        const runNextBatch = () => {
+            if (id !== requestId)
+                return
+            if (batchPos >= batches.length) {
+                finishAll()
+                return
+            }
+            const batch = batches[batchPos++]
+            if (Date.now() < googleBlockedUntil) {
+                runSingleFallback(batch, 0, runNextBatch)
+                return
+            }
+            const gSrc = googleLangCode(src)
+            const joined = batch.map(j => j.line.replace(/§/g, " ")).join("\n§\n")
+            const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${gSrc}&tl=${settings.targetLang}&dt=t&dt=rm&q=${encodeURIComponent(joined)}`
+            get(url, (status, text) => {
+                if (id !== requestId)
+                    return
+                if (status === 200) {
+                    try {
+                        const parsed = JSON.parse(text)
+                        let transRaw = ""
+                        let romRaw = ""
+                        for (const seg of parsed[0] || []) {
+                            if (typeof seg[0] === "string")
+                                transRaw += seg[0]
+                            if (typeof seg[3] === "string" && seg[3].trim() !== "")
+                                romRaw = seg[3].trim()
+                        }
+                        const transParts = transRaw.split("§").map(s => s.trim())
+                        const romParts = romRaw !== "" ? romRaw.split("§").map(s => s.trim()) : []
+                        const transOk = transParts.length === batch.length
+                        const romOk = romParts.length === batch.length
+                        if (transOk || romOk) {
+                            const tCopy = translations.slice()
+                            const rCopy = romanizations.slice()
+                            for (let i = 0; i < batch.length; i++)
+                                applyJobResult(batch[i], transOk ? transParts[i] : "", romOk ? romParts[i] : "", tCopy, rCopy)
+                            translations = tCopy
+                            romanizations = rCopy
+                            if ((wantTranslate && !transOk) || (wantRomanize && !romOk && batch.some(j => !j.isLatin)))
+                                runSingleFallback(batch, 0, runNextBatch)
+                            else
+                                runNextBatch()
+                            return
+                        }
+                    } catch (e) {
+                    }
+                } else if (status === 429 || status === 403) {
+                    googleBlockedUntil = Date.now() + 10 * 60 * 1000
+                }
+                runSingleFallback(batch, 0, runNextBatch)
+            })
+        }
+        runNextBatch()
+    }
+
+    function fetchRomanized() {
+        if (romanizing || romFetched || romSynced.length > 0)
+            return
+        const lines = lineTexts()
+        if (lines.length === 0 || sourceLang() === "en")
+            return
+        romFetched = true
+        romanizing = true
+        runBatchTranslateRomanize(requestId, true, false)
     }
 
     function fetchTranslations() {
@@ -861,22 +645,9 @@ Item {
             return
         if (lineTexts().length === 0)
             return
-        if (transSynced.length > 0 || transPlain.length > 0) {
-            translatedFetched = true
-            return
-        }
-        const id = requestId
+        translatedFetched = true
         translating = true
-        fetchVariant("translated", id, ok => {
-            if (id !== requestId)
-                return
-            if (ok) {
-                translatedFetched = true
-                translating = false
-            } else {
-                translateViaMyMemory(id)
-            }
-        })
+        runBatchTranslateRomanize(requestId, false, true)
     }
 
     function splitPlain(text: string): var {
@@ -1358,12 +1129,11 @@ Item {
         lpTimeout.stop()
         fetchState = "loading"
         translations = []
+        romanizations = []
         translating = false
+        romanizing = false
         translatedFetched = false
         romSynced = []
-        romPlain = []
-        transSynced = []
-        transPlain = []
         romFetched = false
         lastSeekAt = 0
         const initPos = player.duration > 0 && player.position > player.duration ? 0 : player.position
@@ -1413,18 +1183,12 @@ Item {
         void elapsedSec
         void currentIndex
         void romSynced
-        void romPlain
-        void transSynced
-        void transPlain
         return effectiveIndex()
     }
 
     readonly property int modeIndex: displayMode === "romanized" ? 1 : displayMode === "translated" ? 2 : 0
 
     readonly property var activeList: displayMode === "romanized" && romSynced.length > 0 ? romSynced
-        : displayMode === "romanized" && romPlain.length > 0 ? romPlain
-        : displayMode === "translated" && transSynced.length > 0 ? transSynced
-        : displayMode === "translated" && transPlain.length > 0 ? transPlain
         : synced.length > 0 ? synced : plain
 
     readonly property int pinnedBaseIndex: {
@@ -1436,15 +1200,16 @@ Item {
 
     function formattedLineAt(idx: int): string {
         void translations
+        void romanizations
         void displayMode
         const list = activeList
         if (!list || idx < 0 || idx >= list.length)
             return ""
         const item = list[idx]
         const raw = typeof item === "string" ? item : (item && item.text ? item.text : "")
-        if (displayMode === "romanized" && romPlain.length === 0 && romSynced.length === 0)
-            return romanizeLine(raw)
-        if (displayMode === "translated" && transPlain.length === 0 && transSynced.length === 0)
+        if (displayMode === "romanized" && romSynced.length === 0)
+            return (idx >= 0 && romanizations[idx]) ? romanizations[idx] : romanizeLine(raw)
+        if (displayMode === "translated")
             return (idx >= 0 && translations[idx]) ? translations[idx] : romanizeLine(raw)
         return raw
     }
@@ -1452,9 +1217,9 @@ Item {
     // Word tokens for karaoke rendering (never reads lyricSec so Repeaters only rebuild on line changes)
     function wordsForIndex(idx: int): var {
         void translations
+        void romanizations
         void displayMode
         void romSynced
-        void transSynced
         const list = activeList
         if (!list || idx < 0 || idx >= list.length)
             return []
@@ -2414,11 +2179,7 @@ Item {
                         spacing: 3
                         clip: true
                         boundsBehavior: Flickable.StopAtBounds
-                        model: lyrics.displayMode === "romanized" && lyrics.romSynced.length > 0 ? lyrics.romSynced
-                            : lyrics.displayMode === "romanized" && lyrics.romPlain.length > 0 ? lyrics.romPlain
-                            : lyrics.displayMode === "translated" && lyrics.transSynced.length > 0 ? lyrics.transSynced
-                            : lyrics.displayMode === "translated" && lyrics.transPlain.length > 0 ? lyrics.transPlain
-                            : lyrics.synced.length > 0 ? lyrics.synced : lyrics.plain
+                        model: lyrics.activeList
 
                         ScrollBar.vertical: ScrollBar {
                             id: lyricsScroll
@@ -2523,8 +2284,10 @@ Item {
                                 horizontalAlignment: Text.AlignHCenter
                                 text: {
                                     void lyrics.translations
-                                    return lyrics.displayMode === "romanized" && lyrics.romPlain.length === 0 && lyrics.romSynced.length === 0 ? lyrics.romanizeLine(lyricRow.line)
-                                        : lyrics.displayMode === "translated" && lyrics.transPlain.length === 0 && lyrics.transSynced.length === 0
+                                    void lyrics.romanizations
+                                    return lyrics.displayMode === "romanized" && lyrics.romSynced.length === 0
+                                            ? (lyricRow.index >= 0 && lyrics.romanizations[lyricRow.index] ? lyrics.romanizations[lyricRow.index] : lyrics.romanizeLine(lyricRow.line))
+                                        : lyrics.displayMode === "translated"
                                             ? (lyricRow.index >= 0 && lyrics.translations[lyricRow.index] ? lyrics.translations[lyricRow.index] : lyrics.romanizeLine(lyricRow.line))
                                         : lyricRow.line
                                 }
@@ -2566,9 +2329,10 @@ Item {
                         }
                     }
 
-                    // Translating inline status chip (keeps existing lines readable)
+                    // Translating / Romanizing inline status chip (keeps existing lines readable)
                     Rectangle {
-                        visible: lyrics.translating
+                        visible: (lyrics.displayMode === "translated" && lyrics.translating)
+                            || (lyrics.displayMode === "romanized" && lyrics.romanizing)
                         anchors.top: parent.top
                         anchors.horizontalCenter: parent.horizontalCenter
                         anchors.topMargin: 8
@@ -2587,7 +2351,7 @@ Item {
 
                             Label {
                                 anchors.verticalCenter: parent.verticalCenter
-                                text: "Translating…"
+                                text: lyrics.displayMode === "romanized" ? "Romanizing…" : "Translating…"
                                 color: lyrics.settings.textColor
                                 font.family: lyrics.settings.popupSmallFont.family
                                 font.pixelSize: 11
