@@ -209,6 +209,11 @@ Item {
     property bool dbWikiLoading: false
     property int dbReqId: 0
     property int dbDetailReqId: 0
+    property string dbDetailTargetId: ""
+    property string dbDetailPendingId: ""
+    property int dbDetailPendingReqId: 0
+    property string pwDetailTargetKey: ""
+    property var pwDetailPending: null
     property var dbReqMeta: ({})
 
     // Download / Wallpaper status & multi-attachment batch queue
@@ -876,12 +881,34 @@ Item {
     }
 
     function pwOpenPost(service: string, creatorId: string, postId: string, previewObj: var) {
+        const svc = String(service || "")
+        const cid = String(creatorId || "")
+        const pid = String(postId || "")
+        const key = `${svc}:${cid}:${pid}`
         pwDetailPost = previewObj || null
+        pwDetailTargetKey = key
         pwDetailLoading = true
         const rid = ++pwDetailReqId
+        pwDetailPending = { service: svc, creatorId: cid, postId: pid, key: key, reqId: rid }
+        pwDetailDebounceTimer.restart()
+    }
+
+    function dispatchPendingPwDetail() {
+        if (pwPostDetailProc.running || !pwDetailPending)
+            return
+        const job = pwDetailPending
+        pwDetailPending = null
+        if (job.reqId !== pwDetailReqId || job.key !== pwDetailTargetKey)
+            return
         ensureBridge(() => {
-            pwPostDetailProc.reqId = rid
-            pwPostDetailProc.command = [bridgePath, "pw-post", "--service", String(service), "--id", String(creatorId), "--post-id", String(postId)]
+            if (pwPostDetailProc.running || job.reqId !== pwDetailReqId || job.key !== pwDetailTargetKey) {
+                if (job.reqId === pwDetailReqId && job.key === pwDetailTargetKey)
+                    pwDetailPending = job
+                return
+            }
+            pwPostDetailProc.reqId = job.reqId
+            pwPostDetailProc.targetKey = job.key
+            pwPostDetailProc.command = [bridgePath, "pw-post", "--service", job.service, "--id", job.creatorId, "--post-id", job.postId]
             pwPostDetailProc.run()
         })
     }
@@ -1215,13 +1242,37 @@ Item {
     function dbOpenPost(post: var) {
         if (!post || !post.id)
             return
+        const pid = String(post.id)
         dbDetailPost = post
+        dbDetailTargetId = pid
         dbDetailLoading = true
         dbWikiData = null
         const rid = ++dbDetailReqId
+        dbDetailPendingId = pid
+        dbDetailPendingReqId = rid
+        dbDetailDebounceTimer.restart()
+    }
+
+    function dispatchPendingDbDetail() {
+        if (dbPostDetailProc.running || dbDetailPendingId === "")
+            return
+        const pid = dbDetailPendingId
+        const rid = dbDetailPendingReqId
+        dbDetailPendingId = ""
+        dbDetailPendingReqId = 0
+        if (rid !== dbDetailReqId || pid !== dbDetailTargetId)
+            return
         ensureBridge(() => {
+            if (dbPostDetailProc.running || rid !== dbDetailReqId || pid !== dbDetailTargetId) {
+                if (rid === dbDetailReqId && pid === dbDetailTargetId) {
+                    dbDetailPendingId = pid
+                    dbDetailPendingReqId = rid
+                }
+                return
+            }
             dbPostDetailProc.reqId = rid
-            dbPostDetailProc.command = [bridgePath, "db-post", "--id", String(post.id)]
+            dbPostDetailProc.targetId = pid
+            dbPostDetailProc.command = [bridgePath, "db-post", "--id", pid]
             dbPostDetailProc.run()
         })
     }
@@ -1846,22 +1897,35 @@ Item {
         }
     }
 
+    Timer {
+        id: pwDetailDebounceTimer
+        interval: 90
+        onTriggered: media.dispatchPendingPwDetail()
+    }
+
     Process {
         id: pwPostDetailProc
         property int reqId: 0
+        property string targetKey: ""
 
         format: "json"
         timeout: 25000
         onFailed: {
-            if (reqId === media.pwDetailReqId)
+            if (reqId === media.pwDetailReqId && targetKey === media.pwDetailTargetKey)
                 media.pwDetailLoading = false
+            if (media.pwDetailPending)
+                Qt.callLater(() => media.dispatchPendingPwDetail())
         }
         onFinished: {
-            if (reqId !== media.pwDetailReqId) return
-            media.pwDetailLoading = false
-            const d = pwPostDetailProc.data
-            if (d && d.ok && d.post)
-                media.pwDetailPost = d.post
+            const matchesCurrent = reqId === media.pwDetailReqId && targetKey === media.pwDetailTargetKey
+            if (matchesCurrent) {
+                media.pwDetailLoading = false
+                const d = pwPostDetailProc.data
+                if (d && d.ok && d.post && String(d.post.key || "") === targetKey)
+                    media.pwDetailPost = d.post
+            }
+            if (media.pwDetailPending)
+                Qt.callLater(() => media.dispatchPendingPwDetail())
         }
     }
 
@@ -2069,26 +2133,43 @@ Item {
         }
     }
 
+    Timer {
+        id: dbDetailDebounceTimer
+        interval: 120
+        onTriggered: media.dispatchPendingDbDetail()
+    }
+
     Process {
         id: dbPostDetailProc
         property int reqId: 0
+        property string targetId: ""
 
         format: "json"
         timeout: 22000
-        onFailed: if (reqId === media.dbDetailReqId) media.dbDetailLoading = false
+        onFailed: {
+            if (reqId === media.dbDetailReqId && targetId === media.dbDetailTargetId)
+                media.dbDetailLoading = false
+            if (media.dbDetailPendingId !== "")
+                Qt.callLater(() => media.dispatchPendingDbDetail())
+        }
         onFinished: {
-            if (reqId !== media.dbDetailReqId) return
-            media.dbDetailLoading = false
-            const d = dbPostDetailProc.data
-            if (d && d.ok && d.post) {
-                media.dbDetailPost = d.post
-                if (d.post.isFavorited) {
-                    const fm = Object.assign({}, media.dbFavPostMap)
-                    fm[String(d.post.id)] = true
-                    media.dbFavPostMap = fm
-                    media.dbStateRev++
+            const matchesCurrent = reqId === media.dbDetailReqId && targetId === media.dbDetailTargetId
+            if (matchesCurrent) {
+                media.dbDetailLoading = false
+                const d = dbPostDetailProc.data
+                const curId = media.dbDetailPost ? String(media.dbDetailPost.id || "") : ""
+                if (d && d.ok && d.post && String(d.post.id || "") === targetId && (curId === "" || curId === targetId)) {
+                    media.dbDetailPost = d.post
+                    if (d.post.isFavorited) {
+                        const fm = Object.assign({}, media.dbFavPostMap)
+                        fm[String(d.post.id)] = true
+                        media.dbFavPostMap = fm
+                        media.dbStateRev++
+                    }
                 }
             }
+            if (media.dbDetailPendingId !== "")
+                Qt.callLater(() => media.dispatchPendingDbDetail())
         }
     }
 

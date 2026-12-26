@@ -38,6 +38,7 @@ Rectangle {
     property bool activeVideoAudioOnly: false
     property int videoReqGen: 0
     property string lastPwPostKey: ""
+    property string lastDbPostId: ""
     // Ephemeral button feedback (not remembered across posts or reopen)
     property string justDownloadedUrl: ""
     property string justDownloadedBatchKey: ""
@@ -255,6 +256,10 @@ Rectangle {
         vidReq(q, (d, st, gen) => {
             if (gen !== box.videoReqGen)
                 return
+            if (!box.open || !box.isPlayableMedia || box.activeRawVideoUrl !== rawUrl) {
+                box.stopVideo()
+                return
+            }
             if (!d || !d.ok) {
                 box.videoState = "error"
                 box.videoError = (d && d.error) ? String(d.error) : qsTr("Media player could not start")
@@ -371,7 +376,7 @@ Rectangle {
 
     Timer {
         id: videoStartTimer
-        interval: 35
+        interval: 110
         onTriggered: box.syncVideoPlayback()
     }
 
@@ -410,8 +415,9 @@ Rectangle {
     onActiveRawVideoUrlChanged: {
         if (!open || !isPlayableMedia || activeRawVideoUrl === "") {
             stopVideo()
-        } else {
-            activeVideoUrlSent = ""
+        } else if (activeVideoUrlSent !== activeRawVideoUrl) {
+            if (activeVideoUrlSent !== "" || videoState !== "stopped")
+                stopVideo()
             videoStartTimer.restart()
         }
     }
@@ -438,13 +444,24 @@ Rectangle {
         if (open) videoStartTimer.restart()
     }
     onDbPostChanged: {
-        zoomLevel = 1.0
-        zoomFlick.contentX = 0
-        zoomFlick.contentY = 0
-        showFavGroupPicker = false
-        justDownloadedUrl = ""
-        justAppliedUrl = ""
-        if (open) videoStartTimer.restart()
+        const nextId = dbPost ? String(dbPost.id || "") : ""
+        if (nextId !== lastDbPostId) {
+            lastDbPostId = nextId
+            zoomLevel = 1.0
+            zoomFlick.contentX = 0
+            zoomFlick.contentY = 0
+            showFavGroupPicker = false
+            justDownloadedUrl = ""
+            justAppliedUrl = ""
+            if (open) {
+                if (!isPlayableMedia || activeRawVideoUrl === "")
+                    stopVideo()
+                else
+                    videoStartTimer.restart()
+            }
+        } else if (open && isPlayableMedia && activeRawVideoUrl !== "" && activeVideoUrlSent !== activeRawVideoUrl) {
+            videoStartTimer.restart()
+        }
     }
     onOpenChanged: {
         justDownloadedUrl = ""
@@ -452,6 +469,7 @@ Rectangle {
         justAppliedUrl = ""
         if (open) {
             lastPwPostKey = pwPost ? String(pwPost.key || "") : ""
+            lastDbPostId = dbPost ? String(dbPost.id || "") : ""
             mediaIndex = 0
             zoomLevel = 1.0
             zoomFlick.contentX = 0
@@ -459,6 +477,7 @@ Rectangle {
             showFavGroupPicker = false
             videoStartTimer.restart()
         } else {
+            lastDbPostId = ""
             stopVideo()
         }
     }

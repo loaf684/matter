@@ -1829,10 +1829,8 @@ Item {
             return
         }
         if (mode === "set") {
-            const existing = FileStore.exists(savedDest) ? savedDest
-                : FileStore.exists(cacheDest) ? cacheDest : ""
-            if (existing !== "") {
-                applyLocalStaticFile(existing, screen)
+            if (FileStore.exists(savedDest)) {
+                applyLocalStaticFile(savedDest, screen)
                 return
             }
         }
@@ -1993,27 +1991,31 @@ Item {
             : qsTr("Unsubscribing %1/%2…").arg(weWsBatchDone + 1).arg(weWsBatchTotal))
     }
 
-    function pruneWallhavenCache(keepPath: string) {
+    function cleanWallhavenCacheNow() {
         const dir = cleanDirPath(whCacheDir)
-        if (dir === "")
+        if (dir === "" || whCacheCleanProc.running)
             return
-        const keep = keepPath ? cleanDirPath(keepPath) : ""
-        // Delete every temporary Wallhaven download except keepPath (never touches Save folder or user data)
-        const cmdLine = `if exist "${dir}\\*" for %F in ("${dir}\\*") do @if /I not "%~fF"=="${keep}" del /F /Q "%~fF"`
-        whCacheCleanProc.command = ["cmd.exe", "/c", cmdLine]
+        const escaped = dir.replace(/'/g, "''")
+        whCacheCleanProc.command = [
+            "powershell", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
+            "-Command", `if (Test-Path -LiteralPath '${escaped}') { Remove-Item -LiteralPath '${escaped}' -Recurse -Force -ErrorAction SilentlyContinue }`
+        ]
         whCacheCleanProc.run()
     }
 
     function applyLocalStaticFile(filePath: string, screen: int): bool {
         if (!filePath)
             return false
+        const normFile = normalizePath(filePath)
+        const normCache = normalizePath(whCacheDir) + "\\"
+        const isTemp = normFile.startsWith(normCache)
         const ok = screen < 0 ? library.setWallpaper(filePath) : library.setWallpaperOn(filePath, screen)
         if (ok) {
             if (screen < 0) {
                 // Remember the static choice and turn WE's own autostart
                 // off, so the next boot cannot reclaim the desktop (the
                 // autostart flip runs after -Close stops WE; see weCloseProc).
-                saveLastIntent("static", filePath)
+                saveLastIntent("static", isTemp ? "" : filePath)
                 if (weActive || weRunning)
                     closeWeWallpaper(screen, false, true, "")
                 else
@@ -2021,11 +2023,11 @@ Item {
             } else if (weActive || weRunning) {
                 closeWeWallpaper(screen, false, false, "")
             }
-            if (screen < 0) {
-                const normFile = normalizePath(filePath)
-                const normCache = normalizePath(whCacheDir) + "\\"
-                pruneWallhavenCache(normFile.startsWith(normCache) ? filePath : "")
-            }
+            // Remove temporary downloaded file once Windows + Matugen finish reading it (no persistent cache)
+            if (isTemp)
+                whCacheCleanTimer.restart()
+            else
+                cleanWallhavenCacheNow()
             if (galleryVisible)
                 opened.dismiss()
         }
@@ -2137,7 +2139,7 @@ Item {
         weActivePreviewPath = item.previewPath || ""
         stateRev++
         if (screen < 0)
-            pruneWallhavenCache("")
+            cleanWallhavenCacheNow()
         weApplyProc.command = args
         weApplyProc.run()
     }
@@ -3435,6 +3437,14 @@ Item {
 
         timeout: 15000
         onFinished: wallpapers.refreshThemePalette()
+    }
+
+    Timer {
+        id: whCacheCleanTimer
+
+        interval: 5000
+        repeat: false
+        onTriggered: wallpapers.cleanWallhavenCacheNow()
     }
 
     Process {
@@ -6131,7 +6141,10 @@ Item {
                 const list = pawchiveView.activePostList
                 if (list.length === 0)
                     return
-                const next = (mediaLbIndex + delta + list.length) % list.length
+                const curKey = mediaCtrl.pwDetailPost ? String(mediaCtrl.pwDetailPost.key || "") : ""
+                const curIdx = curKey !== "" ? list.findIndex(x => x && String(x.key || "") === curKey) : -1
+                const baseIdx = curIdx >= 0 ? curIdx : Math.max(0, Math.min(list.length - 1, mediaLbIndex))
+                const next = (baseIdx + delta + list.length) % list.length
                 mediaLbIndex = next
                 const p = list[next]
                 mediaCtrl.pwOpenPost(p.service, p.user, p.id, p)
@@ -6139,7 +6152,10 @@ Item {
                 const list = booruView.visiblePosts
                 if (list.length === 0)
                     return
-                const next = (mediaLbIndex + delta + list.length) % list.length
+                const curId = mediaCtrl.dbDetailPost ? String(mediaCtrl.dbDetailPost.id || "") : ""
+                const curIdx = curId !== "" ? list.findIndex(x => x && String(x.id || "") === curId) : -1
+                const baseIdx = curIdx >= 0 ? curIdx : Math.max(0, Math.min(list.length - 1, mediaLbIndex))
+                const next = (baseIdx + delta + list.length) % list.length
                 mediaLbIndex = next
                 mediaCtrl.dbOpenPost(list[next])
             }
@@ -14866,55 +14882,6 @@ Item {
                                                         implicitHeight: 28
                                                         label: qsTr("Open")
                                                         onTapped: mediaCtrl.openFolder(mediaCtrl.effectiveDownloadDir())
-                                                    }
-                                                }
-                                            }
-                                        }
-
-                                        // Cache Management Card
-                                        Rectangle {
-                                            Layout.fillWidth: true
-                                            implicitHeight: cacheCardCol.implicitHeight + 28
-                                            radius: 12
-                                            color: wallpapers.settings.cardColor
-                                            border.width: 1
-                                            border.color: wallpapers.settings.cardBorderColor
-
-                                            RowLayout {
-                                                id: cacheCardCol
-                                                anchors.left: parent.left
-                                                anchors.right: parent.right
-                                                anchors.top: parent.top
-                                                anchors.margins: 14
-                                                spacing: 12
-
-                                                ColumnLayout {
-                                                    Layout.fillWidth: true
-                                                    Layout.minimumWidth: 0
-                                                    spacing: 2
-
-                                                    Text {
-                                                        text: qsTr("Temporary Wallpaper Cache")
-                                                        color: wallpapers.settings.textColor
-                                                        font: wallpapers.settings.popupTitleFont
-                                                    }
-
-                                                    Text {
-                                                        Layout.fillWidth: true
-                                                        wrapMode: Text.WordWrap
-                                                        text: qsTr("Auto-cleans temporary Set Wallpaper cache for Wallhaven, Booru & Pawchive (keeps only the active file).")
-                                                        color: wallpapers.settings.secondaryTextColor
-                                                        font: wallpapers.settings.popupMicroFont
-                                                    }
-                                                }
-
-                                                ActionPill {
-                                                    implicitHeight: 28
-                                                    label: qsTr("Clear Cache")
-                                                    glyph: wallpapers.theme.icons.trash
-                                                    onTapped: {
-                                                        wallpapers.pruneWallhavenCache("")
-                                                        wallpapers.showToast(qsTr("Cleared temporary wallpaper cache"))
                                                     }
                                                 }
                                             }
