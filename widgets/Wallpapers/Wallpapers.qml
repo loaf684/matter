@@ -1199,34 +1199,29 @@ Item {
         } catch (e) {}
     }
 
-    // Boot scans keep retrying while WE's own autostart may still be on its
-    // way; a static intent gets a longer window because that autostart is
-    // exactly what must be caught and undone.
+    // Boot scans keep retrying while WE's own autostart service may still be
+    // launching; a static intent gets a ~54s boot guard window (18 × 3s) so
+    // late-starting WE Service launches are always caught and undone cleanly.
     function bootMaxRetries(): int {
-        return intentKind === "static" ? 6 : 3
+        return intentKind === "static" ? 18 : 3
     }
 
     // A WE autostart won the desktop over the user's static choice during
-    // boot. Re-assert the static wallpaper so the boot ends on what the
-    // user last picked, not black or whatever WE had selected.
+    // boot. Re-assert the static wallpaper (or let Windows' TranscodedWallpaper
+    // show through when the static came from a temporary download) while
+    // preserving intentKind === "static" so future retries/boots stay protected.
     function enforceStaticIntentAtBoot() {
         if (intentKind !== "static")
             return
-        if (intentWallpaperPath !== "" && FileStore.exists(intentWallpaperPath)) {
-            // Stop WE first, then set the static straight (no transition):
-            // the registry wallpaper is normally already this file, so the
-            // desktop is correct the moment WE lets go — no blank phase.
-            if (weActive || weRunning) {
-                closeWeWallpaper(-1, false, true, intentWallpaperPath)
-            } else {
-                setStaticStraight(intentWallpaperPath)
-                setWeAutostart(false)
-            }
+        const hasFile = intentWallpaperPath !== "" && FileStore.exists(intentWallpaperPath)
+        if (!hasFile && intentWallpaperPath !== "")
+            saveLastIntent("static", "")
+        if (weActive || weRunning) {
+            closeWeWallpaper(-1, false, true, hasFile ? intentWallpaperPath : "")
         } else {
-            // Saved static file is gone: stop WE so the registry wallpaper
-            // shows through, and forget the stale intent.
-            saveLastIntent("", "")
-            closeWeWallpaper(-1, false, true, "")
+            if (hasFile)
+                setStaticStraight(intentWallpaperPath)
+            setWeAutostart(false)
         }
     }
 
@@ -3567,15 +3562,17 @@ Item {
             // Boot/external-switch restore: push persisted mute/pause and
             // per-wallpaper overrides once WE is actually rendering (it may
             // autostart after YASB, hence bounded re-scans until it settles).
-            if (!wallpapers.weBootSettled && wallpapers.intentKind === "static" && wallpapers.weActive) {
-                // WE autostarted ahead of this scan and grabbed the desktop
-                // over the user's last static choice: undo it instead of
-                // restoring WE mute/pause onto a wallpaper that should not
-                // be showing at all.
-                wallpapers.weBootSettled = true
-                wallpapers.weBootScanRetries = 0
+            if (wallpapers.intentKind === "static" && wallpapers.weActive) {
+                // WE autostarted and grabbed the desktop over the user's static
+                // choice: close it cleanly and keep watching until a follow-up
+                // scan confirms WE actually stayed closed (never mark settled
+                // while weActive is still true).
                 wallpapers.enforceStaticIntentAtBoot()
-            } else if (wallpapers.weActive && wallpapers.weActiveProjectPath !== "") {
+                if (!wallpapers.weBootSettled && wallpapers.weBootScanRetries < wallpapers.bootMaxRetries()) {
+                    wallpapers.weBootScanRetries++
+                    weBootRescanTimer.restart()
+                }
+            } else if (wallpapers.intentKind !== "static" && wallpapers.weActive && wallpapers.weActiveProjectPath !== "") {
                 const firstBootSettle = !wallpapers.weBootSettled
                 wallpapers.weBootSettled = true
                 wallpapers.weBootScanRetries = 0
@@ -3601,17 +3598,13 @@ Item {
                     if (idx >= 0 && idx < library.images.length) {
                         wallpapers.saveLastIntent("static", library.images[idx].path)
                     } else {
-                        // YASB core records the last static it set here; a
-                        // Wallhaven cache file may not be in the gallery
-                        // folders, so library.currentIndex can miss it.
                         const coreStatic = String(FileStore.read(wallpapers.dataStore.file("static_wallpaper.txt")) || "").trim()
                         if (coreStatic !== "" && FileStore.exists(coreStatic))
                             wallpapers.saveLastIntent("static", coreStatic)
+                        else
+                            wallpapers.saveLastIntent("static", "")
                     }
                 }
-                // Retries exhausted with WE up but never active (tray-only
-                // or an undetected loading window): still enforce a static
-                // intent once, instead of settling with WE left running.
                 if (wallpapers.intentKind === "static" && wallpapers.weRunning)
                     wallpapers.enforceStaticIntentAtBoot()
             }
@@ -3695,7 +3688,7 @@ Item {
         property string staticAfterClose: ""
 
         format: "json"
-        timeout: 8000
+        timeout: 12000
         onFailed: {
             console.warn("wallpaper-engine.ps1 -Close", weCloseProc.error)
             if (autostartOffAfter) {
@@ -3707,9 +3700,15 @@ Item {
                 staticAfterClose = ""
                 wallpapers.setStaticStraight(p)
             }
+            if (!wallpapers.weBootSettled && wallpapers.intentKind === "static" && wallpapers.weBootScanRetries < wallpapers.bootMaxRetries()) {
+                wallpapers.weBootScanRetries++
+                weBootRescanTimer.restart()
+            }
         }
         onFinished: {
-            if (closedAll) {
+            const d = weCloseProc.data
+            const stillUp = !!(d && d.stillActive)
+            if (closedAll && !stillUp) {
                 wallpapers.weActive = false
                 wallpapers.weActiveProjectPath = ""
                 wallpapers.weActivePreviewPath = ""
@@ -3726,9 +3725,13 @@ Item {
                 staticAfterClose = ""
                 // Skip the straight-set when WE wasn't even running:
                 // the registry static is already showing.
-                const d = weCloseProc.data
                 if (!d || d.closed !== false)
                     wallpapers.setStaticStraight(p)
+            }
+            // If WE ignored -control stop while still initializing at boot, re-scan and retry
+            if (stillUp && wallpapers.intentKind === "static" && wallpapers.weBootScanRetries < wallpapers.bootMaxRetries()) {
+                wallpapers.weBootScanRetries++
+                weBootRescanTimer.restart()
             }
         }
     }
@@ -3819,7 +3822,7 @@ Item {
     Timer {
         id: weBootRescanTimer
 
-        interval: 3500
+        interval: 3000
         onTriggered: wallpapers.scanWallpaperEngine()
     }
 

@@ -1215,6 +1215,7 @@ if ($ApplyProperties) {
 # ── -Close mode ──────────────────────────────────────────────────────────────
 if ($Close) {
     $closed = $false
+    $stillActive = $false
     if ($we.Installed -and $we.Running) {
         $closed = $true
         if ($Monitor -ge 0) {
@@ -1222,17 +1223,21 @@ if ($Close) {
         } else {
             # Use -control stop when clearing all monitors so WE does not reclaim
             # the desktop when Windows broadcasts WM_SETTINGCHANGE (SPI_SETDESKWALLPAPER).
-            # A still-loading WE ignores stop as "reentrant", so retry while
-            # its desktop window is still up (bounded; never force-kill here).
-            for ($attempt = 1; $attempt -le 4; $attempt++) {
-                & $we.Exe -control stop 2>$null
-                if ($attempt -eq 4) { break }
-                Start-Sleep -Milliseconds 400
+            # A still-loading WE at boot ignores early stop calls as "reentrant", so
+            # retry cleanly up to ~3.6s (never force-kill here).
+            for ($attempt = 1; $attempt -le 8; $attempt++) {
+                if ($attempt -eq 4) {
+                    & $we.Exe -control closeWallpaper 2>$null
+                } else {
+                    & $we.Exe -control stop 2>$null
+                }
+                Start-Sleep -Milliseconds 450
                 if (-not (Test-WeDesktopWindowActive)) { break }
             }
+            $stillActive = [bool](Test-WeDesktopWindowActive)
         }
     }
-    Write-Output (ConvertTo-AsciiJson @{ ok = $true; closed = $closed })
+    Write-Output (ConvertTo-AsciiJson @{ ok = $true; closed = $closed; stillActive = $stillActive })
     return
 }
 
