@@ -15,8 +15,8 @@ import Yasb.Bar
 BarBase {
     id: bar
 
-    // Apple-style frosted glass: near-transparent tint over the backdrop blur
-    color: Qt.rgba(0.03, 0.03, 0.05, 0.28)
+    // Apple-style frosted glass: opacity controlled live from Universal Settings
+    color: Qt.rgba(0.03, 0.03, 0.05, bar.theme && bar.theme.barOpacity !== undefined ? bar.theme.barOpacity : 0.28)
     radius: 0
     padding: 12
     spacing: 10

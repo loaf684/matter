@@ -5,6 +5,9 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -94,6 +97,15 @@ namespace WeSteamBridge
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetWindowTextW(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
 
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool SystemParametersInfoW(uint uiAction, uint uiParam, string pvParam, uint fWinIni);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SystemParametersInfoW(uint uiAction, uint uiParam, out int pvParam, uint fWinIni);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmFlush();
+
         private static bool IsWpeLiveChild(IntPtr ch)
         {
             if (!IsWindowVisible(ch)) return false;
@@ -110,36 +122,66 @@ namespace WeSteamBridge
                 || c.StartsWith("WPEApp", StringComparison.OrdinalIgnoreCase);
         }
 
+        private static bool IsWpeDesktopActive()
+        {
+            bool running = Process.GetProcessesByName("wallpaper64").Length > 0
+                || Process.GetProcessesByName("wallpaper32").Length > 0;
+            if (!running) return false;
+            bool found = false;
+            EnumWindowsProc childCb = (ch, lp) =>
+            {
+                if (IsWpeLiveChild(ch)) { found = true; return false; }
+                return true;
+            };
+            IntPtr progman = FindWindowW("Progman", null);
+            if (progman != IntPtr.Zero) EnumChildWindows(progman, childCb, IntPtr.Zero);
+            if (!found)
+            {
+                EnumWindows((hwnd, lp) =>
+                {
+                    var cls = new StringBuilder(64);
+                    GetClassNameW(hwnd, cls, cls.Capacity);
+                    if (cls.ToString() == "WorkerW")
+                    {
+                        EnumChildWindows(hwnd, childCb, IntPtr.Zero);
+                        if (found) return false;
+                    }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            return found;
+        }
+
+        private static string ResolveRunningWeExe(string hintWeExe)
+        {
+            if (!string.IsNullOrEmpty(hintWeExe) && File.Exists(hintWeExe))
+                return hintWeExe;
+            foreach (string procName in new[] { "wallpaper64", "wallpaper32" })
+            {
+                try
+                {
+                    foreach (var p in Process.GetProcessesByName(procName))
+                    {
+                        try
+                        {
+                            string fn = p.MainModule != null ? p.MainModule.FileName : "";
+                            if (!string.IsNullOrEmpty(fn) && File.Exists(fn)) return fn;
+                        }
+                        catch { }
+                        finally { p.Dispose(); }
+                    }
+                }
+                catch { }
+            }
+            return "";
+        }
+
         private static void RunProbeActive()
         {
             bool running = Process.GetProcessesByName("wallpaper64").Length > 0
                 || Process.GetProcessesByName("wallpaper32").Length > 0;
             bool hasTray = FindWindowW("WPETrayWindow", null) != IntPtr.Zero;
-            bool found = false;
-            if (running)
-            {
-                EnumWindowsProc childCb = (ch, lp) =>
-                {
-                    if (IsWpeLiveChild(ch)) { found = true; return false; }
-                    return true;
-                };
-                IntPtr progman = FindWindowW("Progman", null);
-                if (progman != IntPtr.Zero) EnumChildWindows(progman, childCb, IntPtr.Zero);
-                if (!found)
-                {
-                    EnumWindows((hwnd, lp) =>
-                    {
-                        var cls = new StringBuilder(64);
-                        GetClassNameW(hwnd, cls, cls.Capacity);
-                        if (cls.ToString() == "WorkerW")
-                        {
-                            EnumChildWindows(hwnd, childCb, IntPtr.Zero);
-                            if (found) return false;
-                        }
-                        return true;
-                    }, IntPtr.Zero);
-                }
-            }
+            bool found = running && IsWpeDesktopActive();
             Console.WriteLine("{\"ok\":true,\"running\":" + (running ? "true" : "false")
                 + ",\"active\":" + (found ? "true" : "false")
                 + ",\"hasTray\":" + (hasTray ? "true" : "false") + "}");
@@ -274,6 +316,223 @@ namespace WeSteamBridge
                 rawArgs += " -monitor " + monitor.ToString(CultureInfo.InvariantCulture);
             bool ok = InvokeWeExe(weExe, rawArgs);
             Console.WriteLine("{\"ok\":" + (ok ? "true" : "false") + ",\"control\":\"" + real + "\"}");
+        }
+
+        private static bool IsCmykJpeg(string path)
+        {
+            try
+            {
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    int b0 = fs.ReadByte();
+                    int b1 = fs.ReadByte();
+                    if (b0 != 0xFF || b1 != 0xD8) return false;
+                    long maxPos = Math.Min(fs.Length, 1024L * 1024L);
+                    while (fs.Position < maxPos)
+                    {
+                        int b = fs.ReadByte();
+                        if (b < 0) break;
+                        if (b != 0xFF) continue;
+                        int m = fs.ReadByte();
+                        while (m == 0xFF) m = fs.ReadByte();
+                        if (m < 0 || m == 0xD9 || m == 0xDA) break;
+                        if (m == 0x01 || (m >= 0xD0 && m <= 0xD8)) continue;
+                        int hi = fs.ReadByte();
+                        int lo = fs.ReadByte();
+                        if (hi < 0 || lo < 0) break;
+                        int segLen = (hi << 8) | lo;
+                        if (segLen < 2) break;
+                        bool isSof = (m >= 0xC0 && m <= 0xC3) || (m >= 0xC5 && m <= 0xC7)
+                            || (m >= 0xC9 && m <= 0xCB) || (m >= 0xCD && m <= 0xCF);
+                        if (isSof && segLen >= 8)
+                        {
+                            byte[] hdr = new byte[6];
+                            if (fs.Read(hdr, 0, 6) == 6)
+                                return hdr[5] == 4;
+                            break;
+                        }
+                        fs.Seek(segLen - 2, SeekOrigin.Current);
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static ImageCodecInfo GetJpegEncoder()
+        {
+            foreach (var c in ImageCodecInfo.GetImageEncoders())
+            {
+                if (c.FormatID == ImageFormat.Jpeg.Guid) return c;
+            }
+            return null;
+        }
+
+        private static bool ConvertToSrgbJpeg(string srcPath, out string outPath)
+        {
+            outPath = "";
+            try
+            {
+                string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                string cacheDir = Path.Combine(local, "YASB", "data", "Wallpapers", "static_srgb_cache");
+                Directory.CreateDirectory(cacheDir);
+                string slot0 = Path.Combine(cacheDir, "current_srgb_0.jpg");
+                string slot1 = Path.Combine(cacheDir, "current_srgb_1.jpg");
+                // Alternate between 2 slots so we never overwrite a file currently bound by Explorer/Qt
+                string target = slot0;
+                if (File.Exists(slot0))
+                {
+                    if (!File.Exists(slot1))
+                        target = slot1;
+                    else
+                        target = File.GetLastWriteTimeUtc(slot0) <= File.GetLastWriteTimeUtc(slot1) ? slot0 : slot1;
+                }
+                string tmp = target + ".tmp";
+                using (var img = Image.FromFile(srcPath))
+                using (var bmp = new Bitmap(img.Width, img.Height, PixelFormat.Format24bppRgb))
+                {
+                    bmp.SetResolution(img.HorizontalResolution > 0 ? img.HorizontalResolution : 96f,
+                                      img.VerticalResolution > 0 ? img.VerticalResolution : 96f);
+                    using (var g = Graphics.FromImage(bmp))
+                    {
+                        g.CompositingQuality = CompositingQuality.HighQuality;
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.SmoothingMode = SmoothingMode.HighQuality;
+                        g.DrawImage(img, 0, 0, img.Width, img.Height);
+                    }
+                    var enc = GetJpegEncoder();
+                    if (enc != null)
+                    {
+                        using (var ep = new EncoderParameters(1))
+                        {
+                            ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 96L);
+                            bmp.Save(tmp, enc, ep);
+                        }
+                    }
+                    else
+                    {
+                        bmp.Save(tmp, ImageFormat.Jpeg);
+                    }
+                }
+                if (File.Exists(target))
+                {
+                    try { File.Delete(target); } catch { }
+                }
+                File.Move(tmp, target);
+                outPath = target;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void RunSetStatic(string rawPath, int settleOverrideMs, string weExeHint)
+        {
+            if (string.IsNullOrEmpty(rawPath))
+            {
+                WriteError("Missing wallpaper path");
+                return;
+            }
+            string fullPath;
+            try { fullPath = Path.GetFullPath(rawPath.Trim()); }
+            catch { fullPath = rawPath.Trim(); }
+
+            if (!File.Exists(fullPath))
+            {
+                WriteError("Wallpaper file not found");
+                return;
+            }
+            try
+            {
+                if (new FileInfo(fullPath).Length <= 0)
+                {
+                    WriteError("Wallpaper file is empty");
+                    return;
+                }
+            }
+            catch { }
+
+            // Safety guard (<1ms): if Wallpaper Engine still has an active live window on the
+            // desktop (e.g. opened externally or out of sync), stop it FIRST so the static
+            // wallpaper is never hidden underneath WPELiveWallpaper!
+            bool weStopped = false;
+            if (IsWpeDesktopActive())
+            {
+                string exe = ResolveRunningWeExe(weExeHint);
+                if (!string.IsNullOrEmpty(exe))
+                {
+                    for (int attempt = 1; attempt <= 8; attempt++)
+                    {
+                        InvokeWeExe(exe, attempt == 4 ? "-control closeWallpaper" : "-control stop", 4000);
+                        Thread.Sleep(260);
+                        if (!IsWpeDesktopActive())
+                        {
+                            weStopped = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            string ext = Path.GetExtension(fullPath).ToLowerInvariant();
+            string applyPath = fullPath;
+            bool converted = false;
+            bool needsConvert = false;
+
+            if (ext == ".jpg" || ext == ".jpeg" || ext == ".jfif")
+            {
+                if (IsCmykJpeg(fullPath)) needsConvert = true;
+            }
+            else if (ext != ".png" && ext != ".bmp" && ext != ".dib")
+            {
+                needsConvert = true;
+            }
+
+            if (needsConvert)
+            {
+                string srgbPath;
+                if (ConvertToSrgbJpeg(fullPath, out srgbPath))
+                {
+                    applyPath = srgbPath;
+                    converted = true;
+                }
+                else if (ext != ".jpg" && ext != ".jpeg" && ext != ".jfif" && ext != ".png" && ext != ".bmp")
+                {
+                    Console.WriteLine("{\"ok\":false,\"fallback\":true,\"error\":\"Format requires shell decoder\"}");
+                    return;
+                }
+            }
+
+            var sw = Stopwatch.StartNew();
+            bool ok = SystemParametersInfoW(20, 0, applyPath, 0x01 | 0x02);
+            sw.Stop();
+
+            int animEnabled = 1;
+            try { SystemParametersInfoW(0x1042, 0, out animEnabled, 0); } catch { }
+            int settleMs = 0;
+            if (ok)
+            {
+                // When Windows client-area animations are enabled, Explorer runs a ~550-650ms desktop
+                // crossfade after SPI_SETDESKWALLPAPER; waiting behind our opaque TransitionOverlay
+                // guarantees zero back-and-forth flash showing the previous wallpaper!
+                settleMs = (settleOverrideMs >= 0) ? settleOverrideMs : (animEnabled != 0 ? 720 : 140);
+                if (settleMs > 0) Thread.Sleep(settleMs);
+                try { DwmFlush(); DwmFlush(); } catch { }
+            }
+
+            var sb = new StringBuilder(256);
+            sb.Append("{\"ok\":").Append(ok ? "true" : "false");
+            sb.Append(",\"path\":"); AppendJsonString(sb, fullPath);
+            sb.Append(",\"appliedPath\":"); AppendJsonString(sb, applyPath);
+            sb.Append(",\"converted\":").Append(converted ? "true" : "false");
+            sb.Append(",\"weStopped\":").Append(weStopped ? "true" : "false");
+            sb.Append(",\"animEnabled\":").Append(animEnabled != 0 ? "true" : "false");
+            sb.Append(",\"spiMs\":").Append(sw.ElapsedMilliseconds);
+            sb.Append(",\"settleMs\":").Append(settleMs);
+            sb.Append("}");
+            Console.WriteLine(sb.ToString());
         }
 
         private static void RunWatchOutside(string windowTitle)
@@ -1403,6 +1662,7 @@ namespace WeSteamBridge
             ulong wsIdArg = 0;
             bool matchAny = false;
             bool kickDownload = false;
+            int settleMsArg = -1;
             List<string> reqTags = new List<string>();
             List<string> reqGroups = new List<string>();
             List<string> exclTags = new List<string>();
@@ -1414,6 +1674,7 @@ namespace WeSteamBridge
                 if (a == "--we-dir" && i + 1 < args.Length) weDir = args[++i];
                 else if (a == "--we-exe" && i + 1 < args.Length) weExe = args[++i];
                 else if (a == "--monitor" && i + 1 < args.Length) int.TryParse(args[++i], out monitor);
+                else if (a == "--settle" && i + 1 < args.Length) int.TryParse(args[++i], out settleMsArg);
                 else if (a == "--sort" && i + 1 < args.Length) sort = args[++i].ToLowerInvariant();
                 else if (a == "--page" && i + 1 < args.Length) uint.TryParse(args[++i], out page);
                 else if (a == "--trend-days" && i + 1 < args.Length) uint.TryParse(args[++i], out trendDays);
@@ -1465,6 +1726,11 @@ namespace WeSteamBridge
             if (cmd == "control")
             {
                 RunWeControl(weExe, positional.Count > 0 ? positional[0] : "", monitor);
+                return 0;
+            }
+            if (cmd == "set-static")
+            {
+                RunSetStatic(positional.Count > 0 ? positional[0] : "", settleMsArg, weExe);
                 return 0;
             }
 
@@ -1718,23 +1984,29 @@ namespace WeSteamBridge
                     if (ids.Count == 0) { WriteError("No Workshop ID provided."); return 0; }
                     ulong id = ids[0];
 
-                    ulong hCall = fnSubscribe(pUGC, id);
-                    RemoteStorageSubscribeResult_t cb;
-                    string callErr;
-                    if (!WaitForApiCall(hCall, CB_SUBSCRIBE_RESULT, 15000, out cb, out callErr))
+                    fnRunCallbacks();
+                    uint curSt = fnGetItemState(pUGC, id);
+                    bool alreadySub = (curSt & ITEM_SUBSCRIBED) != 0 && (curSt & ITEM_DISABLED_LOCALLY) == 0;
+                    if (!alreadySub)
                     {
-                        WriteError(callErr);
-                        return 0;
-                    }
-                    if (cb.m_eResult != 1)
-                    {
-                        WriteError("Subscribe failed (Steam EResult " + cb.m_eResult + ").");
-                        return 0;
+                        ulong hCall = fnSubscribe(pUGC, id);
+                        RemoteStorageSubscribeResult_t cb;
+                        string callErr;
+                        if (!WaitForApiCall(hCall, CB_SUBSCRIBE_RESULT, 15000, out cb, out callErr))
+                        {
+                            WriteError(callErr);
+                            return 0;
+                        }
+                        if (cb.m_eResult != 1 && cb.m_eResult != 29) // 29 = k_EResultDuplicateRequest
+                        {
+                            WriteError("Subscribe failed (Steam EResult " + cb.m_eResult + ").");
+                            return 0;
+                        }
                     }
 
-                    // Trigger high-priority download immediately
+                    // Trigger high-priority download immediately and pump callbacks so Steam latches it before shutdown
                     fnDownloadItem(pUGC, id, true);
-                    for (int i = 0; i < 6; i++)
+                    for (int i = 0; i < 12; i++)
                     {
                         fnRunCallbacks();
                         Thread.Sleep(50);
@@ -1796,7 +2068,11 @@ namespace WeSteamBridge
                             if ((st & ITEM_SUBSCRIBED) != 0 && ((st & ITEM_INSTALLED) == 0 || (st & ITEM_NEEDS_UPDATE) != 0) && (st & ITEM_DOWNLOADING) == 0 && (st & ITEM_DOWNLOAD_PENDING) == 0)
                             {
                                 fnDownloadItem(pUGC, id, true);
-                                fnRunCallbacks();
+                                for (int k = 0; k < 4; k++)
+                                {
+                                    fnRunCallbacks();
+                                    Thread.Sleep(35);
+                                }
                             }
                         }
                         sb.Append("{\"id\":");

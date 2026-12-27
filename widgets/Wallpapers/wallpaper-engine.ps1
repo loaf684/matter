@@ -130,7 +130,7 @@ function Ensure-SteamBridgeExe {
             $tmpExe = Join-Path $outDir "we-steam-bridge.$PID.tmp.exe"
             $psi = New-Object System.Diagnostics.ProcessStartInfo
             $psi.FileName = $csc
-            $psi.Arguments = "/nologo /platform:x64 /optimize+ `"/out:$tmpExe`" `"$srcPath`""
+            $psi.Arguments = "/nologo /platform:x64 /optimize+ /r:System.Drawing.dll `"/out:$tmpExe`" `"$srcPath`""
             $psi.UseShellExecute = $false
             $psi.CreateNoWindow = $true
             $p = $null
@@ -390,7 +390,37 @@ function Test-WeTrayWindow {
     return $false
 }
 
+function Get-WeHdPreviewInfo([string]$ProjectDir) {
+    if (-not $ProjectDir) { return $null }
+    try {
+        $norm = (Normalize-FullPath $ProjectDir).TrimEnd('\', '/').ToLowerInvariant()
+        $md5 = [System.Security.Cryptography.MD5]::Create()
+        try {
+            $bytes = [System.Text.Encoding]::UTF8.GetBytes($norm)
+            $hash = $md5.ComputeHash($bytes)
+            $key = ([System.BitConverter]::ToString($hash).Replace("-", "").ToLowerInvariant()).Substring(0, 16)
+        } finally {
+            $md5.Dispose()
+        }
+        $cdir = Join-Path $env:LOCALAPPDATA "YASB\data\Wallpapers\we_hd_previews"
+        $ext = Join-Path $cdir ($key + "_ext.jpg")
+        $anim = Join-Path $cdir ($key + "_anim.webp")
+        $hasExt = (Test-Path -LiteralPath $ext) -and (Get-Item -LiteralPath $ext).Length -gt 5000
+        $hasAnim = (Test-Path -LiteralPath $anim) -and (Get-Item -LiteralPath $anim).Length -gt 8000
+        if ($hasExt) {
+            return @{
+                Path     = $ext
+                AnimPath = if ($hasAnim) { $anim } else { "" }
+                Quality  = "extracted"
+            }
+        }
+    } catch {}
+    return $null
+}
+
 function Resolve-PreviewPath([string]$Dir, [string]$DeclaredPreview) {
+    $hd = Get-WeHdPreviewInfo $Dir
+    if ($hd -and $hd.Path) { return $hd.Path }
     if ($DeclaredPreview) {
         $cand = Join-Path $Dir $DeclaredPreview
         if (Test-Path -LiteralPath $cand) { return (Normalize-FullPath $cand) }
@@ -403,6 +433,18 @@ function Resolve-PreviewPath([string]$Dir, [string]$DeclaredPreview) {
         Where-Object { $_.Extension -match '^\.(jpg|jpeg|png|webp|bmp|gif)$' } |
         Select-Object -First 1
     if ($anyImg) { return (Normalize-FullPath $anyImg.FullName) }
+    return ""
+}
+
+function Resolve-RawPreviewPath([string]$Dir, [string]$DeclaredPreview) {
+    if ($DeclaredPreview) {
+        $cand = Join-Path $Dir $DeclaredPreview
+        if (Test-Path -LiteralPath $cand) { return (Normalize-FullPath $cand) }
+    }
+    foreach ($name in @("preview.gif", "preview.jpg", "preview.png", "preview.jpeg", "preview.webp")) {
+        $cand = Join-Path $Dir $name
+        if (Test-Path -LiteralPath $cand) { return (Normalize-FullPath $cand) }
+    }
     return ""
 }
 
@@ -676,14 +718,20 @@ function Read-WeProject([string]$ProjectDir, [string]$SourceKind) {
         return $null
     }
 
-    $previewPath = Resolve-PreviewPath $ProjectDir ([string]$meta.preview)
-    if (-not $previewPath) { return $null }
-
     $title = ([string]$meta.title).Trim()
     if (-not $title) { $title = Split-Path -Leaf $ProjectDir }
 
     $rawType = ([string]$meta.type).Trim().ToLowerInvariant()
     if (-not $rawType) { $rawType = "scene" }
+
+    $rawPreview = Resolve-RawPreviewPath $ProjectDir ([string]$meta.preview)
+    $hdInfo = Get-WeHdPreviewInfo $ProjectDir
+    $previewPath = if ($hdInfo -and $hdInfo.Path) { $hdInfo.Path } else { Resolve-PreviewPath $ProjectDir ([string]$meta.preview) }
+    if (-not $previewPath) { return $null }
+    $gifPreviewPath = if ($rawPreview -and $rawPreview.ToLowerInvariant().EndsWith(".gif")) { $rawPreview } else { "" }
+    $animPreviewPath = if ($hdInfo -and $hdInfo.AnimPath) { $hdInfo.AnimPath } elseif (-not ($hdInfo -and $hdInfo.Path) -and $gifPreviewPath) { $gifPreviewPath } else { "" }
+    $previewQuality = if ($hdInfo -and $hdInfo.Quality) { $hdInfo.Quality } elseif ($previewPath.ToLowerInvariant().EndsWith(".gif")) { "gif" } else { "original" }
+    $needsHdPreview = ($previewQuality -eq "gif") -or (($SourceKind -ne "default") -and (-not ($hdInfo -and $hdInfo.Path) -or -not ($hdInfo -and $hdInfo.AnimPath)))
 
     $tags = @()
     if ($meta.tags) {
@@ -721,7 +769,11 @@ function Read-WeProject([string]$ProjectDir, [string]$SourceKind) {
         source                  = $SourceKind
         builtin                 = ($SourceKind -eq "default")
         previewPath             = $previewPath
-        previewIsGif            = $isGif
+        animPreviewPath         = $animPreviewPath
+        gifPreviewPath          = $gifPreviewPath
+        previewQuality          = $previewQuality
+        needsHdPreview          = $needsHdPreview
+        previewIsGif            = ($animPreviewPath -ne "")
         workshopId              = $wsId
         tags                    = $tags
         modified                = $mtime
@@ -801,6 +853,19 @@ if ($SetAutostart -ne "") {
         return
     }
     $desired = ($SetAutostart -ieq "true" -or $SetAutostart -ieq "1")
+    # Never stop/kill WE if the user switched back to a live wallpaper while this command was queued!
+    if (-not $desired) {
+        try {
+            $intentFile = Join-Path $env:LOCALAPPDATA "YASB\data\Wallpapers\last_wallpaper_intent.json"
+            if (Test-Path -LiteralPath $intentFile) {
+                $intentObj = [System.IO.File]::ReadAllText($intentFile, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+                if ($intentObj -and $intentObj.kind -eq "we") {
+                    Write-Output (ConvertTo-AsciiJson @{ ok = $true; skipped = $true; reason = "intent_is_we" })
+                    return
+                }
+            }
+        } catch {}
+    }
     $wasRunning = [bool](Get-Process -Name "wallpaper64", "wallpaper32" -ErrorAction SilentlyContinue)
     $current = Normalize-BoolVal ((Get-GlobalSettingsObj $we.ConfigPath).autostart) $true
     if ($current -eq $desired) {
@@ -862,7 +927,7 @@ if ($SetAutostart -ne "") {
 # window and no blank phase (boot enforcement only). Fast path: if the
 # registry already points at this file, Windows is already showing it once
 # WE stops — skip the SPI call (and its Add-Type compile) entirely.
-if ($SetStatic -ne "") {
+if ($SetStatic -ne "" -and -not $Close) {
     $target = Normalize-FullPath $SetStatic
     if (-not $target -or -not (Test-Path -LiteralPath $target -PathType Leaf)) {
         Write-Output (ConvertTo-AsciiJson @{ ok = $false; error = "static wallpaper file not found" })
@@ -872,6 +937,14 @@ if ($SetStatic -ne "") {
     if ($regWallpaper -and (Normalize-FullPath $regWallpaper).Equals($target, [System.StringComparison]::OrdinalIgnoreCase)) {
         Write-Output (ConvertTo-AsciiJson @{ ok = $true; already = $true; path = $target })
         return
+    }
+    $fastBridge = Join-Path $env:LOCALAPPDATA "YASB\data\Wallpapers\we-steam-bridge.exe"
+    if (Test-Path -LiteralPath $fastBridge) {
+        $out = & $fastBridge set-static $target --settle 140 2>$null
+        if ($out) {
+            Write-Output $out
+            return
+        }
     }
     if (-not ("YasbStaticWallpaper" -as [type])) {
         Add-Type -TypeDefinition @"
@@ -1231,11 +1304,42 @@ if ($Close) {
                 } else {
                     & $we.Exe -control stop 2>$null
                 }
-                Start-Sleep -Milliseconds 450
+                Start-Sleep -Milliseconds 320
                 if (-not (Test-WeDesktopWindowActive)) { break }
             }
             $stillActive = [bool](Test-WeDesktopWindowActive)
         }
+    }
+    # If caller supplied -SetStatic alongside -Close, re-assert the static wallpaper
+    # AFTER WE's live window is gone so WE can never leave a stale backdrop behind!
+    if (-not $stillActive -and $SetStatic -ne "") {
+        $stTarget = Normalize-FullPath $SetStatic
+        if ($stTarget -and (Test-Path -LiteralPath $stTarget -PathType Leaf)) {
+            $fastBridge = Join-Path $env:LOCALAPPDATA "YASB\data\Wallpapers\we-steam-bridge.exe"
+            if (Test-Path -LiteralPath $fastBridge) {
+                if ($we.Exe) {
+                    [void](& $fastBridge --we-exe $we.Exe set-static $stTarget 2>$null)
+                } else {
+                    [void](& $fastBridge set-static $stTarget 2>$null)
+                }
+            } else {
+                if (-not ("YasbStaticWallpaper" -as [type])) {
+                    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class YasbStaticWallpaper {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool SystemParametersInfoW(uint uiAction, uint uiParam, string pvParam, uint fWinIni);
+}
+"@
+                }
+                [void][YasbStaticWallpaper]::SystemParametersInfoW(20, 0, $stTarget, 0x01 -bor 0x02)
+                Start-Sleep -Milliseconds 680
+            }
+        }
+    } elseif ($closed -and -not $stillActive) {
+        Start-Sleep -Milliseconds 100
     }
     Write-Output (ConvertTo-AsciiJson @{ ok = $true; closed = $closed; stillActive = $stillActive })
     return
@@ -1253,28 +1357,26 @@ if ($Apply) {
         return
     }
 
-    # A previous force-kill (or crash) left WE in windowless -safe mode:
-    # openWallpaper is ignored there, so restart it cleanly first.
-    try {
-        $weProcNow = Get-CimInstance Win32_Process -Filter "Name='wallpaper64.exe' OR Name='wallpaper32.exe'" -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($weProcNow -and $weProcNow.CommandLine -match "-safe") {
-            if ((Restart-WeProcess)) {
-                Reset-WeFaultyShutdown
-                Start-Process -FilePath $we.Exe -WindowStyle Hidden
-                for ($i = 0; $i -lt 30; $i++) {
-                    Start-Sleep -Milliseconds 200
-                    if (Test-WeTrayWindow) { break }
+    # Only check slow Get-CimInstance for windowless -safe mode if WE is running WITHOUT a tray window!
+    if ($we.Running -and -not (Test-WeTrayWindow)) {
+        try {
+            $weProcNow = Get-CimInstance Win32_Process -Filter "Name='wallpaper64.exe' OR Name='wallpaper32.exe'" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($weProcNow -and $weProcNow.CommandLine -match "-safe") {
+                if ((Restart-WeProcess)) {
+                    Reset-WeFaultyShutdown
+                    Start-Process -FilePath $we.Exe -WindowStyle Hidden
+                    for ($i = 0; $i -lt 30; $i++) {
+                        Start-Sleep -Milliseconds 200
+                        if (Test-WeTrayWindow) { break }
+                    }
+                    Start-Sleep -Milliseconds 500
                 }
-                Start-Sleep -Milliseconds 350
             }
-        }
-    } catch {}
+        } catch {}
+    }
 
     # Ensure Wallpaper Engine is running before sending -control openWallpaper
     if (-not $we.Running) {
-        # Dead WE: re-enable its autostart so this live choice survives the
-        # next boot. Safe here because WE is not running to overwrite the
-        # config edit on exit; a running WE keeps whatever the user set.
         try {
             $curAuto = Normalize-BoolVal ((Get-GlobalSettingsObj $we.ConfigPath).autostart) $true
             if (-not $curAuto) {
@@ -1286,45 +1388,99 @@ if ($Apply) {
             Start-Sleep -Milliseconds 200
             if (Test-WeTrayWindow) { break }
         }
-        Start-Sleep -Milliseconds 350
+        Start-Sleep -Milliseconds 500
     }
 
-    # If Wallpaper Engine was previously stopped (-control stop), it ignores
-    # openWallpaper until -control play wakes it first.
-    $wasActive = Test-WeDesktopWindowActive
-    if (-not $wasActive) {
-        & $we.Exe -control play 2>$null
-        Start-Sleep -Milliseconds 350
-    }
-
-    if ($Monitor -ge 0) {
-        & $we.Exe -control openWallpaper -file $target -monitor "$Monitor" 2>$null
-    } elseif ($ScreenCount -gt 1) {
-        for ($m = 0; $m -lt $ScreenCount; $m++) {
-            & $we.Exe -control openWallpaper -file $target -monitor "$m" 2>$null
+    # Snapshot current active directory & WE browse transition duration BEFORE openWallpaper
+    $targetDir = (Split-Path -Parent $target).TrimEnd('\', '/').ToLowerInvariant()
+    $prevActiveInfo = Get-ActiveWeFromConfig $we.ConfigPath
+    $prevDir = if ($prevActiveInfo -and $prevActiveInfo.ActiveDir) { $prevActiveInfo.ActiveDir.TrimEnd('\', '/').ToLowerInvariant() } else { "" }
+    $weFadeMs = 0
+    try {
+        if ($we.ConfigPath -and (Test-Path -LiteralPath $we.ConfigPath)) {
+            $cfgObj = [System.IO.File]::ReadAllText($we.ConfigPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+            $uEnt = Get-WeUserConfigEntry $cfgObj
+            $bt = if ($uEnt -and $uEnt.general -and $uEnt.general.user) { $uEnt.general.user.browsetransition } else { $null }
+            if ($bt -and [string]$bt.transition -ne "-1" -and $bt.transitiontime) {
+                $weFadeMs = [Math]::Min(1200, [Math]::Max(0, [int]$bt.transitiontime))
+            }
         }
-    } else {
-        & $we.Exe -control openWallpaper -file $target 2>$null
+    } catch {}
+
+    # Send openWallpaper DIRECTLY without waking the old wallpaper via `-control play` first
+    # (sending `-control play` first loads the previous scene and causes WE to drop `openWallpaper` as reentrant!).
+    $sendOpen = {
+        if ($Monitor -ge 0) {
+            & $we.Exe -control openWallpaper -file $target -monitor "$Monitor" 2>$null
+        } elseif ($ScreenCount -gt 1) {
+            for ($m = 0; $m -lt $ScreenCount; $m++) {
+                & $we.Exe -control openWallpaper -file $target -monitor "$m" 2>$null
+            }
+        } else {
+            & $we.Exe -control openWallpaper -file $target 2>$null
+        }
     }
-    Start-Sleep -Milliseconds 300
-    # Universal pause: switch to the new wallpaper but keep WE paused when the
-    # user's persisted pause preference is on.
+    & $sendOpen
+
+    # Wait up to ~4.5s for WE to accept openWallpaper (config.json points to $targetDir) AND display its live window,
+    # retrying cleanly if WE dropped an early command as reentrant, and sending `-control play` ONLY if WE updated config
+    # while still stopped!
+    $accepted = ($prevDir -eq $targetDir)
+    $retries = 0
+    $played = $false
+    $isWinActive = $false
+    for ($wait = 0; $wait -lt 36; $wait++) {
+        Start-Sleep -Milliseconds 125
+        if (-not $accepted) {
+            $nowInfo = Get-ActiveWeFromConfig $we.ConfigPath
+            $nowDir = if ($nowInfo -and $nowInfo.ActiveDir) { $nowInfo.ActiveDir.TrimEnd('\', '/').ToLowerInvariant() } else { "" }
+            if ($nowDir -eq $targetDir) {
+                $accepted = $true
+            } elseif (-not $played -and $wait -eq 10 -and -not (Test-WeDesktopWindowActive)) {
+                # WE ignored openWallpaper while stopped: wake it cleanly, let it settle, then re-send openWallpaper
+                $played = $true
+                & $we.Exe -control play 2>$null
+                Start-Sleep -Milliseconds 650
+                & $sendOpen
+            } elseif ($retries -lt 3 -and ($wait -eq 5 -or $wait -eq 16 -or $wait -eq 24)) {
+                $retries++
+                & $sendOpen
+            }
+        }
+        if ($accepted) {
+            $isWinActive = Test-WeDesktopWindowActive
+            if ($isWinActive) {
+                break
+            }
+            if (-not $played -and $wait -ge 7) {
+                $played = $true
+                & $we.Exe -control play 2>$null
+            } elseif ($played -and $retries -lt 3 -and ($wait -eq 16 -or $wait -eq 25)) {
+                $retries++
+                & $sendOpen
+            }
+        }
+    }
+    # Let WE finish its internal browse fade / shader init cleanly BEHIND our opaque TransitionOverlay!
+    $settleMs = if ($weFadeMs -gt 0) { [Math]::Min(1100, [Math]::Max(420, [int]($weFadeMs * 0.72))) } else { 360 }
+    Start-Sleep -Milliseconds $settleMs
+
+    # Only send pause/mute when actually enabled (never spam redundant play/unmute causing reentrant drops!)
     if ($Paused) {
         & $we.Exe -control pause 2>$null
-    } else {
-        & $we.Exe -control play 2>$null
     }
     if ($Muted) {
         & $we.Exe -control mute 2>$null
-    } else {
-        & $we.Exe -control unmute 2>$null
     }
 
-    # Resolve preview for Matugen
-    $previewToUse = if ($Preview -and (Test-Path -LiteralPath $Preview)) {
+    # Resolve HD preview first for Matugen
+    $dir = Split-Path -Parent $target
+    $hdForApply = Get-WeHdPreviewInfo $dir
+    $previewToUse = if ($hdForApply -and $hdForApply.Path) {
+        $hdForApply.Path
+    } elseif ($Preview -and (Test-Path -LiteralPath $Preview)) {
         Normalize-FullPath $Preview
     } else {
-        $dir = Split-Path -Parent $target
         $decl = ""
         try {
             $meta = [System.IO.File]::ReadAllText($target, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
@@ -1444,13 +1600,10 @@ function Get-SubscribedWorkshopInfo([string]$WeDir, $SteamLibs) {
         }
     }
 
-    # Prefer whichever subscription source was updated most recently (Steam VDF vs WE cache)
+    # Always prefer Steam's authoritative subscriptions.vdf over WE's stale workshopcache.json
     $hasFilter = $false
     $activeSet = @{}
-    if ($hasCache -and $hasSubs) {
-        $hasFilter = $true
-        $activeSet = if ($cacheTime -ge $bestSubsTime) { $cacheIds } else { $subsIds }
-    } elseif ($hasSubs) {
+    if ($hasSubs) {
         $hasFilter = $true
         $activeSet = $subsIds
     } elseif ($hasCache) {
@@ -1469,27 +1622,35 @@ function Get-SubscribedWorkshopInfo([string]$WeDir, $SteamLibs) {
 # ── Default / -Scan mode ─────────────────────────────────────────────────────
 $bridgeExe = Ensure-SteamBridgeExe
 $steamRunning = [bool](Get-Process -Name "steam" -ErrorAction SilentlyContinue)
+$staticRegWp = ""
+try {
+    $rawRegWp = [string]((Get-ItemProperty "HKCU:\Control Panel\Desktop" -ErrorAction SilentlyContinue).Wallpaper)
+    if ($rawRegWp -and (Test-Path -LiteralPath $rawRegWp -PathType Leaf)) {
+        $staticRegWp = Normalize-FullPath $rawRegWp
+    }
+} catch {}
 
 if (-not $we.Installed) {
     Write-Output (ConvertTo-AsciiJson @{
-        installed         = $false
-        running           = $false
-        active            = $false
-        steamRunning      = $steamRunning
-        weDir             = ""
-        exePath           = ""
-        configPath        = ""
-        steamBridgePath   = $bridgeExe
-        workshopCachePath = ""
-        subscriptionsPath = ""
-        activeDir         = ""
-        activeProjectPath = ""
-        activePreviewPath = ""
-        activeTitle       = ""
-        workshopCount     = 0
-        defaultCount      = 0
-        globalSettings    = @{}
-        items             = @()
+        installed           = $false
+        running             = $false
+        active              = $false
+        steamRunning        = $steamRunning
+        weDir               = ""
+        exePath             = ""
+        configPath          = ""
+        steamBridgePath     = $bridgeExe
+        staticWallpaperPath = $staticRegWp
+        workshopCachePath   = ""
+        subscriptionsPath   = ""
+        activeDir           = ""
+        activeProjectPath   = ""
+        activePreviewPath   = ""
+        activeTitle         = ""
+        workshopCount       = 0
+        defaultCount        = 0
+        globalSettings      = @{}
+        items               = @()
     })
     return
 }
@@ -1517,10 +1678,13 @@ foreach ($lib in $we.SteamLibs) {
 }
 
 $workshopCount = 0
+$nowUtc = [datetime]::UtcNow
 foreach ($root in $workshopRoots) {
     $dirs = Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending
     foreach ($d in $dirs) {
-        if ($subInfo.HasFilter -and -not $subInfo.Ids.ContainsKey($d.Name)) {
+        # Never hide freshly downloaded items (<5 min old) if Steam hasn't flushed 431960_subscriptions.vdf yet!
+        $isFresh = ($nowUtc - $d.LastWriteTimeUtc).TotalSeconds -lt 300
+        if ($subInfo.HasFilter -and -not $isFresh -and -not $subInfo.Ids.ContainsKey($d.Name)) {
             continue
         }
         $norm = Normalize-FullPath $d.FullName
@@ -1565,15 +1729,16 @@ if (Test-Path -LiteralPath $defaultDir) {
 }
 
 Write-Output (ConvertTo-AsciiJson @{
-    installed         = $true
-    running           = $we.Running
-    active            = $activeWindow
-    steamRunning      = $steamRunning
-    weDir             = $we.Dir
-    exePath           = $we.Exe
-    configPath        = $we.ConfigPath
-    steamBridgePath   = $bridgeExe
-    workshopCachePath = $subInfo.WorkshopCachePath
+    installed           = $true
+    running             = $we.Running
+    active              = $activeWindow
+    steamRunning        = $steamRunning
+    weDir               = $we.Dir
+    exePath             = $we.Exe
+    configPath          = $we.ConfigPath
+    steamBridgePath     = $bridgeExe
+    staticWallpaperPath = $staticRegWp
+    workshopCachePath   = $subInfo.WorkshopCachePath
     subscriptionsPath = $subInfo.SubscriptionsPath
     activeDir         = if ($activeWindow) { $activeInfo.ActiveDir } else { "" }
     activeProjectPath = if ($activeWindow) { $activeInfo.ActiveProjectPath } else { "" }

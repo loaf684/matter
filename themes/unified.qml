@@ -1,19 +1,162 @@
+import QtCore
 import QtQuick
 import Yasb
 import Yasb.Themes
 
 // One look for the whole bar: Apple frosted-glass surfaces, white text scale,
 // dynamic Material You accent sampled from the wallpaper via Matugen (with a
-// blue fallback when matugen-colors.json is absent), and 12px popup/menu radii.
-// Text: Google Sans Flex. Icons: switchable via `iconPack` ("phosphor", "material", "lucide").
+// blue fallback when matugen-colors.json is absent), and reactive Universal
+// Settings shared live across every widget and layout.
 Theme {
     id: root
+
+    signal openUniversalSettings(string section)
+    signal openWallpapersManager()
 
     // Active icon pack across every bar widget and popup:
     //   "material" — Material Symbols Rounded Outline + Filled (pairs with Google Sans Flex)
     //   "phosphor" — Phosphor Regular + Fill (macOS / SF Symbols feel)
     //   "lucide"   — Lucide outline
     property string iconPack: "material"
+
+    // ── Universal Settings (persisted to %LOCALAPPDATA%\YASB\data\Matter\universal_settings.json) ──
+    property real barOpacity: 0.28
+    property int barFontSize: 14
+    property real popupRadiusPref: 12
+    property string matugenScheme: "scheme-tonal-spot"
+    property real matugenContrast: 0.0
+
+    property string clockFormat: "HH:mm  ddd, d MMM"
+    property bool clockShowWeekNumbers: false
+
+    property string weatherUnits: "C"
+    property string weatherBarMode: "full"
+
+    property int lyricsBarMaxWidth: 380
+
+    property var hiddenBarWidgets: []
+
+    property int taskbarIconSize: 21
+    property bool taskbarMagnification: true
+    property real taskbarMagnificationFactor: 1.30
+    property bool taskbarGrouping: true
+    property bool taskbarPreview: true
+    property bool taskbarPeek: true
+
+    property bool _loadingUniversal: false
+
+    readonly property string universalSettingsPath: {
+        const base = StandardPaths.writableLocation(StandardPaths.GenericDataLocation)
+            .toString().replace(/^file:\/{2,3}/, "").replace(/\//g, "\\")
+        return base + "\\YASB\\data\\Matter\\universal_settings.json"
+    }
+
+    function loadUniversalSettings() {
+        _loadingUniversal = true
+        try {
+            const raw = FileStore.read(universalSettingsPath)
+            if (raw) {
+                const d = JSON.parse(raw)
+                if (d && typeof d === "object") {
+                    if (d.iconPack === "material" || d.iconPack === "phosphor" || d.iconPack === "lucide")
+                        iconPack = d.iconPack
+                    if (typeof d.barOpacity === "number")
+                        barOpacity = Math.max(0.06, Math.min(0.88, d.barOpacity))
+                    if (typeof d.barFontSize === "number")
+                        barFontSize = Math.max(11, Math.min(17, Math.round(d.barFontSize)))
+                    if (typeof d.popupRadiusPref === "number")
+                        popupRadiusPref = Math.max(4, Math.min(24, Math.round(d.popupRadiusPref)))
+                    if (typeof d.matugenScheme === "string" && d.matugenScheme.startsWith("scheme-"))
+                        matugenScheme = d.matugenScheme
+                    if (typeof d.matugenContrast === "number")
+                        matugenContrast = Math.max(-1.0, Math.min(1.0, d.matugenContrast))
+                    if (typeof d.clockFormat === "string" && d.clockFormat.trim() !== "")
+                        clockFormat = d.clockFormat
+                    if (typeof d.clockShowWeekNumbers === "boolean")
+                        clockShowWeekNumbers = d.clockShowWeekNumbers
+                    if (d.weatherUnits === "C" || d.weatherUnits === "F")
+                        weatherUnits = d.weatherUnits
+                    if (d.weatherBarMode === "full" || d.weatherBarMode === "compact" || d.weatherBarMode === "icon")
+                        weatherBarMode = d.weatherBarMode
+                    if (typeof d.lyricsBarMaxWidth === "number")
+                        lyricsBarMaxWidth = Math.max(180, Math.min(560, Math.round(d.lyricsBarMaxWidth)))
+                    if (Array.isArray(d.hiddenBarWidgets))
+                        hiddenBarWidgets = d.hiddenBarWidgets.filter(x => typeof x === "string" && x !== "ControlPanel")
+                    if (typeof d.taskbarIconSize === "number")
+                        taskbarIconSize = Math.max(16, Math.min(26, Math.round(d.taskbarIconSize)))
+                    if (typeof d.taskbarMagnification === "boolean")
+                        taskbarMagnification = d.taskbarMagnification
+                    if (typeof d.taskbarMagnificationFactor === "number")
+                        taskbarMagnificationFactor = Math.max(1.05, Math.min(1.65, d.taskbarMagnificationFactor))
+                    if (typeof d.taskbarGrouping === "boolean")
+                        taskbarGrouping = d.taskbarGrouping
+                    if (typeof d.taskbarPreview === "boolean")
+                        taskbarPreview = d.taskbarPreview
+                    if (typeof d.taskbarPeek === "boolean")
+                        taskbarPeek = d.taskbarPeek
+                }
+            }
+        } catch (e) {}
+        _loadingUniversal = false
+    }
+
+    function saveUniversalSettings() {
+        if (_loadingUniversal)
+            return
+        try {
+            FileStore.write(universalSettingsPath, JSON.stringify({
+                iconPack: iconPack,
+                barOpacity: barOpacity,
+                barFontSize: barFontSize,
+                popupRadiusPref: popupRadiusPref,
+                matugenScheme: matugenScheme,
+                matugenContrast: matugenContrast,
+                clockFormat: clockFormat,
+                clockShowWeekNumbers: clockShowWeekNumbers,
+                weatherUnits: weatherUnits,
+                weatherBarMode: weatherBarMode,
+                lyricsBarMaxWidth: lyricsBarMaxWidth,
+                hiddenBarWidgets: hiddenBarWidgets,
+                taskbarIconSize: taskbarIconSize,
+                taskbarMagnification: taskbarMagnification,
+                taskbarMagnificationFactor: taskbarMagnificationFactor,
+                taskbarGrouping: taskbarGrouping,
+                taskbarPreview: taskbarPreview,
+                taskbarPeek: taskbarPeek
+            }, null, 2))
+        } catch (e) {}
+    }
+
+    function setUniversal(key: string, val: var) {
+        if (root[key] === val)
+            return
+        root[key] = val
+        saveUniversalSettings()
+    }
+
+    function isBarWidgetVisible(id: string): bool {
+        if (id === "ControlPanel")
+            return true
+        return (hiddenBarWidgets || []).indexOf(id) < 0
+    }
+
+    function setBarWidgetVisible(id: string, shown: bool) {
+        if (id === "ControlPanel")
+            return
+        const list = (hiddenBarWidgets || []).slice()
+        const idx = list.indexOf(id)
+        if (shown && idx >= 0)
+            list.splice(idx, 1)
+        else if (!shown && idx < 0)
+            list.push(id)
+        hiddenBarWidgets = list
+        saveUniversalSettings()
+    }
+
+    function showAllBarWidgets() {
+        hiddenBarWidgets = []
+        saveUniversalSettings()
+    }
 
     readonly property string iconFontFamily: iconPack === "material"
         ? "Material Symbols Rounded"
@@ -404,7 +547,10 @@ Theme {
         }
     }
 
-    Component.onCompleted: reloadPalette()
+    Component.onCompleted: {
+        loadUniversalSettings()
+        reloadPalette()
+    }
     onDarkChanged: reloadPalette()
 
     colors {
@@ -437,7 +583,7 @@ Theme {
         background: Qt.alpha(colors.background, 0.78)
         border: colors.border
         font.family: "Google Sans Flex"
-        font.pixelSize: 14
+        font.pixelSize: root.barFontSize
         font.weight: 650
         font.variableAxes: ({ "ROND": 60 })
         iconFont.family: "Segoe Fluent Icons"
@@ -448,7 +594,7 @@ Theme {
     popup {
         background: Qt.rgba(0.03, 0.03, 0.05, 0.28)
         border: colors.border
-        radius: 12
+        radius: root.popupRadiusPref
         gap: 10
         openDuration: 180
         closeDuration: 140
@@ -462,7 +608,7 @@ Theme {
     menu {
         background: Qt.rgba(0.03, 0.03, 0.05, 0.28)
         border: colors.border
-        radius: 12
+        radius: root.popupRadiusPref
         font.family: "Google Sans Flex"
         font.pixelSize: 13
         font.weight: 600

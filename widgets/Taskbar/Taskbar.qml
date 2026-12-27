@@ -18,7 +18,7 @@ Item {
         required property Theme theme
 
         // One button per app holding all its windows, or one per window
-        property bool grouping: true
+        property bool grouping: theme.taskbarGrouping !== undefined ? theme.taskbarGrouping : true
         // The number of windows on a grouped button, from two
         property bool showCount: true
         // The running-window indicator along each button's edge
@@ -32,11 +32,11 @@ Item {
         property bool animation: true
         property int animationDuration: 200
         // Icon size
-        property int iconSize: 21
+        property int iconSize: theme.taskbarIconSize !== undefined ? theme.taskbarIconSize : 21
         // macOS Dock magnification: icons grow as the pointer nears them, neighbours by falloff
-        property bool magnification: true
+        property bool magnification: theme.taskbarMagnification !== undefined ? theme.taskbarMagnification : true
         // The hovered icon's size is this many times iconSize; the next ones in less
-        property real magnificationFactor: 1.30
+        property real magnificationFactor: theme.taskbarMagnificationFactor !== undefined ? theme.taskbarMagnificationFactor : 1.30
         // Falloff width in pixels along the bar: smooth wave across immediate neighbours
         property real magnificationRange: 38
         // Only windows on the bar's own screen
@@ -50,11 +50,11 @@ Item {
         property list<string> ignoreProcesses: []
         property list<string> ignoreTitles: []
         // Live previews of a button's windows while the pointer rests on it, after previewDelay milliseconds
-        property bool preview: true
+        property bool preview: theme.taskbarPreview !== undefined ? theme.taskbarPreview : true
         property int previewDelay: 400
         property int previewWidth: 240
         // Fades every other window while the pointer rests on a preview, showing that one on the desktop
-        property bool peek: true
+        property bool peek: theme.taskbarPeek !== undefined ? theme.taskbarPeek : true
         // Hides the widget while there is nothing pinned or open
         property bool hideWhenEmpty: true
         property int spacing: 4
@@ -404,7 +404,8 @@ Item {
     }
 
     // A hidden widget takes no room on the bar, as its slot keeps the size it asks for
-    readonly property bool shown: !settings.hideWhenEmpty || buttons.length > 0
+    readonly property bool shown: (theme.isBarWidgetVisible ? theme.isBarWidgetVisible("Taskbar") : true)
+        && (!settings.hideWhenEmpty || buttons.length > 0)
 
     implicitWidth: !shown ? 0 : vertical ? bar.width : shownExtent
     implicitHeight: !shown ? 0 : vertical ? shownExtent : settings.iconSize + 12

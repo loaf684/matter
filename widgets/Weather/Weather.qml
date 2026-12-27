@@ -91,9 +91,25 @@ Item {
     readonly property DataFolder dataStore: DataFolder {}
     readonly property string statePath: dataStore.file("state.json")
 
-    // Persisted user preferences & location mode
-    property string unit: "C"
-    property string barDisplayMode: "full" // "full" | "compact" | "icon"
+    // Persisted user preferences & location mode (synced live with Universal Settings on theme)
+    property string unit: theme.weatherUnits !== undefined ? theme.weatherUnits : "C"
+    property string barDisplayMode: theme.weatherBarMode !== undefined ? theme.weatherBarMode : "full" // "full" | "compact" | "icon"
+
+    Connections {
+        target: weather.theme
+        function onWeatherUnitsChanged() {
+            if (weather.theme.weatherUnits && weather.unit !== weather.theme.weatherUnits) {
+                weather.unit = weather.theme.weatherUnits
+                weather.saveState()
+            }
+        }
+        function onWeatherBarModeChanged() {
+            if (weather.theme.weatherBarMode && weather.barDisplayMode !== weather.theme.weatherBarMode) {
+                weather.barDisplayMode = weather.theme.weatherBarMode
+                weather.saveState()
+            }
+        }
+    }
     property bool isManualLocation: false
     property string locationSource: "Auto"
     property int locationRequestId: 0
@@ -861,8 +877,10 @@ Item {
         saveState()
     }
 
-    implicitWidth: barRow.implicitWidth + 4
-    implicitHeight: Math.max(barRow.implicitHeight, 24)
+    readonly property bool barWidgetShown: theme.isBarWidgetVisible ? theme.isBarWidgetVisible("Weather") : true
+    visible: barWidgetShown
+    implicitWidth: barWidgetShown ? (barRow.implicitWidth + 4) : 0
+    implicitHeight: barWidgetShown ? Math.max(barRow.implicitHeight, 24) : 0
     activeFocusOnTab: true
     Accessible.role: Accessible.Button
     Accessible.name: loaded

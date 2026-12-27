@@ -2,6 +2,8 @@ import Yasb.Widgets
 
 // YASB's Network with its settings; change any value here
 Network {
+    visible: theme.isBarWidgetVisible ? theme.isBarWidgetVisible("Network") : true
+
     settings {
         // Label placeholders: {name}, {signal}, {ip}; {signal} and {ip} are empty without a value. An empty label shows
         // only the icon.

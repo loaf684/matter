@@ -9,7 +9,8 @@
 # falls back cleanly to its built-in accent color.
 param(
     [string]$Image = "",
-    [switch]$SyncCurrent
+    [switch]$SyncCurrent,
+    [switch]$Force
 )
 
 $ErrorActionPreference = "SilentlyContinue"
@@ -185,7 +186,7 @@ if ($SyncCurrent -or -not $Image) {
 
 if (-not $Image -or -not (Test-Path -LiteralPath $Image)) { return }
 
-if ($SyncCurrent -and (Test-Path -LiteralPath $out)) {
+if ($SyncCurrent -and -not $Force -and (Test-Path -LiteralPath $out)) {
     try {
         $existing = [System.IO.File]::ReadAllText($out, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
         $existingImg = Normalize-ImagePath $existing.image
@@ -200,7 +201,30 @@ $matugen = Get-Command matugen.exe -ErrorAction SilentlyContinue
 if (-not $matugen) { $matugen = Get-Command matugen -ErrorAction SilentlyContinue }
 if (-not $matugen) { return }
 
-$json = & $matugen.Source image $Image --prefer=saturation -j hex -q 2>$null
+# Read optional Matugen scheme type & contrast from Universal Settings
+$schemeType = "scheme-tonal-spot"
+$contrast = 0.0
+$univPath = Join-Path $env:LOCALAPPDATA "YASB\data\Matter\universal_settings.json"
+if (Test-Path -LiteralPath $univPath) {
+    try {
+        $u = [System.IO.File]::ReadAllText($univPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+        if ($u.matugenScheme -and ($u.matugenScheme -match '^scheme-[a-z-]+$')) {
+            $schemeType = [string]$u.matugenScheme
+        }
+        if ($null -ne $u.matugenContrast) {
+            $contrast = [Math]::Max(-1.0, [Math]::Min(1.0, [double]$u.matugenContrast))
+        }
+    } catch {}
+}
+
+$matArgs = @("image", $Image, "--type", $schemeType, "--prefer=saturation", "-j", "hex", "-q")
+if ([Math]::Abs($contrast) -ge 0.01) {
+    $matArgs += @("--contrast", $contrast.ToString("0.00", [Globalization.CultureInfo]::InvariantCulture))
+}
+$json = & $matugen.Source @matArgs 2>$null
+if ($LASTEXITCODE -ne 0 -or -not $json) {
+    $json = & $matugen.Source image $Image --prefer=saturation -j hex -q 2>$null
+}
 if ($LASTEXITCODE -ne 0 -or -not $json) { return }
 
 $tmp = "$out.$PID.tmp"

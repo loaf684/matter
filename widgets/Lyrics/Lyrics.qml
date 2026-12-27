@@ -19,7 +19,7 @@ Item {
         required property Theme theme
 
         // The widest the lyric line gets on the bar before it elides
-        property int barMaxWidth: 380
+        property int barMaxWidth: theme.lyricsBarMaxWidth !== undefined ? theme.lyricsBarMaxWidth : 380
         property int popupWidth: 432
         property int popupHeight: 500
         // LRCLIB asks every client to say who it is
@@ -81,7 +81,8 @@ Item {
 
     readonly property string edge: bar.edge
     readonly property bool isPlaying: player.playing
-    readonly property bool shown: player.available && (player.playing || popup.visible) && player.title !== ""
+    readonly property bool shown: (theme.isBarWidgetVisible ? theme.isBarWidgetVisible("Lyrics") : true)
+        && player.available && (player.playing || popup.visible) && player.title !== ""
     property bool pinned: false
 
     // Synced lines as [{time, endTime, text, words}], or plain lines as [text] when no sync exists

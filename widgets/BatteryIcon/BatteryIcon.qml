@@ -218,7 +218,7 @@ Item {
     readonly property Settings settings: Settings { theme: batteryIcon.theme }
 
     readonly property var info: monitor.data
-    readonly property bool shown: monitor.available
+    readonly property bool shown: (theme.isBarWidgetVisible ? theme.isBarWidgetVisible("BatteryIcon") : true) && monitor.available
     readonly property int percent: monitor.available ? info.percent : 0
     readonly property bool charging: monitor.available && info.charging
     readonly property color fillColor: charging ? settings.successColor

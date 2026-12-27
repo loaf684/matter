@@ -170,8 +170,10 @@ Item {
         popup.close()
     }
 
-    implicitWidth: row.implicitWidth
-    implicitHeight: row.implicitHeight
+    readonly property bool barWidgetShown: theme.isBarWidgetVisible ? theme.isBarWidgetVisible("Bluetooth") : true
+    visible: barWidgetShown
+    implicitWidth: barWidgetShown ? row.implicitWidth : 0
+    implicitHeight: barWidgetShown ? row.implicitHeight : 0
     activeFocusOnTab: true
     Accessible.role: Accessible.Button
     Accessible.name: !monitor.radioOn ? qsTr("Bluetooth, off")

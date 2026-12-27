@@ -146,7 +146,8 @@ Item {
         }
     }
 
-    readonly property bool shown: !settings.hideEmpty || center.notifications.length > 0
+    readonly property bool shown: (theme.isBarWidgetVisible ? theme.isBarWidgetVisible("Notifications") : true)
+        && (!settings.hideEmpty || center.notifications.length > 0)
 
     implicitWidth: shown ? label.implicitWidth : 0
     implicitHeight: shown ? label.implicitHeight : 0

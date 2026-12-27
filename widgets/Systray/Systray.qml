@@ -2,6 +2,8 @@ import Yasb.Widgets
 
 // YASB's Systray with its settings; change any value here
 Systray {
+    visible: theme.isBarWidgetVisible ? theme.isBarWidgetVisible("Systray") : true
+
     settings {
         // Use labelCollapsed/labelExpanded so the chevron stays full bar-icon size
         // while keeping the app tray icons crisp at 16x16.

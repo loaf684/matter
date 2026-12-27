@@ -14,12 +14,12 @@ Label {
     component Settings: QtObject {
         required property Theme theme
 
-        property string format: "HH:mm  ddd, d MMM"
+        property string format: theme.clockFormat !== undefined ? theme.clockFormat : "HH:mm  ddd, d MMM"
         property string alternateFormat: "HH:mm  dddd, d MMMM yyyy"
         property string locale: ""
         property string holidayCountry: "" // "" = auto-detect from Windows Region (ISO 3166-1 alpha-2, e.g. "ID", "US", "JP")
         property var timeZones: []
-        property bool showWeekNumbers: false
+        property bool showWeekNumbers: theme.clockShowWeekNumbers !== undefined ? theme.clockShowWeekNumbers : false
         // The clock's text takes the bar's font, each part unless set here
         property font font
         property color accentColor: theme.colors.accent
@@ -328,6 +328,8 @@ Label {
 
     required property BarBase bar
     readonly property Theme theme: bar.theme
+    readonly property bool barWidgetShown: theme.isBarWidgetVisible ? theme.isBarWidgetVisible("Clock") : true
+    visible: barWidgetShown
     readonly property Settings settings: Settings {
         theme: clock.theme
         onLocaleChanged: clock.refresh()

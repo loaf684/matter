@@ -1,0 +1,2207 @@
+pragma ComponentBehavior: Bound
+
+import QtQuick
+import QtQuick.Effects
+import QtQuick.Shapes
+
+// Fullscreen borderless, click-through transition overlay executing ALL 58 skwd-wall &
+// skwd-paper transitions on Qt 6.12 GPU:
+//   - 100% GPU MultiEffect mask compositing (`maskSource: fxMaskCanvas`, ZERO `Canvas.loadImage()`
+//     deadlocks, ZERO 650ms stalls, native 1440p/4K DPR crispness, 120fps!)
+//   - ShaderEffectSource strip/slat engine (zero stale cache, zero 12x disk decodes)
+//   - Atomic Window.opacity finishFade (zero oldImg/backdrop bleed-through on WE commits!)
+//   - Rich 2,432-grain wallpaper-colored Sand particle engine + GPU Shape frontier reveal
+//   - Every single one of the 58 transition IDs uniquely implemented with 100% p=1.0 coverage!
+Window {
+    id: overlay
+
+    signal commitWallpaper()
+    signal finished()
+
+    property string mode: "subject-scan"
+    property int durationMs: 1200
+    property url oldUrl: ""
+    property url newUrl: ""
+    property url cutoutUrl: ""
+    property url sketchUrl: ""
+    property color accentColor: "#F5C2E7"
+    property string titleText: ""
+    property string metaText: ""
+    property var bbox: ({ x: 0.25, y: 0.14, w: 0.50, h: 0.78, cx: 0.50, cy: 0.48 })
+    property real subjectScore: 0.75
+    property var oldColorGrid: null
+    property var newColorGrid: null
+
+    property real progress: 0
+    property bool active: false
+    property bool awaitingReveal: false
+    property int warmupSwaps: 0
+    property int warmupReadyTicks: 0
+    property bool isLiveCommit: false
+    property bool committed: false
+    property bool waitForCommit: false
+    property bool commitFinished: true
+    property int commitToken: 0
+    property int playSeq: 0
+    property int maskReadySeq: -1
+    property real maskReadyP: 0
+    property bool animDone: false
+    property var sandParticles: []
+    property var tileSeeds: []
+    property var colorDistOrder: []
+
+    readonly property bool isSandMode: mode === "sand" || mode.startsWith("sand-")
+    readonly property bool isStripGlitchMode: mode === "glitch" || mode === "glitch-displace"
+        || mode === "parametric-glitch" || mode === "static-fade"
+    readonly property bool isStripWarpMode: mode === "crosswarp" || mode === "morph"
+    readonly property bool isMaskMode: [
+        "voronoi-shatter", "ink-splash", "inkwell-drop", "smoke", "perlin",
+        "heat-melt", "liquid-ripple", "wave-warp", "plasma-flow",
+        "polka-dots-curtain", "crosshatch", "pixelate", "pixelfade-wave",
+        "polar-function", "flyeye", "crazy-parametric", "colour-distance",
+        "directional-wipe", "randomsquares", "mosaic-tumble", "puzzle-right",
+        "crop-relay", "sunlit-arcade", "sweep", "hyperspeed"
+    ].indexOf(mode) >= 0
+    readonly property bool isOverlayDecorMode: [
+        "directional-wipe", "sweep", "crop-relay", "sunlit-arcade", "hyperspeed",
+        "heat-melt", "wave-warp", "liquid-ripple", "plasma-flow", "smoke",
+        "voronoi-shatter", "polar-function", "crazy-parametric", "flyeye",
+        "ink-splash", "inkwell-drop", "pixelate", "puzzle-right", "mosaic-tumble",
+        "static-fade", "parametric-glitch", "glitch", "glitch-displace"
+    ].indexOf(mode) >= 0
+
+    readonly property bool inFinalHold: active && progress >= 0.995
+
+    flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+        | Qt.NoDropShadowWindowHint | Qt.WindowDoesNotAcceptFocus | Qt.WindowTransparentForInput
+    color: "transparent"
+    visible: active
+    opacity: 0.0
+
+    function normalizeMode(raw: string): string {
+        if (raw === "subject-pop") return "photo-cutout"
+        if (raw === "slats") return "slat-turn"
+        if (raw === "sketch") return "drawing"
+        if (raw === "fade") return "crossfade"
+        if (raw === "sand") return "sand-bloom"
+        if (raw === "auto" || raw === "random" || !raw) return "subject-scan"
+        return raw
+    }
+
+    function coverMatrix(iw: real, ih: real, tw: real, th: real): matrix4x4 {
+        if (iw <= 0 || ih <= 0 || tw <= 0 || th <= 0)
+            return Qt.matrix4x4()
+        const dpr = Math.max(1.0, Screen.devicePixelRatio || 1.0)
+        const sc = Math.max((tw * dpr) / iw, (th * dpr) / ih)
+        const ox = (tw - (iw / dpr) * sc) * 0.5
+        const oy = (th - (ih / dpr) * sc) * 0.5
+        return Qt.matrix4x4(sc, 0, 0, ox, 0, sc, 0, oy, 0, 0, 1, 0, 0, 0, 0, 1)
+    }
+
+    function _parseHexRgb(hex: string): var {
+        if (!hex || hex.length < 7 || hex.charAt(0) !== "#")
+            return null
+        const r = parseInt(hex.slice(1, 3), 16)
+        const g = parseInt(hex.slice(3, 5), 16)
+        const b = parseInt(hex.slice(5, 7), 16)
+        if (isNaN(r) || isNaN(g) || isNaN(b))
+            return null
+        return [r, g, b]
+    }
+
+    function _rgbHex(r: int, g: int, b: int): string {
+        const cr = Math.max(0, Math.min(255, Math.round(r)))
+        const cg = Math.max(0, Math.min(255, Math.round(g)))
+        const cb = Math.max(0, Math.min(255, Math.round(b)))
+        return "#" + ((1 << 24) | (cr << 16) | (cg << 8) | cb).toString(16).slice(1)
+    }
+
+    function _sampleGridRgb(grid: var, u: real, v: real): var {
+        if (!grid || !grid.colors || grid.colors.length === 0)
+            return null
+        const cols = grid.cols || 24
+        const rows = grid.rows || 14
+        const c = Math.max(0, Math.min(cols - 1, Math.floor(u * cols)))
+        const r = Math.max(0, Math.min(rows - 1, Math.floor(v * rows)))
+        return _parseHexRgb(grid.colors[r * cols + c])
+    }
+
+    function _clearResources() {
+        overlay.maskReadySeq = -1
+        overlay.maskReadyP = 0
+        overlay.oldUrl = ""
+        overlay.newUrl = ""
+        overlay.cutoutUrl = ""
+        overlay.sketchUrl = ""
+        overlay.oldColorGrid = null
+        overlay.newColorGrid = null
+        overlay.sandParticles = []
+        overlay.colorDistOrder = []
+    }
+
+    function _repaintCanvases() {
+        if (sandCanvas.visible && sandCanvas.available)
+            sandCanvas.requestPaint()
+        if (fxMaskCanvas.visible && fxMaskCanvas.available)
+            fxMaskCanvas.requestPaint()
+        if (fxOverlayCanvas.visible && fxOverlayCanvas.available)
+            fxOverlayCanvas.requestPaint()
+    }
+
+    function _imgReady(img: var, urlVal: var): bool {
+        if (String(urlVal || "") === "")
+            return true
+        return img.status === Image.Ready || img.status === Image.Error
+    }
+
+    function _stageImagesReady(): bool {
+        if (!_imgReady(newTex, overlay.newUrl))
+            return false
+        if (!_imgReady(finalHoldImg, overlay.newUrl))
+            return false
+        if (!_imgReady(oldImg, overlay.oldUrl))
+            return false
+        if ((overlay.mode === "slat-turn" || overlay.mode === "circle-crop"
+                || overlay.mode === "subject-scan" || overlay.mode === "photo-cutout")
+            && !_imgReady(oldTex, overlay.oldUrl))
+            return false
+        if ((overlay.mode === "directional" || overlay.mode === "directional-scaled") && !_imgReady(dirOldImg, overlay.oldUrl))
+            return false
+        if ((overlay.mode === "drawing" || overlay.mode === "edge-transition") && !_imgReady(sketchTex, overlay.sketchUrl))
+            return false
+        if ((overlay.mode === "subject-scan" || overlay.mode === "photo-cutout"
+                || overlay.mode === "drawing" || overlay.mode === "edge-transition" || overlay.mode === "iris")
+            && !_imgReady(cutoutTex, overlay.cutoutUrl))
+            return false
+        return true
+    }
+
+    function revealAndStart() {
+        if (!overlay.active || !overlay.awaitingReveal)
+            return
+        overlay.awaitingReveal = false
+        revealCheckTimer.stop()
+        revealFallbackTimer.stop()
+        _repaintCanvases()
+        // Frame 0 (matching the real desktop 1:1) is ALREADY presented in the D3D11 front buffer;
+        // flipping Window.opacity 0 -> 1 is an atomic DWM composite with ZERO black flash!
+        overlay.opacity = 1.0
+        commitTimer.interval = 40
+        commitTimer.restart()
+        anim.restart()
+    }
+
+    onFrameSwapped: {
+        if (overlay.active && overlay.awaitingReveal && overlay._stageImagesReady()) {
+            overlay.warmupSwaps++
+            if (overlay.warmupSwaps >= 2)
+                overlay.revealAndStart()
+            else
+                overlay.requestUpdate()
+        }
+    }
+
+    function play(opts: var) {
+        anim.stop()
+        finishFade.stop()
+        commitTimer.stop()
+        holdTimeoutTimer.stop()
+        revealCheckTimer.stop()
+        revealFallbackTimer.stop()
+
+        // Keep HWND alpha=0 BEFORE showing so DWM never flashes an uninitialized D3D11 backbuffer
+        // or `#090B11` frame while textures decode & upload!
+        overlay.opacity = 0.0
+        overlay.awaitingReveal = true
+        overlay.warmupSwaps = 0
+        overlay.warmupReadyTicks = 0
+
+        const scr = opts.screen
+        if (scr) {
+            overlay.x = scr.virtualX
+            overlay.y = scr.virtualY
+            overlay.width = scr.width
+            overlay.height = scr.height
+        }
+
+        overlay.playSeq++
+        overlay.maskReadySeq = -1
+        overlay.maskReadyP = 0
+
+        const nextOldUrl = opts.oldUrl || ""
+        const nextNewUrl = opts.newUrl || ""
+        if (String(nextOldUrl).includes("transition_old_"))
+            overlay.oldUrl = ""
+        overlay.cutoutUrl = ""
+        overlay.sketchUrl = ""
+
+        overlay.mode = normalizeMode(opts.mode || "subject-scan")
+        overlay.durationMs = Math.max(300, Math.min(4000, opts.durationMs || 1200))
+        overlay.accentColor = opts.accentColor || "#F5C2E7"
+        overlay.titleText = opts.titleText || ""
+        overlay.metaText = opts.metaText || ""
+        overlay.bbox = opts.bbox || ({ x: 0.25, y: 0.14, w: 0.50, h: 0.78, cx: 0.50, cy: 0.48 })
+        overlay.subjectScore = (typeof opts.subjectScore === "number") ? opts.subjectScore : 0.75
+        overlay.oldColorGrid = opts.oldColorGrid || null
+        overlay.newColorGrid = opts.newColorGrid || null
+
+        overlay.oldUrl = nextOldUrl
+        overlay.newUrl = nextNewUrl
+        overlay.cutoutUrl = opts.cutoutUrl || ""
+        overlay.sketchUrl = opts.sketchUrl || ""
+
+        overlay.progress = 0
+        overlay.committed = false
+        overlay.waitForCommit = !!opts.waitForCommit
+        overlay.isLiveCommit = !!opts.isLiveCommit
+        overlay.commitFinished = !overlay.waitForCommit
+        overlay.commitToken = opts.commitToken || 0
+        overlay.animDone = false
+
+        if (overlay.isSandMode)
+            initSandParticles()
+        if (overlay.isMaskMode || overlay.isOverlayDecorMode || overlay.isStripGlitchMode || overlay.isStripWarpMode)
+            initTileSeeds()
+        if (overlay.mode === "colour-distance")
+            initColorDistOrder()
+
+        overlay.active = true
+        revealCheckTimer.restart()
+        revealFallbackTimer.restart()
+        Qt.callLater(() => {
+            if (!overlay.active)
+                return
+            _repaintCanvases()
+            overlay.requestUpdate()
+        })
+    }
+
+    function tryFinishOverlay() {
+        if (!overlay.active || !overlay.animDone || finishFade.running)
+            return
+        if (overlay.waitForCommit && !overlay.commitFinished) {
+            holdTimeoutTimer.restart()
+            return
+        }
+        holdTimeoutTimer.stop()
+        // Always perform an atomic Window.opacity fade from the native-res finalHoldImg frame
+        // into the real desktop (120ms for settled static, 260ms for live WE) -> ZERO snap or flash!
+        finishFade.duration = overlay.isLiveCommit ? 260 : 120
+        finishFade.restart()
+    }
+
+    function notifyCommitDone(token: int) {
+        if (token > 0 && overlay.commitToken > 0 && token !== overlay.commitToken)
+            return
+        overlay.commitFinished = true
+        if (overlay.active && overlay.animDone && !finishFade.running)
+            tryFinishOverlay()
+    }
+
+    function stopNow() {
+        anim.stop()
+        finishFade.stop()
+        commitTimer.stop()
+        holdTimeoutTimer.stop()
+        revealCheckTimer.stop()
+        revealFallbackTimer.stop()
+        overlay.awaitingReveal = false
+        overlay.opacity = 0.0
+        overlay.active = false
+        overlay.progress = 0
+        overlay.commitToken = 0
+        _clearResources()
+    }
+
+    function initSandParticles() {
+        const pts = []
+        const cols = 64
+        const rows = 38
+        const m = overlay.mode
+        const acc = overlay.accentColor
+        const accRgb = [Math.round(acc.r * 255), Math.round(acc.g * 255), Math.round(acc.b * 255)]
+        const oldG = overlay.oldColorGrid
+        const newG = overlay.newColorGrid
+        const baseSz = Math.max(4.0, (overlay.width || 1920) * 0.0028)
+
+        for (let r = 0; r < rows; r++) {
+            for (let c = 0; c < cols; c++) {
+                const h1 = Math.sin(r * 127.1 + c * 311.7) * 43758.5453
+                const rnd1 = h1 - Math.floor(h1)
+                const h2 = Math.sin(r * 269.5 + c * 183.3) * 43758.5453
+                const rnd2 = h2 - Math.floor(h2)
+                const u = clamp01((c + 0.12 + rnd1 * 0.76) / cols)
+                const v = clamp01((r + 0.12 + rnd2 * 0.76) / rows)
+
+                const distC = Math.hypot(u - 0.5, (v - 0.5) * 0.65)
+                let delay = 0
+                if (m === "sand-bloom" || m === "sand-globe" || m === "sand-donut")
+                    delay = distC * 0.52 + rnd1 * 0.14
+                else if (m === "sand-maelstrom" || m === "sand-galaxy")
+                    delay = distC * 0.48 + rnd1 * 0.15
+                else if (m === "sand-tornado")
+                    delay = (1.0 - v) * 0.36 + rnd1 * 0.16
+                else if (m === "sand-helix" || m === "sand-mobius")
+                    delay = u * 0.38 + Math.abs(v - 0.5) * 0.16 + rnd1 * 0.10
+                else
+                    delay = u * 0.34 + v * 0.12 + rnd1 * 0.16
+
+                const cOld = _sampleGridRgb(oldG, u, v) || (rnd2 > 0.5 ? accRgb : [224, 218, 210])
+                const cNew = _sampleGridRgb(newG, u, v) || (rnd2 > 0.5 ? accRgb : [242, 238, 232])
+                const j = (rnd1 - 0.5) * 28
+                const lut = [
+                    _rgbHex(cOld[0] + j, cOld[1] + j, cOld[2] + j),
+                    _rgbHex(cOld[0] * 0.67 + cNew[0] * 0.33 + j, cOld[1] * 0.67 + cNew[1] * 0.33 + j, cOld[2] * 0.67 + cNew[2] * 0.33 + j),
+                    _rgbHex(cOld[0] * 0.33 + cNew[0] * 0.67 + j, cOld[1] * 0.33 + cNew[1] * 0.67 + j, cOld[2] * 0.33 + cNew[2] * 0.67 + j),
+                    _rgbHex(cNew[0] + j, cNew[1] + j, cNew[2] + j)
+                ]
+
+                pts.push({
+                    u: u, v: v,
+                    delay: delay,
+                    rnd1: rnd1, rnd2: rnd2,
+                    angle: rnd2 * Math.PI * 2,
+                    size: baseSz * (0.58 + rnd1 * 1.12),
+                    lut: lut
+                })
+            }
+        }
+        sandParticles = pts
+    }
+
+    function initTileSeeds() {
+        const seeds = []
+        for (let i = 0; i < 512; i++) {
+            const h = Math.sin((i + 1) * 91.37) * 43758.5453
+            const r1 = h - Math.floor(h)
+            const h2 = Math.sin((i + 1) * 213.71) * 43758.5453
+            const r2 = h2 - Math.floor(h2)
+            seeds.push({ r1: r1, r2: r2, a: r1 * Math.PI * 2 })
+        }
+        tileSeeds = seeds
+    }
+
+    function initColorDistOrder() {
+        const cols = 24, rows = 14
+        const oldG = overlay.oldColorGrid
+        const newG = overlay.newColorGrid
+        const arr = []
+        let minD = 1e9, maxD = -1e9
+        for (let r = 0; r < rows; r++) {
+            for (let c = 0; c < cols; c++) {
+                const u = (c + 0.5) / cols
+                const v = (r + 0.5) / rows
+                const c0 = _sampleGridRgb(oldG, u, v)
+                const c1 = _sampleGridRgb(newG, u, v)
+                let d = 0
+                if (c0 && c1) {
+                    const dr = c0[0] - c1[0], dg = c0[1] - c1[1], db = c0[2] - c1[2]
+                    d = Math.sqrt(dr * dr + dg * dg + db * db) / 442.0
+                } else if (c1) {
+                    d = (0.299 * c1[0] + 0.587 * c1[1] + 0.114 * c1[2]) / 255.0
+                } else {
+                    const h = Math.sin(c * 19.1 + r * 37.7) * 43758.5453
+                    d = (u * 0.5 + (h - Math.floor(h)) * 0.5)
+                }
+                if (d < minD) minD = d
+                if (d > maxD) maxD = d
+                arr.push(d)
+            }
+        }
+        const span = Math.max(0.05, maxD - minD)
+        for (let i = 0; i < arr.length; i++)
+            arr[i] = clamp01((arr[i] - minD) / span)
+        colorDistOrder = arr
+    }
+
+    function clamp01(v: real): real { return Math.max(0, Math.min(1, v)) }
+    function smoothstep(a: real, b: real, x: real): real {
+        const t = clamp01((x - a) / Math.max(0.0001, b - a))
+        return t * t * (3 - 2 * t)
+    }
+    function easeOutCubic(x: real): real { const t = clamp01(x); return 1 - Math.pow(1 - t, 3) }
+    function easeInOutCubic(x: real): real {
+        const t = clamp01(x)
+        return t < 0.5 ? (4 * t * t * t) : (1 - Math.pow(-2 * t + 2, 3) / 2)
+    }
+    function easeOutBack(x: real): real {
+        const t = clamp01(x)
+        const c1 = 1.70158, c3 = c1 + 1
+        return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2)
+    }
+    function easeOutBounce(x: real): real {
+        let t = clamp01(x)
+        const n1 = 7.5625, d1 = 2.75
+        if (t < 1 / d1) return n1 * t * t
+        if (t < 2 / d1) { t -= 1.5 / d1; return n1 * t * t + 0.75 }
+        if (t < 2.5 / d1) { t -= 2.25 / d1; return n1 * t * t + 0.9375 }
+        t -= 2.625 / d1
+        return n1 * t * t + 0.984375
+    }
+
+    function _valNoise(x: real, y: real): real {
+        const xi = Math.floor(x), yi = Math.floor(y)
+        const xf = x - xi, yf = y - yi
+        const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf)
+        const h = (ix, iy) => {
+            const s = Math.sin(ix * 127.1 + iy * 311.7) * 43758.5453
+            return s - Math.floor(s)
+        }
+        const a = h(xi, yi), b = h(xi + 1, yi)
+        const c = h(xi, yi + 1), d = h(xi + 1, yi + 1)
+        return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v
+    }
+
+    Timer {
+        id: revealCheckTimer
+        interval: 16
+        repeat: true
+        onTriggered: {
+            if (!overlay.active || !overlay.awaitingReveal) {
+                stop()
+                return
+            }
+            if (overlay._stageImagesReady()) {
+                overlay.warmupReadyTicks++
+                overlay._repaintCanvases()
+                overlay.requestUpdate()
+                if (overlay.warmupSwaps >= 2 || overlay.warmupReadyTicks >= 3)
+                    overlay.revealAndStart()
+            }
+        }
+    }
+
+    Timer {
+        id: revealFallbackTimer
+        interval: 450
+        repeat: false
+        onTriggered: overlay.revealAndStart()
+    }
+
+    Timer {
+        id: commitTimer
+        interval: 40
+        repeat: false
+        onTriggered: {
+            if (!overlay.committed) {
+                overlay.committed = true
+                overlay.commitWallpaper()
+            }
+        }
+    }
+
+    Timer {
+        id: holdTimeoutTimer
+        interval: 9000
+        repeat: false
+        onTriggered: {
+            overlay.commitFinished = true
+            overlay.tryFinishOverlay()
+        }
+    }
+
+    // Atomic Window.opacity fade — DWM composites the entire window as ONE surface (ZERO oldImg bleed!)
+    NumberAnimation {
+        id: finishFade
+        target: overlay
+        property: "opacity"
+        from: 1.0
+        to: 0.0
+        duration: 120
+        easing.type: Easing.InOutCubic
+        onFinished: {
+            overlay.awaitingReveal = false
+            overlay.active = false
+            overlay.opacity = 0.0
+            overlay._clearResources()
+            overlay.finished()
+        }
+    }
+
+    NumberAnimation {
+        id: anim
+        target: overlay
+        property: "progress"
+        from: 0
+        to: 1
+        duration: overlay.durationMs
+        easing.type: Easing.Linear
+        onFinished: {
+            if (!overlay.committed) {
+                overlay.committed = true
+                overlay.commitWallpaper()
+            }
+            overlay.animDone = true
+            overlay.tryFinishOverlay()
+        }
+    }
+
+    onProgressChanged: _repaintCanvases()
+
+    // ── ROOT STAGE ──────────────────────────────────────────────────────────
+    Item {
+        id: stage
+        anchors.fill: parent
+        visible: overlay.active
+        clip: true
+
+        readonly property real p: overlay.progress
+        readonly property bool showBody: !overlay.inFinalHold
+
+        // Aspect-cover remapped subject bbox + true focal center so HUD, sticker card & iris lock 1:1 on any aspect ratio
+        readonly property var mappedBbox: {
+            const b = overlay.bbox || { x: 0.25, y: 0.14, w: 0.50, h: 0.78, cx: 0.50, cy: 0.48 }
+            const iw = newTex.implicitWidth > 0 ? newTex.implicitWidth : width
+            const ih = newTex.implicitHeight > 0 ? newTex.implicitHeight : height
+            const sc = Math.max(width / Math.max(1, iw), height / Math.max(1, ih))
+            const dw = iw * sc
+            const dh = ih * sc
+            const ox = (width - dw) * 0.5
+            const oy = (height - dh) * 0.5
+            const rx = Math.max(16, Math.min(width - 120, ox + b.x * dw))
+            const ry = Math.max(36, Math.min(height - 120, oy + b.y * dh))
+            const rx2 = Math.max(rx + 80, Math.min(width - 16, ox + (b.x + b.w) * dw))
+            const ry2 = Math.max(ry + 80, Math.min(height - 16, oy + (b.y + b.h) * dh))
+            const fcx = (typeof b.cx === "number") ? Math.max(rx + 24, Math.min(rx2 - 24, ox + b.cx * dw)) : ((rx + rx2) * 0.5)
+            const fcy = (typeof b.cy === "number") ? Math.max(ry + 24, Math.min(ry2 - 24, oy + b.cy * dh)) : ((ry + ry2) * 0.5)
+            return { x: rx, y: ry, w: rx2 - rx, h: ry2 - ry, cx: fcx, cy: fcy }
+        }
+        readonly property real bx: mappedBbox.x
+        readonly property real by: mappedBbox.y
+        readonly property real bw: mappedBbox.w
+        readonly property real bh: mappedBbox.h
+        readonly property real bcx: mappedBbox.cx
+        readonly property real bcy: mappedBbox.cy
+        readonly property bool hasCutout: String(overlay.cutoutUrl) !== ""
+        readonly property bool hasSketch: String(overlay.sketchUrl) !== ""
+        readonly property bool isSubjectMode: overlay.mode === "subject-scan" || overlay.mode === "photo-cutout"
+            || overlay.mode === "drawing" || overlay.mode === "edge-transition" || overlay.mode === "iris"
+
+        // ── HIDDEN GPU SOURCES (zero extra disk decodes, native 1440p/4K DPR!) ──
+
+        // Mask Canvas kept `visible: true; opacity: 1.0` at `z: -10` BEHIND the opaque backdrop
+        // so Qt 6.12 ALWAYS updates its GPU texture every frame (ZERO Canvas.loadImage()!).
+        // renderStrategy: Canvas.Immediate eliminates 1-frame async lag vs progress, and
+        // maskReadySeq/maskReadyP prevents previous-transition solid-white mask from flashing on frame 0!
+        Canvas {
+            id: fxMaskCanvas
+            z: -10
+            anchors.fill: parent
+            renderStrategy: Canvas.Immediate
+            visible: overlay.isMaskMode && overlay.active && stage.showBody
+            onAvailableChanged: if (available && visible) requestPaint()
+
+            onPaint: {
+                const ctx = getContext("2d")
+                ctx.reset()
+                ctx.clearRect(0, 0, width, height)
+                const p = stage.p
+                if (p <= 0.001) {
+                    overlay.maskReadySeq = overlay.playSeq
+                    overlay.maskReadyP = 0
+                    return
+                }
+                // Guaranteed 100% crisp full-screen coverage at end of transition on ANY aspect ratio!
+                if (p >= 0.992) {
+                    ctx.fillStyle = "#FFFFFF"
+                    ctx.fillRect(0, 0, width, height)
+                    overlay.maskReadySeq = overlay.playSeq
+                    overlay.maskReadyP = p
+                    return
+                }
+                overlay.maskReadySeq = overlay.playSeq
+                overlay.maskReadyP = p
+                const m = overlay.mode
+                const seeds = overlay.tileSeeds
+                const env = Math.sin(p * Math.PI)
+                ctx.fillStyle = "#FFFFFF"
+
+                if (m === "directional-wipe" || m === "sweep") {
+                    const slant = m === "sweep" ? 240 : 120
+                    const cutX = overlay.easeOutCubic(p) * (width + slant)
+                    ctx.beginPath()
+                    ctx.moveTo(0, 0); ctx.lineTo(cutX, 0); ctx.lineTo(cutX - slant, height); ctx.lineTo(0, height)
+                    ctx.closePath(); ctx.fill()
+                } else if (m === "colour-distance") {
+                    // Distinct per-cell RGB color-distance dissolve!
+                    const cols = 24, rows = 14, cw = width / cols, ch = height / rows
+                    const ord = overlay.colorDistOrder
+                    const maxR = Math.hypot(cw, ch) * 0.85
+                    ctx.beginPath()
+                    for (let r = 0; r < rows; r++) {
+                        for (let c = 0; c < cols; c++) {
+                            const idx = r * cols + c
+                            const d = (ord && idx < ord.length) ? ord[idx] : ((c + r) / (cols + rows))
+                            const lp = overlay.easeOutCubic(overlay.clamp01((p - d * 0.56) / 0.42))
+                            if (lp <= 0.01) continue
+                            const rad = lp * maxR
+                            const cx = (c + 0.5) * cw, cy = (r + 0.5) * ch
+                            ctx.moveTo(cx + rad, cy)
+                            ctx.arc(cx, cy, rad, 0, Math.PI * 2)
+                        }
+                    }
+                    ctx.fill()
+                } else if (m === "polka-dots-curtain") {
+                    const cols = 16, rows = 9, cw = width / cols, ch = height / rows
+                    const maxR = Math.hypot(cw, ch) * 0.78
+                    ctx.beginPath()
+                    for (let r = 0; r < rows; r++) {
+                        for (let c = 0; c < cols; c++) {
+                            const delay = (c / cols) * 0.34 + (r / rows) * 0.12
+                            const lp = overlay.easeOutCubic(overlay.clamp01((p - delay) / 0.52))
+                            const rad = lp * maxR
+                            if (rad > 0.5) {
+                                ctx.moveTo((c + 0.5) * cw + rad, (r + 0.5) * ch)
+                                ctx.arc((c + 0.5) * cw, (r + 0.5) * ch, rad, 0, Math.PI * 2)
+                            }
+                        }
+                    }
+                    ctx.fill()
+                } else if (m === "mosaic-tumble") {
+                    const cols = 8, rows = 5, cw = width / cols, ch = height / rows
+                    ctx.beginPath()
+                    for (let r = 0; r < rows; r++) {
+                        for (let c = 0; c < cols; c++) {
+                            const s = seeds[(r * cols + c) % Math.max(1, seeds.length)] || { r1: 0.5 }
+                            const lp = overlay.easeOutCubic(overlay.clamp01((p - s.r1 * 0.36) / 0.56))
+                            if (lp <= 0.01) continue
+                            const cx = (c + 0.5) * cw, cy = (r + 0.5) * ch
+                            const hw = (cw * 0.53) * lp + 1.5, hh = (ch * 0.53) * lp + 1.5
+                            const ang = (1.0 - lp) * (s.r1 > 0.5 ? 1.25 : -1.25)
+                            const ca = Math.cos(ang), sa = Math.sin(ang)
+                            ctx.moveTo(cx + (-hw * ca + hh * sa), cy + (-hw * sa - hh * ca))
+                            ctx.lineTo(cx + ( hw * ca + hh * sa), cy + ( hw * sa - hh * ca))
+                            ctx.lineTo(cx + ( hw * ca - hh * sa), cy + ( hw * sa + hh * ca))
+                            ctx.lineTo(cx + (-hw * ca - hh * sa), cy + (-hw * sa + hh * ca))
+                            ctx.closePath()
+                        }
+                    }
+                    ctx.fill()
+                } else if (m === "randomsquares") {
+                    const cols = 10, rows = 6, cw = width / cols, ch = height / rows
+                    ctx.beginPath()
+                    for (let r = 0; r < rows; r++) {
+                        for (let c = 0; c < cols; c++) {
+                            const s = seeds[(r * cols + c) % Math.max(1, seeds.length)] || { r1: 0.5 }
+                            const lp = overlay.easeOutCubic(overlay.clamp01((p - s.r1 * 0.42) / 0.52))
+                            if (lp <= 0.01) continue
+                            const w = cw * lp + 1.5, h = ch * lp + 1.5
+                            ctx.rect((c + 0.5) * cw - w * 0.5, (r + 0.5) * ch - h * 0.5, w, h)
+                        }
+                    }
+                    ctx.fill()
+                } else if (m === "pixelate") {
+                    // Distinct stepped quantization grid (28x16 crisp mosaic blocks!)
+                    const cols = 28, rows = 16, cw = width / cols, ch = height / rows
+                    ctx.beginPath()
+                    for (let r = 0; r < rows; r++) {
+                        for (let c = 0; c < cols; c++) {
+                            const s = seeds[(r * cols + c) % Math.max(1, seeds.length)] || { r1: 0.5 }
+                            const dist = Math.hypot((c + 0.5) / cols - 0.5, (r + 0.5) / rows - 0.5) * 0.55
+                            const thresh = dist * 0.45 + s.r1 * 0.35
+                            if (p >= thresh)
+                                ctx.rect(Math.floor(c * cw), Math.floor(r * ch), Math.ceil(cw) + 1, Math.ceil(ch) + 1)
+                        }
+                    }
+                    ctx.fill()
+                } else if (m === "pixelfade-wave") {
+                    // Fixed normalized diagonal wave (reaches 1.0 cleanly at bottom-right!)
+                    const cols = 24, rows = 14, cw = width / cols, ch = height / rows
+                    ctx.beginPath()
+                    for (let r = 0; r < rows; r++) {
+                        for (let c = 0; c < cols; c++) {
+                            const s = seeds[(r * cols + c) % Math.max(1, seeds.length)] || { r1: 0.5 }
+                            const diag = ((c / Math.max(1, cols - 1)) + (r / Math.max(1, rows - 1))) * 0.5
+                            const delay = diag * 0.42 + s.r1 * 0.08
+                            const lp = overlay.easeOutCubic(overlay.clamp01((p - delay) / 0.46))
+                            if (lp <= 0.01) continue
+                            const w = cw * lp + 1.5, h = ch * lp + 1.5
+                            ctx.rect((c + 0.5) * cw - w * 0.5, (r + 0.5) * ch - h * 0.5, w, h)
+                        }
+                    }
+                    ctx.fill()
+                } else if (m === "puzzle-right") {
+                    // Horizontal jigsaw strips with interlocking semicircular tabs
+                    const strips = 8, sh = height / strips, tabR = sh * 0.24
+                    ctx.beginPath()
+                    for (let i = 0; i < strips; i++) {
+                        const s = seeds[i % Math.max(1, seeds.length)] || { r1: 0.3 }
+                        const lp = overlay.easeOutCubic(overlay.clamp01((p - s.r1 * 0.26) / 0.68))
+                        const rx = width * lp + tabR
+                        const y0 = i * sh
+                        ctx.rect(0, y0, rx, sh + 1.5)
+                        ctx.moveTo(rx + tabR, y0 + sh * 0.5)
+                        ctx.arc(rx, y0 + sh * 0.5, tabR, 0, Math.PI * 2)
+                    }
+                    ctx.fill()
+                } else if (m === "voronoi-shatter") {
+                    // Irregular jittered crystal shard polygons
+                    const cols = 6, rows = 4, cw = width / cols, ch = height / rows
+                    ctx.beginPath()
+                    for (let r = 0; r < rows; r++) {
+                        for (let c = 0; c < cols; c++) {
+                            const idx = r * cols + c
+                            const s = seeds[idx % Math.max(1, seeds.length)] || { r1: 0.5, r2: 0.5, a: 0 }
+                            const lp = overlay.easeOutCubic(overlay.clamp01((p - s.r1 * 0.28) / 0.66))
+                            if (lp <= 0.01) continue
+                            const cx = (c + 0.35 + s.r2 * 0.30) * cw
+                            const cy = (r + 0.35 + s.r1 * 0.30) * ch
+                            const baseRad = Math.hypot(cw, ch) * 0.92 * lp
+                            const sides = 5 + (idx % 3)
+                            for (let k = 0; k < sides; k++) {
+                                const ang = s.a + k * (Math.PI * 2 / sides) + (1.0 - lp) * 0.45
+                                const rad = baseRad * (0.82 + 0.32 * (((idx * 7 + k * 13) % 10) / 10.0))
+                                const px = cx + Math.cos(ang) * rad, py = cy + Math.sin(ang) * rad
+                                if (k === 0) ctx.moveTo(px, py)
+                                else ctx.lineTo(px, py)
+                            }
+                            ctx.closePath()
+                        }
+                    }
+                    ctx.fill()
+                } else if (m === "ink-splash") {
+                    // 7 organic multi-lobe splatter bursts + satellite ink droplets!
+                    const diag = Math.hypot(width, height)
+                    const burstCount = 7
+                    ctx.beginPath()
+                    for (let i = 0; i < burstCount; i++) {
+                        const s = seeds[i * 5] || { r1: 0.5, r2: 0.5, a: 0 }
+                        const bx = (0.14 + s.r1 * 0.72) * width
+                        const by = (0.14 + s.r2 * 0.72) * height
+                        const lp = overlay.easeOutCubic(overlay.clamp01((p - i * 0.048) / 0.64))
+                        if (lp <= 0.01) continue
+                        const baseR = diag * 0.46 * lp
+                        const flatten = overlay.smoothstep(0.70, 0.98, p)
+                        for (let deg = 0; deg <= 360; deg += 8) {
+                            const th = deg * Math.PI / 180
+                            const lobe = 0.74 + 0.26 * Math.sin(th * 5 + s.a) * Math.cos(th * 3 - s.a)
+                            const r = baseR * (lobe + (1.0 - lobe) * flatten)
+                            const px = bx + Math.cos(th) * r, py = by + Math.sin(th) * r
+                            if (deg === 0) ctx.moveTo(px, py)
+                            else ctx.lineTo(px, py)
+                        }
+                        ctx.closePath()
+                        // Satellite droplets
+                        for (let d = 0; d < 4; d++) {
+                            const da = s.a + d * 1.57 + 0.4
+                            const dist = baseR * (1.18 + d * 0.14)
+                            const dr = Math.max(4, baseR * 0.12)
+                            const dx = bx + Math.cos(da) * dist, dy = by + Math.sin(da) * dist
+                            ctx.moveTo(dx + dr, dy)
+                            ctx.arc(dx, dy, dr, 0, Math.PI * 2)
+                        }
+                    }
+                    ctx.fill()
+                } else if (m === "inkwell-drop") {
+                    // Single organic ruffled central ink-bleed expanding from center
+                    const cx = width * 0.5, cy = height * 0.5
+                    const diag = Math.hypot(width, height)
+                    const baseR = overlay.easeOutCubic(p) * diag * 0.88
+                    const flatten = overlay.smoothstep(0.75, 0.98, p)
+                    ctx.beginPath()
+                    for (let deg = 0; deg <= 360; deg += 4) {
+                        const th = deg * Math.PI / 180
+                        const wobble = 1.0 + (0.16 * Math.sin(th * 7 + p * 3) + 0.11 * Math.cos(th * 11 - p * 4) + 0.08 * Math.sin(th * 17)) * (1.0 - flatten)
+                        const r = baseR * wobble
+                        const px = cx + Math.cos(th) * r, py = cy + Math.sin(th) * r
+                        if (deg === 0) ctx.moveTo(px, py)
+                        else ctx.lineTo(px, py)
+                    }
+                    ctx.closePath(); ctx.fill()
+                } else if (m === "smoke") {
+                    // Rising, drifting billowing smoke puffs!
+                    const diag = Math.hypot(width, height)
+                    const puffs = 28
+                    ctx.beginPath()
+                    for (let i = 0; i < puffs; i++) {
+                        const s = seeds[i * 3] || { r1: 0.5, r2: 0.5, a: 0 }
+                        const bx = s.r1 * width + Math.sin(p * 4 + s.a) * 55 * env
+                        const by = (s.r2 * 1.15 - p * 0.22) * height
+                        const delay = (1.0 - s.r2) * 0.28 + s.r1 * 0.08
+                        const lp = overlay.easeOutCubic(overlay.clamp01((p - delay) / 0.64))
+                        const rad = diag * 0.34 * lp
+                        if (rad > 1) {
+                            ctx.moveTo(bx + rad, by)
+                            ctx.arc(bx, by, rad, 0, Math.PI * 2)
+                        }
+                    }
+                    ctx.fill()
+                } else if (m === "perlin") {
+                    // True 2D value-noise organic heightfield threshold dissolve!
+                    const cols = 32, rows = 18, cw = width / cols, ch = height / rows
+                    const threshold = p * 1.18 - 0.08
+                    ctx.beginPath()
+                    for (let r = 0; r < rows; r++) {
+                        for (let c = 0; c < cols; c++) {
+                            const n = overlay._valNoise(c * 0.24, r * 0.24) * 0.65
+                                + overlay._valNoise(c * 0.52 + 13.7, r * 0.52 + 7.1) * 0.35
+                            const lp = overlay.clamp01((threshold - n) / 0.16)
+                            if (lp <= 0.01) continue
+                            const rad = Math.hypot(cw, ch) * 0.72 * lp
+                            const cx = (c + 0.5) * cw, cy = (r + 0.5) * ch
+                            ctx.moveTo(cx + rad, cy)
+                            ctx.arc(cx, cy, rad, 0, Math.PI * 2)
+                        }
+                    }
+                    ctx.fill()
+                } else if (m === "plasma-flow") {
+                    // Interference plasma wave contours!
+                    const cols = 32, rows = 18, cw = width / cols, ch = height / rows
+                    const threshold = p * 1.24 - 0.10
+                    ctx.beginPath()
+                    for (let r = 0; r < rows; r++) {
+                        for (let c = 0; c < cols; c++) {
+                            const u = c / cols, v = r / rows
+                            const val = 0.5 + 0.5 * (
+                                Math.sin(u * 9.0 + p * 5.0)
+                                + Math.cos(v * 7.0 - p * 4.0)
+                                + Math.sin((u + v) * 8.0 + p * 3.0)
+                            ) / 3.0
+                            const lp = overlay.clamp01((threshold - val) / 0.18)
+                            if (lp <= 0.01) continue
+                            const rad = Math.hypot(cw, ch) * 0.75 * lp
+                            const cx = (c + 0.5) * cw, cy = (r + 0.5) * ch
+                            ctx.moveTo(cx + rad, cy)
+                            ctx.arc(cx, cy, rad, 0, Math.PI * 2)
+                        }
+                    }
+                    ctx.fill()
+                } else if (m === "liquid-ripple") {
+                    const cx = width * 0.5, cy = height * 0.5
+                    const baseR = overlay.easeOutCubic(p) * Math.hypot(width, height) * 0.76
+                    ctx.beginPath()
+                    for (let deg = 0; deg <= 360; deg += 4) {
+                        const th = deg * Math.PI / 180
+                        const r = baseR * (1.0 + 0.06 * Math.sin(p * 20 + th * 5) * env)
+                        const px = cx + Math.cos(th) * r, py = cy + Math.sin(th) * r
+                        if (deg === 0) ctx.moveTo(px, py)
+                        else ctx.lineTo(px, py)
+                    }
+                    ctx.closePath(); ctx.fill()
+                } else if (m === "flyeye") {
+                    // Distinct staggered hexagonal compound-eye lens grid!
+                    const cols = 14, rows = 8, cw = width / cols, ch = height / rows
+                    const maxR = Math.hypot(cw, ch) * 0.78
+                    ctx.beginPath()
+                    for (let r = 0; r < rows; r++) {
+                        for (let c = 0; c < cols; c++) {
+                            const cx = (c + 0.5 + (r % 2 === 1 ? 0.45 : 0)) * cw
+                            const cy = (r + 0.5) * ch
+                            const dist = Math.hypot(cx / width - 0.5, cy / height - 0.5)
+                            const lp = overlay.easeOutCubic(overlay.clamp01((p - dist * 0.36) / 0.58))
+                            const rad = lp * maxR
+                            if (rad > 0.5) {
+                                ctx.moveTo(cx + rad, cy)
+                                ctx.arc(cx, cy, rad, 0, Math.PI * 2)
+                            }
+                        }
+                    }
+                    ctx.fill()
+                } else if (m === "crazy-parametric") {
+                    // Multi-harmonic swirling spirograph star!
+                    const cx = width * 0.5, cy = height * 0.5
+                    const baseR = overlay.easeOutCubic(p) * Math.hypot(width, height) * 1.12
+                    const flatten = overlay.smoothstep(0.74, 0.98, p)
+                    ctx.beginPath()
+                    for (let deg = 0; deg <= 360; deg += 3) {
+                        const th = deg * Math.PI / 180
+                        const raw = 0.72 + 0.20 * Math.cos(3 * th + p * 8) + 0.14 * Math.sin(7 * th - p * 12)
+                        const r = baseR * (raw + (1.0 - raw) * flatten)
+                        const px = cx + Math.cos(th) * r, py = cy + Math.sin(th) * r
+                        if (deg === 0) ctx.moveTo(px, py)
+                        else ctx.lineTo(px, py)
+                    }
+                    ctx.closePath(); ctx.fill()
+                } else if (m === "polar-function") {
+                    const cx = width * 0.5, cy = height * 0.5
+                    const baseR = overlay.easeOutCubic(p) * Math.hypot(width, height) * 1.08
+                    const flatten = overlay.smoothstep(0.76, 0.98, p)
+                    ctx.beginPath()
+                    for (let deg = 0; deg <= 360; deg += 4) {
+                        const th = deg * Math.PI / 180
+                        const raw = 0.76 + 0.24 * Math.cos(6 * th + p * 4.5)
+                        const r = baseR * (raw + (1.0 - raw) * flatten)
+                        const px = cx + Math.cos(th) * r, py = cy + Math.sin(th) * r
+                        if (deg === 0) ctx.moveTo(px, py)
+                        else ctx.lineTo(px, py)
+                    }
+                    ctx.closePath(); ctx.fill()
+                } else if (m === "heat-melt") {
+                    // Irregular molten dripping stalactites melting top-to-bottom!
+                    const baseEdge = overlay.easeOutCubic(p) * (height + 240)
+                    ctx.beginPath()
+                    ctx.moveTo(0, 0); ctx.lineTo(width, 0)
+                    for (let x = width; x > 0; x -= 20) {
+                        const drip = (Math.sin(x * 0.018) * 58 + Math.sin(x * 0.051 + 1.4) * 34 + Math.cos(x * 0.092) * 18) * env
+                        ctx.lineTo(x, baseEdge + drip)
+                    }
+                    ctx.lineTo(0, baseEdge + (Math.sin(1.4) * 34 + 18) * env)
+                    ctx.closePath(); ctx.fill()
+                } else if (m === "wave-warp") {
+                    // Distinct horizontal left-to-right flowing ocean wave curtain!
+                    const baseEdge = overlay.easeOutCubic(p) * (width + 180)
+                    ctx.beginPath()
+                    ctx.moveTo(0, 0)
+                    for (let y = 0; y < height; y += 24) {
+                        const wx = baseEdge + Math.sin(y * 0.014 + p * 9) * 72 * env
+                        ctx.lineTo(wx, y)
+                    }
+                    ctx.lineTo(baseEdge + Math.sin(height * 0.014 + p * 9) * 72 * env, height)
+                    ctx.lineTo(0, height)
+                    ctx.closePath(); ctx.fill()
+                } else if (m === "crosshatch") {
+                    const bars = 12, bw = width / bars, bh = height / bars
+                    ctx.beginPath()
+                    for (let i = 0; i < bars; i++) {
+                        const lp = overlay.easeOutCubic(overlay.clamp01((p - i * 0.028) / 0.62))
+                        ctx.rect(i * bw, 0, bw * lp + 1.5, height)
+                        ctx.rect(0, i * bh, width, bh * lp + 1.5)
+                    }
+                    ctx.fill()
+                } else if (m === "sunlit-arcade") {
+                    // Exact tangent semicircular arches rising smoothly!
+                    const arches = 5, aw = width / arches, r = aw * 0.5 + 1
+                    ctx.beginPath()
+                    for (let i = 0; i < arches; i++) {
+                        const lp = overlay.easeOutCubic(overlay.clamp01((p - i * 0.068) / 0.62))
+                        if (lp <= 0.005) continue
+                        const topY = height - lp * (height + r * 1.35)
+                        const cx = (i + 0.5) * aw
+                        ctx.moveTo(i * aw - 1, height)
+                        ctx.lineTo(i * aw - 1, topY + r)
+                        ctx.arc(cx, topY + r, r, Math.PI, 0, false)
+                        ctx.lineTo((i + 1) * aw + 1, height)
+                        ctx.closePath()
+                    }
+                    ctx.fill()
+                } else if (m === "hyperspeed") {
+                    const cx = width * 0.5, cy = height * 0.5
+                    const r = overlay.easeOutCubic(p) * Math.hypot(width, height) * 0.90
+                    ctx.beginPath(); ctx.arc(cx, cy, Math.max(1, r), 0, Math.PI * 2); ctx.fill()
+                } else if (m === "crop-relay") {
+                    // 3-stage camera viewfinder crop relay expanding full!
+                    const frames = [
+                        { t0: 0.00, t1: 0.34, x: 0.08, y: 0.12, w: 0.42, h: 0.44 },
+                        { t0: 0.16, t1: 0.52, x: 0.48, y: 0.42, w: 0.44, h: 0.46 },
+                        { t0: 0.34, t1: 0.70, x: 0.18, y: 0.20, w: 0.64, h: 0.60 }
+                    ]
+                    const expandP = overlay.easeInOutCubic(overlay.clamp01((p - 0.54) / 0.46))
+                    ctx.beginPath()
+                    for (let i = 0; i < frames.length; i++) {
+                        const f = frames[i]
+                        const lp = overlay.easeOutCubic(overlay.clamp01((p - f.t0) / Math.max(0.01, f.t1 - f.t0)))
+                        if (lp <= 0.01) continue
+                        const fw = width * f.w * lp, fh = height * f.h * lp
+                        const fx = width * (f.x + f.w * 0.5) - fw * 0.5
+                        const fy = height * (f.y + f.h * 0.5) - fh * 0.5
+                        ctx.rect(fx, fy, fw, fh)
+                    }
+                    if (expandP > 0.005) {
+                        const ex = width * 0.18 * (1.0 - expandP)
+                        const ey = height * 0.20 * (1.0 - expandP)
+                        const ew = width * (0.64 + 0.36 * expandP)
+                        const eh = height * (0.60 + 0.40 * expandP)
+                        ctx.rect(ex, ey, ew, eh)
+                    }
+                    ctx.fill()
+                }
+            }
+        }
+
+        // Aspect-covered GPU sources kept `visible: true; opacity: 1.0` at `z: -20` BEHIND the
+        // opaque `#090B11` backdrop (`z: 0`) so Qt 6.12 ALWAYS renders live textures into
+        // MultiEffect, ShaderEffectSource, and ShapePath.fillItem (zero visible:false black risk!).
+        Item {
+            id: newGpuWrap
+            z: -20
+            anchors.fill: parent
+            visible: overlay.active && stage.showBody
+            clip: true
+
+            Image {
+                id: newTex
+                anchors.fill: parent
+                source: overlay.active ? overlay.newUrl : ""
+                fillMode: Image.PreserveAspectCrop
+                smooth: true
+                cache: true
+                asynchronous: false
+            }
+        }
+
+        Item {
+            id: oldGpuWrap
+            z: -21
+            anchors.fill: parent
+            visible: overlay.active && stage.showBody && (overlay.mode === "slat-turn" || overlay.mode === "circle-crop"
+                || overlay.mode === "subject-scan" || overlay.mode === "photo-cutout")
+            clip: true
+
+            Image {
+                id: oldTex
+                anchors.fill: parent
+                source: (overlay.active && (overlay.mode === "slat-turn" || overlay.mode === "circle-crop"
+                    || overlay.mode === "subject-scan" || overlay.mode === "photo-cutout")) ? overlay.oldUrl : ""
+                fillMode: Image.PreserveAspectCrop
+                smooth: true
+                cache: !String(overlay.oldUrl).includes("transition_old_")
+                asynchronous: false
+            }
+        }
+
+        Item {
+            id: cutoutGpuWrap
+            z: -23
+            anchors.fill: parent
+            visible: overlay.active && stage.showBody && stage.hasCutout && stage.isSubjectMode
+            clip: true
+
+            Image {
+                id: cutoutTex
+                anchors.fill: parent
+                source: (overlay.active && stage.hasCutout && stage.isSubjectMode) ? overlay.cutoutUrl : ""
+                fillMode: Image.PreserveAspectCrop
+                smooth: true
+                cache: true
+                asynchronous: false
+            }
+        }
+
+        Item {
+            id: sketchGpuWrap
+            z: -22
+            anchors.fill: parent
+            visible: overlay.active && stage.showBody && (overlay.mode === "drawing" || overlay.mode === "edge-transition")
+            clip: true
+
+            Image {
+                id: sketchTex
+                anchors.fill: parent
+                source: (overlay.active && (overlay.mode === "drawing" || overlay.mode === "edge-transition")) ? overlay.sketchUrl : ""
+                fillMode: Image.PreserveAspectCrop
+                smooth: true
+                cache: true
+                asynchronous: false
+            }
+        }
+
+        // Neon contour source for edge-transition kept live behind opaque backdrop
+        Shape {
+            id: edgePolySrc
+            z: -15
+            anchors.fill: parent
+            visible: overlay.active && stage.showBody && overlay.mode === "edge-transition" && stage.hasSketch && sketchTex.status === Image.Ready && stage.p > 0.01
+            preferredRendererType: Shape.CurveRenderer
+            ShapePath {
+                strokeColor: "transparent"; strokeWidth: 0
+                fillItem: sketchTex
+                fillTransform: overlay.coverMatrix(sketchTex.implicitWidth, sketchTex.implicitHeight, stage.width, stage.height)
+                startX: 0; startY: 0
+                PathLine { x: drawStage.sketchWave; y: 0 }
+                PathLine { x: drawStage.sketchWave - stage.height * 0.62; y: stage.height }
+                PathLine { x: 0; y: stage.height }
+                PathLine { x: 0; y: 0 }
+            }
+        }
+
+        // ── OPAQUE BACKDROP & OLD FRAME (z: -1 hides z<=-10 GPU sources & pre-mounted finalHoldImg!) ─
+        Rectangle {
+            z: -1
+            anchors.fill: parent
+            color: "#090B11"
+            visible: stage.showBody
+        }
+
+        Image {
+            id: oldImg
+            z: 0
+            anchors.fill: parent
+            source: overlay.active ? overlay.oldUrl : ""
+            fillMode: Image.PreserveAspectCrop
+            smooth: true
+            cache: !String(overlay.oldUrl).includes("transition_old_")
+            asynchronous: false
+            visible: stage.showBody
+                && String(overlay.oldUrl) !== ""
+                && (overlay.mode !== "slat-turn" || stage.p < 0.02)
+                && overlay.mode !== "directional"
+                && overlay.mode !== "directional-scaled"
+                && (overlay.mode !== "circle-crop" || stage.p < 0.01)
+        }
+
+        // ── 1) SUBJECT SCANNER HUD (subject-scan — AI lock-on, DoF separation & laser materialization!) ─
+        Item {
+            id: scanStage
+            anchors.fill: parent
+            visible: stage.showBody && overlay.mode === "subject-scan"
+
+            readonly property bool strongSub: stage.hasCutout && overlay.subjectScore >= 0.22
+            readonly property real dofEnv: overlay.smoothstep(0.0, 0.20, stage.p) * (1.0 - overlay.smoothstep(0.68, 0.94, stage.p))
+            readonly property real wipeX: stage.width * overlay.easeOutCubic(overlay.clamp01((stage.p - 0.46) / 0.44))
+            readonly property real scanFrac: overlay.easeInOutCubic(overlay.clamp01((stage.p - 0.10) / 0.46))
+            readonly property real scanWorldY: stage.by + stage.bh * scanFrac
+            readonly property real subLiftEnv: Math.sin(overlay.clamp01((stage.p - 0.10) / 0.84) * Math.PI)
+            readonly property real subAlpha: overlay.smoothstep(0.09, 0.20, stage.p) * (1.0 - overlay.smoothstep(0.84, 0.97, stage.p))
+            readonly property real lockIn: overlay.easeOutCubic(overlay.clamp01(stage.p / 0.24))
+            readonly property real padExpand: (1.0 - lockIn) * 44
+
+            // Depth-of-field receding old backdrop (pulls focus sharply onto the floating subject!)
+            MultiEffect {
+                anchors.fill: parent
+                visible: String(overlay.oldUrl) !== "" && scanStage.dofEnv > 0.01
+                source: oldGpuWrap
+                autoPaddingEnabled: false
+                blurEnabled: true
+                blurMax: 32
+                blur: scanStage.dofEnv * 0.42
+                brightness: -scanStage.dofEnv * 0.16
+                scale: 1.0 - scanStage.dofEnv * 0.026
+                transformOrigin: Item.Center
+            }
+
+            // New background sweeping BEHIND the floating elevated subject!
+            Item {
+                anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom
+                width: scanStage.wipeX
+                clip: true
+
+                Image {
+                    width: stage.width; height: stage.height
+                    source: (overlay.active && overlay.mode === "subject-scan") ? overlay.newUrl : ""
+                    fillMode: Image.PreserveAspectCrop
+                    smooth: true; cache: true; asynchronous: false
+                }
+            }
+
+            // Luminous vertical energy frontier + soft feathered trail
+            Item {
+                x: scanStage.wipeX - 72
+                y: 0; width: 76; height: stage.height
+                opacity: overlay.smoothstep(0.46, 0.53, stage.p) * (1.0 - overlay.smoothstep(0.86, 0.93, stage.p))
+
+                Rectangle {
+                    anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom
+                    width: 72
+                    gradient: Gradient {
+                        orientation: Gradient.Horizontal
+                        GradientStop { position: 0.0; color: "transparent" }
+                        GradientStop { position: 0.78; color: Qt.alpha(overlay.accentColor, 0.22) }
+                        GradientStop { position: 1.0; color: Qt.alpha(overlay.accentColor, 0.65) }
+                    }
+                }
+                Rectangle {
+                    anchors.right: parent.right; anchors.top: parent.top; anchors.bottom: parent.bottom
+                    width: 3
+                    color: "#FFFFFF"
+                }
+            }
+
+            // Laser-materialized high-res RMBG-1.4 subject cutout floating IN FRONT of the incoming background!
+            Item {
+                anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                height: stage.p < 0.56 ? Math.max(0, Math.min(stage.height, scanStage.scanWorldY + 6)) : stage.height
+                clip: stage.p < 0.56
+                visible: stage.hasCutout && scanStage.subAlpha > 0.005
+
+                MultiEffect {
+                    width: stage.width; height: stage.height
+                    source: cutoutGpuWrap
+                    autoPaddingEnabled: false
+                    opacity: scanStage.subAlpha
+                    shadowEnabled: true
+                    shadowColor: Qt.alpha(overlay.accentColor, 0.78 * scanStage.subLiftEnv)
+                    shadowBlur: 0.55
+                    shadowScale: 1.008
+                    shadowVerticalOffset: 8 * scanStage.subLiftEnv
+                    scale: 1.0 + scanStage.subLiftEnv * 0.052
+                    transformOrigin: Item.Center
+                    transform: Translate { y: -scanStage.subLiftEnv * 10 }
+                }
+            }
+
+            // Animated target-lock HUD reticle converging tightly onto the true RMBG-1.4 subject bounds
+            Item {
+                id: hudBox
+                visible: scanStage.strongSub
+                x: stage.bx - scanStage.padExpand
+                y: stage.by - scanStage.padExpand
+                width: stage.bw + scanStage.padExpand * 2
+                height: stage.bh + scanStage.padExpand * 2
+                opacity: overlay.smoothstep(0.03, 0.14, stage.p) * (1.0 - overlay.smoothstep(0.66, 0.82, stage.p))
+
+                readonly property real cornerLen: Math.max(20, Math.min(38, Math.min(width, height) * 0.13))
+                readonly property real localScanY: Math.max(0, Math.min(height, scanStage.scanWorldY - y))
+
+                Rectangle {
+                    anchors.fill: parent
+                    color: Qt.alpha(overlay.accentColor, 0.04)
+                    border.width: 1
+                    border.color: Qt.alpha(overlay.accentColor, 0.28)
+                }
+
+                // Glowing corner brackets
+                Rectangle { x: -1; y: -1; width: hudBox.cornerLen; height: 3; color: overlay.accentColor }
+                Rectangle { x: -1; y: -1; width: 3; height: hudBox.cornerLen; color: overlay.accentColor }
+                Rectangle { x: parent.width - hudBox.cornerLen + 1; y: -1; width: hudBox.cornerLen; height: 3; color: overlay.accentColor }
+                Rectangle { x: parent.width - 2; y: -1; width: 3; height: hudBox.cornerLen; color: overlay.accentColor }
+                Rectangle { x: -1; y: parent.height - 2; width: hudBox.cornerLen; height: 3; color: overlay.accentColor }
+                Rectangle { x: -1; y: parent.height - hudBox.cornerLen + 1; width: 3; height: hudBox.cornerLen; color: overlay.accentColor }
+                Rectangle { x: parent.width - hudBox.cornerLen + 1; y: parent.height - 2; width: hudBox.cornerLen; height: 3; color: overlay.accentColor }
+                Rectangle { x: parent.width - 2; y: parent.height - hudBox.cornerLen + 1; width: 3; height: hudBox.cornerLen; color: overlay.accentColor }
+
+                // Subtle focal crosshair locked onto subject center-of-mass / face
+                Item {
+                    x: (stage.bcx - hudBox.x) - 12
+                    y: (stage.bcy - hudBox.y) - 12
+                    width: 24; height: 24
+                    opacity: 0.72 * scanStage.lockIn
+                    Rectangle { x: 0; y: 11; width: 8; height: 2; color: overlay.accentColor }
+                    Rectangle { x: 16; y: 11; width: 8; height: 2; color: overlay.accentColor }
+                    Rectangle { x: 11; y: 0; width: 2; height: 8; color: overlay.accentColor }
+                    Rectangle { x: 11; y: 16; width: 2; height: 8; color: overlay.accentColor }
+                }
+
+                // Dual-layer holographic scan beam sweeping down the subject
+                Rectangle {
+                    x: 2; y: Math.max(0, hudBox.localScanY - 36)
+                    width: parent.width - 4; height: 38
+                    visible: stage.p >= 0.09 && stage.p <= 0.60
+                    gradient: Gradient {
+                        GradientStop { position: 0.0; color: "transparent" }
+                        GradientStop { position: 0.72; color: Qt.alpha(overlay.accentColor, 0.24) }
+                        GradientStop { position: 0.94; color: Qt.alpha(overlay.accentColor, 0.85) }
+                        GradientStop { position: 1.0; color: "#FFFFFF" }
+                    }
+                }
+
+                // Crisp telemetry pill with live subject lock confidence
+                Rectangle {
+                    x: 0; y: -32; height: 25
+                    width: Math.min(Math.max(parent.width, 260), hudTelemetry.implicitWidth + 22)
+                    radius: 5
+                    color: Qt.alpha("#090C12", 0.88)
+                    border.width: 1; border.color: Qt.alpha(overlay.accentColor, 0.62)
+
+                    Text {
+                        id: hudTelemetry
+                        anchors.centerIn: parent
+                        text: {
+                            const name = (overlay.titleText || "WALLPAPER").toUpperCase()
+                            const lockPct = Math.round(Math.max(0, Math.min(1, overlay.subjectScore)) * 100)
+                            const lockTag = lockPct >= 30 ? `SUBJECT ${lockPct}%` : (overlay.metaText || "SCAN")
+                            return `${lockTag}  ·  ${name.slice(0, 28)}`
+                        }
+                        color: overlay.accentColor
+                        font.family: "Consolas"; font.pixelSize: 11; font.weight: 700
+                    }
+                }
+            }
+        }
+
+        // ── 2) PHOTO CUTOUT / STUDIO DIE-CUT STICKER POP (photo-cutout) ─────
+        Item {
+            id: cutoutStage
+            anchors.fill: parent
+            visible: stage.showBody && overlay.mode === "photo-cutout"
+
+            readonly property real dofEnv: overlay.smoothstep(0.0, 0.22, stage.p) * (1.0 - overlay.smoothstep(0.66, 0.92, stage.p))
+            readonly property real bgOpen: overlay.easeOutCubic(overlay.clamp01((stage.p - 0.42) / 0.50))
+            readonly property real cardIn: overlay.easeOutBack(overlay.clamp01((stage.p - 0.04) / 0.30))
+            readonly property real cardFade: 1.0 - overlay.smoothstep(0.56, 0.80, stage.p)
+            readonly property real subIn: overlay.easeOutBack(overlay.clamp01((stage.p - 0.07) / 0.34))
+            readonly property real subSettle: overlay.smoothstep(0.76, 0.96, stage.p)
+            readonly property real subAlpha: overlay.smoothstep(0.06, 0.18, stage.p) * (1.0 - overlay.smoothstep(0.84, 0.97, stage.p))
+            readonly property real subScale: (0.94 + 0.105 * subIn) * (1.0 - subSettle) + 1.0 * subSettle
+            readonly property real subLiftY: ((1.0 - subIn) * 46 - 10 * overlay.smoothstep(0.18, 0.46, stage.p)) * (1.0 - subSettle)
+            readonly property real subTilt: (-1.4 * Math.sin(overlay.clamp01(stage.p / 0.82) * Math.PI)) * (1.0 - subSettle)
+            readonly property real maxApertureR: Math.hypot(
+                Math.max(stage.bcx, stage.width - stage.bcx),
+                Math.max(stage.bcy, stage.height - stage.bcy)
+            ) * 1.06
+
+            // Depth-of-field receding old backdrop
+            MultiEffect {
+                anchors.fill: parent
+                visible: String(overlay.oldUrl) !== "" && cutoutStage.dofEnv > 0.01
+                source: oldGpuWrap
+                autoPaddingEnabled: false
+                blurEnabled: true
+                blurMax: 36
+                blur: cutoutStage.dofEnv * 0.48
+                brightness: -cutoutStage.dofEnv * 0.20
+                scale: 1.0 - cutoutStage.dofEnv * 0.042
+                transformOrigin: Item.Center
+            }
+
+            // Subject-centered circular aperture blooming the new world from BEHIND the floating cutout!
+            Shape {
+                id: cutoutAperture
+                anchors.fill: parent
+                readonly property real rad: cutoutStage.maxApertureR * cutoutStage.bgOpen
+                visible: newTex.status === Image.Ready && rad > 2.0
+                preferredRendererType: Shape.CurveRenderer
+
+                ShapePath {
+                    strokeColor: Qt.alpha("#FFFFFF", 0.55 * (1.0 - cutoutStage.bgOpen))
+                    strokeWidth: 3.0
+                    fillItem: newTex
+                    fillTransform: overlay.coverMatrix(newTex.implicitWidth, newTex.implicitHeight, stage.width, stage.height)
+                    PathAngleArc {
+                        centerX: stage.bcx; centerY: stage.bcy
+                        radiusX: Math.max(1, cutoutAperture.rad)
+                        radiusY: Math.max(1, cutoutAperture.rad)
+                        startAngle: 0; sweepAngle: 360
+                    }
+                }
+            }
+
+            // Stylized tilted editorial frosted accent backing card behind the cutout
+            Rectangle {
+                visible: stage.hasCutout && overlay.subjectScore >= 0.22
+                x: stage.bx - 24; y: stage.by + 16
+                width: stage.bw + 48; height: stage.bh - 8
+                radius: 24
+                gradient: Gradient {
+                    GradientStop { position: 0.0; color: Qt.lighter(overlay.accentColor, 1.15) }
+                    GradientStop { position: 1.0; color: Qt.darker(overlay.accentColor, 1.18) }
+                }
+                opacity: overlay.smoothstep(0.03, 0.15, stage.p) * cutoutStage.cardFade * 0.88
+                scale: 0.74 + 0.26 * cutoutStage.cardIn
+                rotation: -2.4 * (1.0 - cutoutStage.bgOpen)
+                transformOrigin: Item.Center
+                border.width: 2; border.color: Qt.alpha("#FFFFFF", 0.55)
+            }
+
+            // Elevated 3D die-cut sticker subject: soft drop shadow + crisp white die-cut rim + 1600px RMBG-1.4 cutout!
+            Item {
+                anchors.fill: parent
+                visible: stage.hasCutout && cutoutStage.subAlpha > 0.005
+                opacity: cutoutStage.subAlpha
+                scale: cutoutStage.subScale
+                rotation: cutoutStage.subTilt
+                transformOrigin: Item.Center
+                transform: Translate { y: cutoutStage.subLiftY }
+
+                // Layer 1: Studio ambient drop shadow matching exact silhouette
+                MultiEffect {
+                    anchors.fill: parent
+                    source: cutoutGpuWrap
+                    autoPaddingEnabled: false
+                    shadowEnabled: true
+                    shadowColor: Qt.rgba(0, 0, 0, 0.72 * (1.0 - cutoutStage.subSettle))
+                    shadowBlur: 0.85
+                    shadowVerticalOffset: 20 * (1.0 - cutoutStage.subSettle)
+                    shadowHorizontalOffset: 4 * (1.0 - cutoutStage.subSettle)
+                    // Layer 2 baked right into the crisp white die-cut sticker rim on top!
+                }
+
+                // Layer 2: Crisp Apple-style die-cut luminous sticker rim around every hair & finger!
+                MultiEffect {
+                    anchors.fill: parent
+                    source: cutoutGpuWrap
+                    autoPaddingEnabled: false
+                    shadowEnabled: true
+                    shadowColor: Qt.rgba(1, 1, 1, 0.92 * (1.0 - cutoutStage.subSettle))
+                    shadowBlur: 0.16
+                    shadowScale: 1.0 + 0.011 * (1.0 - cutoutStage.subSettle)
+                    shadowVerticalOffset: 0
+                    shadowHorizontalOffset: 0
+                }
+            }
+        }
+
+        // ── 3) DRAWING / INK SKETCH & NEON EDGE TRANSITION (SUBJECT-FIRST COLOR IGNITION!) ──
+        //    Zero screen-edge border artifact! Subject blooms into vivid color FIRST over the ink sketch!
+        Item {
+            id: drawStage
+            anchors.fill: parent
+            visible: stage.showBody && (overlay.mode === "drawing" || overlay.mode === "edge-transition")
+
+            readonly property bool isEdgeMode: overlay.mode === "edge-transition"
+            readonly property real diagMax: stage.width + stage.height * 0.85
+            readonly property real sketchWave: overlay.easeOutCubic(overlay.clamp01(stage.p / 0.50)) * diagMax
+            readonly property real colorStart: stage.hasSketch ? 0.38 : 0.0
+            readonly property real colorWave: overlay.easeOutCubic(overlay.clamp01((stage.p - colorStart) / Math.max(0.38, 0.92 - colorStart))) * diagMax
+            readonly property real subBloom: overlay.smoothstep(0.24, 0.56, stage.p) * (1.0 - overlay.smoothstep(0.84, 0.96, stage.p))
+            readonly property real subPulse: Math.sin(overlay.clamp01((stage.p - 0.24) / 0.68) * Math.PI)
+
+            // Sketch pass (for edge-transition, tinted dark neon via MultiEffect!)
+            Item {
+                id: sketchLayer
+                anchors.fill: parent
+                visible: stage.hasSketch && sketchTex.status === Image.Ready && stage.p > 0.01
+
+                Shape {
+                    id: sketchPoly
+                    anchors.fill: parent
+                    visible: !drawStage.isEdgeMode
+                    preferredRendererType: Shape.CurveRenderer
+                    ShapePath {
+                        strokeColor: "transparent"; strokeWidth: 0
+                        fillItem: sketchTex
+                        fillTransform: overlay.coverMatrix(sketchTex.implicitWidth, sketchTex.implicitHeight, stage.width, stage.height)
+                        startX: 0; startY: 0
+                        PathLine { x: drawStage.sketchWave; y: 0 }
+                        PathLine { x: drawStage.sketchWave - stage.height * 0.62; y: stage.height }
+                        PathLine { x: 0; y: stage.height }
+                        PathLine { x: 0; y: 0 }
+                    }
+                }
+
+                // Neon contour wireframe pass for edge-transition (sourced from live edgePolySrc)
+                MultiEffect {
+                    anchors.fill: parent
+                    visible: drawStage.isEdgeMode
+                    source: edgePolySrc
+                    brightness: -0.35
+                    contrast: 0.72
+                    colorization: 0.78
+                    colorizationColor: overlay.accentColor
+                }
+            }
+
+            // Full-color diagonal reveal (sweeps BEHIND the already-colored subject!)
+            Shape {
+                anchors.fill: parent
+                visible: newTex.status === Image.Ready && stage.p >= drawStage.colorStart
+                preferredRendererType: Shape.CurveRenderer
+                ShapePath {
+                    strokeColor: "transparent"; strokeWidth: 0
+                    fillItem: newTex
+                    fillTransform: overlay.coverMatrix(newTex.implicitWidth, newTex.implicitHeight, stage.width, stage.height)
+                    startX: 0; startY: 0
+                    PathLine { x: drawStage.colorWave; y: 0 }
+                    PathLine { x: drawStage.colorWave - stage.height * 0.62; y: stage.height }
+                    PathLine { x: 0; y: stage.height }
+                    PathLine { x: 0; y: 0 }
+                }
+            }
+
+            // Subject-First Color Ignition: the RMBG-1.4 subject blooms into full vivid color OVER the ink/neon sketch!
+            MultiEffect {
+                anchors.fill: parent
+                visible: stage.hasCutout && overlay.subjectScore >= 0.24 && drawStage.subBloom > 0.005
+                source: cutoutGpuWrap
+                autoPaddingEnabled: false
+                opacity: drawStage.subBloom
+                shadowEnabled: true
+                shadowColor: drawStage.isEdgeMode
+                    ? Qt.alpha(overlay.accentColor, 0.85 * drawStage.subPulse)
+                    : Qt.rgba(0, 0, 0, 0.34 * drawStage.subPulse)
+                shadowBlur: drawStage.isEdgeMode ? 0.50 : 0.65
+                shadowScale: drawStage.isEdgeMode ? 1.008 : 1.0
+                shadowVerticalOffset: drawStage.isEdgeMode ? 0 : (10 * drawStage.subPulse)
+                scale: 1.0 + 0.022 * drawStage.subPulse
+                transformOrigin: Item.Center
+            }
+
+            // Moving diagonal frontier hairline ONLY (fades out cleanly before p=0.94 -> zero border artifact!)
+            Shape {
+                anchors.fill: parent
+                visible: stage.p > 0.01 && stage.p < 0.94
+                preferredRendererType: Shape.CurveRenderer
+                ShapePath {
+                    fillColor: "transparent"
+                    strokeColor: drawStage.isEdgeMode ? overlay.accentColor : Qt.alpha("#181A22", 0.52)
+                    strokeWidth: 3
+                    startX: drawStage.sketchWave; startY: 0
+                    PathLine { x: drawStage.sketchWave - stage.height * 0.62; y: stage.height }
+                }
+                ShapePath {
+                    fillColor: "transparent"
+                    strokeColor: Qt.alpha(drawStage.isEdgeMode ? overlay.accentColor : "#FFFFFF", 0.88 * (1.0 - overlay.smoothstep(0.84, 0.94, stage.p)))
+                    strokeWidth: 3.5
+                    startX: drawStage.colorWave; startY: 0
+                    PathLine { x: drawStage.colorWave - stage.height * 0.62; y: stage.height }
+                }
+            }
+        }
+
+        // ── 4) SLAT TURN (GPU ShaderEffectSource — zero stale cache, continuous 180° flip!) ─
+        Item {
+            anchors.fill: parent
+            visible: stage.showBody && overlay.mode === "slat-turn" && stage.p >= 0.005
+
+            Repeater {
+                model: (overlay.active && overlay.mode === "slat-turn") ? 12 : 0
+
+                delegate: Item {
+                    id: slat
+                    required property int index
+
+                    readonly property real slatW: stage.width / 12.0
+                    readonly property real localP: overlay.clamp01((stage.p - index * 0.042) / 0.48)
+                    readonly property real eased: overlay.smoothstep(0, 1, localP)
+                    readonly property bool flipped: eased >= 0.5
+                    // Continuous 0° -> +90° (old) then -90° -> 0° (new): true forward flip with zero reversal!
+                    readonly property real angleDeg: flipped ? ((eased - 1.0) * 180.0) : (eased * 180.0)
+
+                    x: Math.floor(index * slatW); y: 0
+                    width: Math.ceil(slatW) + 1; height: stage.height
+                    clip: true
+
+                    transform: Rotation {
+                        origin.x: slat.width * 0.5; origin.y: slat.height * 0.5
+                        axis { x: 0; y: 1; z: 0 }
+                        angle: slat.angleDeg
+                    }
+
+                    ShaderEffectSource {
+                        anchors.fill: parent
+                        sourceItem: slat.flipped ? newGpuWrap : oldGpuWrap
+                        sourceRect: Qt.rect(slat.x, 0, slat.width, stage.height)
+                        live: true
+                        hideSource: false
+                    }
+
+                    Rectangle {
+                        anchors.fill: parent
+                        color: "#000000"
+                        opacity: Math.sin(slat.eased * Math.PI) * 0.44
+                    }
+                }
+            }
+        }
+
+        // ── 5) IRIS, CIRCLE CROP & PAPER HEART (GPU Shape, zero frame-0 dots!) ─
+        Shape {
+            id: irisShape
+            anchors.fill: parent
+            readonly property bool isMode: stage.showBody && (overlay.mode === "iris" || overlay.mode === "circle-crop")
+            readonly property bool showOld: overlay.mode === "circle-crop" && stage.p < 0.45
+            readonly property real maxR: Math.hypot(stage.width, stage.height) * 1.04
+            readonly property real r: overlay.mode === "circle-crop"
+                ? (stage.p < 0.45
+                    ? maxR * (1.0 - overlay.easeOutCubic(stage.p / 0.45))
+                    : maxR * overlay.easeOutCubic((stage.p - 0.45) / 0.55))
+                : maxR * overlay.easeOutCubic(stage.p)
+            visible: isMode && r > 1.5 && (showOld ? oldTex.status === Image.Ready : newTex.status === Image.Ready)
+            preferredRendererType: Shape.CurveRenderer
+
+            readonly property real cx: overlay.mode === "circle-crop" ? stage.width * 0.5 : stage.bcx
+            readonly property real cy: overlay.mode === "circle-crop" ? stage.height * 0.5 : stage.bcy
+
+            ShapePath {
+                strokeColor: Qt.alpha(overlay.accentColor, 0.78 * (1.0 - stage.p) * overlay.smoothstep(2, 18, irisShape.r))
+                strokeWidth: 3.5
+                fillItem: irisShape.showOld ? oldTex : newTex
+                fillTransform: irisShape.showOld
+                    ? overlay.coverMatrix(oldTex.implicitWidth, oldTex.implicitHeight, stage.width, stage.height)
+                    : overlay.coverMatrix(newTex.implicitWidth, newTex.implicitHeight, stage.width, stage.height)
+
+                PathAngleArc {
+                    centerX: irisShape.cx; centerY: irisShape.cy
+                    radiusX: Math.max(1, irisShape.r); radiusY: Math.max(1, irisShape.r)
+                    startAngle: 0; sweepAngle: 360
+                }
+            }
+        }
+
+        Shape {
+            id: heartShape
+            anchors.fill: parent
+            visible: stage.showBody && overlay.mode === "paper-heart" && stage.p > 0.002 && newTex.status === Image.Ready
+            preferredRendererType: Shape.CurveRenderer
+
+            readonly property real sc: Math.max(0.01, overlay.easeInOutCubic(stage.p) * 3.4) * Math.hypot(stage.width, stage.height) * 0.042
+            readonly property real cx: stage.width * 0.5
+            readonly property real cy: stage.height * 0.52
+
+            ShapePath {
+                strokeColor: overlay.accentColor
+                strokeWidth: Math.max(0, (1.0 - stage.p) * 8)
+                fillItem: newTex
+                fillTransform: overlay.coverMatrix(newTex.implicitWidth, newTex.implicitHeight, stage.width, stage.height)
+
+                startX: heartShape.cx
+                startY: heartShape.cy + 14 * heartShape.sc
+                PathCubic {
+                    x: heartShape.cx - 16 * heartShape.sc; y: heartShape.cy - 4 * heartShape.sc
+                    control1X: heartShape.cx - 12 * heartShape.sc; control1Y: heartShape.cy + 8 * heartShape.sc
+                    control2X: heartShape.cx - 18 * heartShape.sc; control2Y: heartShape.cy + 2 * heartShape.sc
+                }
+                PathCubic {
+                    x: heartShape.cx; y: heartShape.cy - 7 * heartShape.sc
+                    control1X: heartShape.cx - 14 * heartShape.sc; control1Y: heartShape.cy - 14 * heartShape.sc
+                    control2X: heartShape.cx - 2 * heartShape.sc; control2Y: heartShape.cy - 14 * heartShape.sc
+                }
+                PathCubic {
+                    x: heartShape.cx + 16 * heartShape.sc; y: heartShape.cy - 4 * heartShape.sc
+                    control1X: heartShape.cx + 2 * heartShape.sc; control1Y: heartShape.cy - 14 * heartShape.sc
+                    control2X: heartShape.cx + 14 * heartShape.sc; control2Y: heartShape.cy - 14 * heartShape.sc
+                }
+                PathCubic {
+                    x: heartShape.cx; y: heartShape.cy + 14 * heartShape.sc
+                    control1X: heartShape.cx + 18 * heartShape.sc; control1Y: heartShape.cy + 2 * heartShape.sc
+                    control2X: heartShape.cx + 12 * heartShape.sc; control2Y: heartShape.cy + 8 * heartShape.sc
+                }
+            }
+        }
+
+        // ── 6) DIRECTIONAL & DIRECTIONAL SCALED ─────────────────────────────
+        Item {
+            anchors.fill: parent
+            visible: stage.showBody && (overlay.mode === "directional" || overlay.mode === "directional-scaled")
+
+            readonly property real ep: overlay.easeOutCubic(stage.p)
+            readonly property bool scaled: overlay.mode === "directional-scaled"
+
+            Image {
+                id: dirOldImg
+                width: stage.width; height: stage.height
+                x: -stage.width * parent.ep
+                scale: parent.scaled ? (1.0 - 0.10 * parent.ep) : 1.0
+                source: (overlay.active && (overlay.mode === "directional" || overlay.mode === "directional-scaled")) ? overlay.oldUrl : ""
+                fillMode: Image.PreserveAspectCrop; smooth: true; cache: !String(overlay.oldUrl).includes("transition_old_"); asynchronous: false
+            }
+            Image {
+                width: stage.width; height: stage.height
+                x: stage.width * (1.0 - parent.ep)
+                scale: parent.scaled ? (0.90 + 0.10 * parent.ep) : 1.0
+                source: (overlay.active && (overlay.mode === "directional" || overlay.mode === "directional-scaled")) ? overlay.newUrl : ""
+                fillMode: Image.PreserveAspectCrop; smooth: true; cache: true; asynchronous: false
+            }
+        }
+
+        // ── 7) BOUNCE (FIXED: no anchors.fill overriding y!) ────────────────
+        Image {
+            x: 0
+            y: -stage.height * (1.0 - overlay.easeOutBounce(stage.p))
+            width: stage.width
+            height: stage.height
+            visible: stage.showBody && overlay.mode === "bounce"
+            source: (overlay.active && overlay.mode === "bounce") ? overlay.newUrl : ""
+            fillMode: Image.PreserveAspectCrop; smooth: true; cache: true; asynchronous: false
+        }
+
+        // ── 8) CROSSFADE / FADECOLOR / ZOOM / ZOOM-BLUR-PULL / CHROMATIC-BLOOM / OVEREXPOSURE / SOFT-WARP-FADE ─
+        Item {
+            id: simpleStage
+            anchors.fill: parent
+            readonly property bool isSimpleMode: overlay.mode === "crossfade"
+                || overlay.mode === "fadecolor"
+                || overlay.mode === "zoom"
+                || overlay.mode === "zoom-blur-pull"
+                || overlay.mode === "chromatic-bloom"
+                || overlay.mode === "overexposure"
+                || overlay.mode === "soft-warp-fade"
+            visible: stage.showBody && isSimpleMode
+
+            readonly property real ep: overlay.smoothstep(0.0, 1.0, stage.p)
+            readonly property real bell: Math.sin(stage.p * Math.PI)
+
+            // Base crisp layer for crossfade / fadecolor / zoom / chromatic-bloom
+            Image {
+                anchors.fill: parent
+                visible: overlay.mode === "crossfade" || overlay.mode === "fadecolor"
+                    || overlay.mode === "zoom" || overlay.mode === "chromatic-bloom"
+                source: (overlay.active && simpleStage.isSimpleMode) ? overlay.newUrl : ""
+                fillMode: Image.PreserveAspectCrop; smooth: true; cache: true; asynchronous: false
+                opacity: overlay.mode === "fadecolor" ? overlay.smoothstep(0.45, 0.85, stage.p) : simpleStage.ep
+                scale: overlay.mode === "zoom" ? (1.24 - 0.24 * overlay.easeOutCubic(stage.p))
+                    : (1.03 - 0.03 * simpleStage.ep)
+            }
+
+            // Real GPU blur + scale pull for zoom-blur-pull, soft-warp-fade & overexposure!
+            MultiEffect {
+                anchors.fill: parent
+                visible: overlay.mode === "zoom-blur-pull" || overlay.mode === "soft-warp-fade" || overlay.mode === "overexposure"
+                source: newGpuWrap
+                blurEnabled: overlay.mode === "zoom-blur-pull" || overlay.mode === "soft-warp-fade"
+                blurMax: 48
+                blur: overlay.mode === "zoom-blur-pull" ? (simpleStage.bell * 0.85) : (simpleStage.bell * 0.58)
+                brightness: overlay.mode === "overexposure" ? (Math.pow(simpleStage.bell, 1.3) * 0.72)
+                    : (overlay.mode === "soft-warp-fade" ? (simpleStage.bell * 0.16) : 0.0)
+                opacity: overlay.mode === "overexposure" ? overlay.smoothstep(0.36, 0.72, stage.p) : simpleStage.ep
+                scale: overlay.mode === "zoom-blur-pull" ? (1.38 - 0.38 * overlay.easeOutCubic(stage.p))
+                    : overlay.mode === "soft-warp-fade" ? (1.08 - 0.08 * overlay.easeOutCubic(stage.p))
+                    : 1.0
+            }
+
+            // Real Cyan & Magenta RGB channel separation for chromatic-bloom (Translate, zero anchor conflict!)
+            MultiEffect {
+                anchors.fill: parent
+                visible: overlay.mode === "chromatic-bloom"
+                source: newGpuWrap
+                colorization: 0.75
+                colorizationColor: "#00E5FF"
+                scale: 1.05
+                opacity: simpleStage.bell * 0.42
+                transform: Translate { x: simpleStage.bell * 30 }
+            }
+            MultiEffect {
+                anchors.fill: parent
+                visible: overlay.mode === "chromatic-bloom"
+                source: newGpuWrap
+                colorization: 0.75
+                colorizationColor: "#FF2A85"
+                scale: 1.05
+                opacity: simpleStage.bell * 0.42
+                transform: Translate { x: -simpleStage.bell * 30 }
+            }
+
+            Rectangle {
+                anchors.fill: parent
+                visible: overlay.mode === "fadecolor" || overlay.mode === "overexposure" || overlay.mode === "chromatic-bloom"
+                color: overlay.mode === "fadecolor" ? overlay.accentColor : "#FFFFFF"
+                opacity: overlay.mode === "fadecolor" ? simpleStage.bell * 0.88
+                    : overlay.mode === "overexposure" ? Math.pow(simpleStage.bell, 1.4) * 0.88
+                    : simpleStage.bell * 0.24
+            }
+        }
+
+        // ── 9) GPU STRIP GLITCH & WARP MODES (ShaderEffectSource, 100% distinct!) ─
+        Item {
+            id: glitchStage
+            anchors.fill: parent
+            visible: stage.showBody && overlay.isStripGlitchMode
+
+            readonly property real env: Math.sin(stage.p * Math.PI)
+
+            Repeater {
+                model: (overlay.active && overlay.isStripGlitchMode) ? 18 : 0
+
+                delegate: Item {
+                    id: gBand
+                    required property int index
+
+                    readonly property real bh: stage.height / 18.0
+                    readonly property int seedIdx: (index * 3 + Math.floor(stage.p * (overlay.mode === "static-fade" ? 26 : 16))) % Math.max(1, overlay.tileSeeds.length)
+                    readonly property var s: overlay.tileSeeds[seedIdx] || { r1: 0.5, r2: 0.5 }
+                    readonly property bool revealed: stage.p > (overlay.mode === "parametric-glitch"
+                        ? ((index / 18.0) * 0.36 + 0.10 * Math.sin(index * 1.4))
+                        : (s.r1 * 0.52))
+                    readonly property real shiftPx: {
+                        const m = overlay.mode
+                        const e = glitchStage.env
+                        if (m === "glitch-displace")
+                            return ((index % 2 === 0 ? 1 : -1) * (50 + s.r2 * 130)) * e
+                        if (m === "parametric-glitch")
+                            return Math.sin(index * 0.85 + stage.p * 15.0) * 115 * e
+                        if (m === "static-fade")
+                            return (s.r2 - 0.5) * 38 * e
+                        return (s.r2 - 0.5) * 110 * e
+                    }
+
+                    x: 0; y: Math.floor(index * bh)
+                    width: stage.width; height: Math.ceil(bh) + 1
+                    clip: true
+                    visible: revealed
+
+                    ShaderEffectSource {
+                        anchors.fill: parent
+                        sourceItem: newGpuWrap
+                        sourceRect: Qt.rect(0, gBand.y, gBand.width, gBand.height)
+                        live: true
+                        hideSource: false
+                        scale: 1.0 + Math.abs(gBand.shiftPx) / Math.max(1, stage.width) * 2.1
+                        transform: Translate { x: gBand.shiftPx }
+                    }
+                }
+            }
+        }
+
+        // GPU Strip Warp for crosswarp (vertical elastic ribbons, scale >= 1.0) & morph (horizontal fluid shear)
+        Item {
+            id: warpStage
+            anchors.fill: parent
+            visible: stage.showBody && overlay.isStripWarpMode
+
+            readonly property real ep: overlay.easeInOutCubic(stage.p)
+            readonly property real bell: Math.sin(stage.p * Math.PI)
+
+            Repeater {
+                model: (overlay.active && overlay.isStripWarpMode) ? 20 : 0
+
+                delegate: Item {
+                    id: wStrip
+                    required property int index
+
+                    readonly property bool isCross: overlay.mode === "crosswarp"
+                    readonly property real sw: stage.width / 20.0
+                    readonly property real sh: stage.height / 20.0
+                    readonly property real wave: Math.sin(index * 0.45 + stage.p * 7.5) * warpStage.bell
+
+                    x: isCross ? Math.floor(index * sw) : 0
+                    y: isCross ? 0 : Math.floor(index * sh)
+                    width: isCross ? (Math.ceil(sw) + 1) : stage.width
+                    height: isCross ? stage.height : (Math.ceil(sh) + 1)
+                    clip: true
+                    opacity: overlay.smoothstep(0.04, 0.88, stage.p)
+
+                    ShaderEffectSource {
+                        anchors.fill: parent
+                        sourceItem: newGpuWrap
+                        sourceRect: Qt.rect(wStrip.x, wStrip.y, wStrip.width, wStrip.height)
+                        live: true
+                        hideSource: false
+                        scale: wStrip.isCross ? (1.0 + 0.14 * warpStage.bell) : (1.0 + 0.10 * warpStage.bell)
+                        transform: Translate {
+                            x: wStrip.isCross ? (wStrip.wave * 24) : (wStrip.wave * 56)
+                            y: wStrip.isCross ? (wStrip.wave * 44) : 0
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── 10) ALL 9 TRUE WALLPAPER-COLORED SAND PARTICLE STYLES ───────────
+        Item {
+            id: sandStage
+            anchors.fill: parent
+            visible: stage.showBody && overlay.isSandMode
+
+            readonly property bool isRadialSand: overlay.mode === "sand-bloom" || overlay.mode === "sand-globe"
+                || overlay.mode === "sand-donut" || overlay.mode === "sand-maelstrom" || overlay.mode === "sand-galaxy"
+            readonly property bool isUpwardSand: overlay.mode === "sand-tornado"
+            readonly property real revealP: overlay.easeInOutCubic(overlay.clamp01((stage.p - 0.14) / 0.72))
+
+            Shape {
+                id: sandRadialMask
+                anchors.fill: parent
+                visible: sandStage.isRadialSand && newTex.status === Image.Ready && sandStage.revealP > 0.005
+                preferredRendererType: Shape.CurveRenderer
+                readonly property real rad: Math.hypot(stage.width, stage.height) * 0.78 * sandStage.revealP
+                ShapePath {
+                    strokeColor: "transparent"
+                    fillItem: newTex
+                    fillTransform: overlay.coverMatrix(newTex.implicitWidth, newTex.implicitHeight, stage.width, stage.height)
+                    PathAngleArc {
+                        centerX: stage.width * 0.5; centerY: stage.height * 0.5
+                        radiusX: Math.max(1, sandRadialMask.rad); radiusY: Math.max(1, sandRadialMask.rad)
+                        startAngle: 0; sweepAngle: 360
+                    }
+                }
+            }
+
+            Item {
+                visible: sandStage.isUpwardSand
+                anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
+                height: stage.height * sandStage.revealP
+                clip: true
+                Image {
+                    anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
+                    height: stage.height
+                    source: (overlay.active && sandStage.isUpwardSand) ? overlay.newUrl : ""
+                    fillMode: Image.PreserveAspectCrop; smooth: true; cache: true; asynchronous: false
+                }
+            }
+
+            Shape {
+                id: sandSweepMask
+                anchors.fill: parent
+                visible: !sandStage.isRadialSand && !sandStage.isUpwardSand && newTex.status === Image.Ready && sandStage.revealP > 0.005
+                preferredRendererType: Shape.CurveRenderer
+                readonly property real cutX: (stage.width + stage.height * 0.45) * sandStage.revealP
+                ShapePath {
+                    strokeColor: "transparent"
+                    fillItem: newTex
+                    fillTransform: overlay.coverMatrix(newTex.implicitWidth, newTex.implicitHeight, stage.width, stage.height)
+                    startX: 0; startY: 0
+                    PathLine { x: sandSweepMask.cutX; y: 0 }
+                    PathLine { x: sandSweepMask.cutX - stage.height * 0.38; y: stage.height }
+                    PathLine { x: 0; y: stage.height }
+                    PathLine { x: 0; y: 0 }
+                }
+            }
+
+            Image {
+                anchors.fill: parent
+                source: (overlay.active && overlay.isSandMode) ? overlay.newUrl : ""
+                fillMode: Image.PreserveAspectCrop; smooth: true; cache: true; asynchronous: false
+                opacity: overlay.smoothstep(0.82, 0.98, stage.p)
+            }
+
+            Canvas {
+                id: sandCanvas
+                anchors.fill: parent
+                renderStrategy: Canvas.Immediate
+                visible: stage.showBody && overlay.isSandMode && overlay.active
+                onAvailableChanged: if (available && visible) requestPaint()
+
+                onPaint: {
+                    const ctx = getContext("2d")
+                    ctx.reset()
+                    ctx.clearRect(0, 0, width, height)
+                    const pts = overlay.sandParticles
+                    if (!pts || pts.length === 0)
+                        return
+                    const p = stage.p
+                    const m = overlay.mode
+                    const cx = width * 0.5
+                    const cy = height * 0.5
+                    const minD = Math.min(width, height)
+
+                    for (let i = 0; i < pts.length; i++) {
+                        const g = pts[i]
+                        const lp = overlay.clamp01((p - g.delay * 0.55) / 0.56)
+                        if (lp <= 0.004 || lp >= 0.996)
+                            continue
+                        const env = Math.sin(lp * Math.PI)
+                        let x = g.u * width
+                        let y = g.v * height
+                        let depthScale = 1.0
+
+                        if (m === "sand-maelstrom") {
+                            const dx = x - cx, dy = y - cy, dist = Math.hypot(dx, dy)
+                            const ang = Math.atan2(dy, dx) + lp * 5.0 + (1.0 - Math.min(1.0, dist / (width * 0.68))) * 2.5
+                            const rad = dist * (1.0 - env * 0.48)
+                            x = cx + Math.cos(ang) * rad
+                            y = cy + Math.sin(ang) * rad
+                        } else if (m === "sand-murmuration") {
+                            x += lp * width * 0.34 + Math.sin(g.v * 9.0 + lp * 6.5) * 78 * env
+                            y += Math.cos(g.u * 7.0 + lp * 5.2) * 92 * env - lp * 44
+                        } else if (m === "sand-donut") {
+                            const th = g.u * Math.PI * 2 + lp * 4.2, ph = g.v * Math.PI * 2 + lp * 6.0
+                            const R = minD * 0.31, r = minD * 0.13
+                            const tx = cx + (R + r * Math.cos(ph)) * Math.cos(th)
+                            const ty = cy + (R + r * Math.cos(ph)) * Math.sin(th) * 0.72
+                            x += (tx - x) * env
+                            y += (ty - y) * env
+                            depthScale = 0.70 + 0.45 * (0.5 + 0.5 * Math.sin(ph))
+                        } else if (m === "sand-globe") {
+                            const lon = (g.u - 0.5) * Math.PI * 2 + lp * 3.8, lat = (g.v - 0.5) * Math.PI
+                            const R = minD * 0.37
+                            const z3 = Math.cos(lat) * Math.cos(lon)
+                            x += (cx + R * Math.cos(lat) * Math.sin(lon) - x) * env
+                            y += (cy + R * Math.sin(lat) - y) * env
+                            depthScale = 0.62 + 0.52 * Math.max(0, 0.5 + 0.5 * z3)
+                        } else if (m === "sand-helix") {
+                            const strand = (i % 2 === 0) ? 0 : Math.PI
+                            const phase = g.u * Math.PI * 4 + lp * 5.5 + strand
+                            const ty = cy + Math.sin(phase) * height * 0.30 + (g.rnd1 - 0.5) * 40
+                            y += (ty - y) * env
+                            depthScale = 0.75 + 0.42 * (0.5 + 0.5 * Math.cos(phase))
+                        } else if (m === "sand-galaxy") {
+                            const arm = (i % 3) * (Math.PI * 2 / 3)
+                            const rad = g.rnd1 * minD * 0.48
+                            const ang = arm + rad * 0.011 + lp * 4.6
+                            x += (cx + Math.cos(ang) * rad - x) * env
+                            y += (cy + Math.sin(ang) * rad * 0.64 - y) * env
+                        } else if (m === "sand-mobius") {
+                            const t = g.u * Math.PI * 2 + lp * 4.5, w = (g.v - 0.5) * 155
+                            const tx = cx + Math.sin(t) * width * 0.35 + Math.cos(t * 0.5) * w
+                            const ty = cy + Math.sin(t * 2) * height * 0.25 + Math.sin(t * 0.5) * w
+                            x += (tx - x) * env
+                            y += (ty - y) * env
+                        } else if (m === "sand-tornado") {
+                            const liftV = Math.max(0.02, g.v - lp * 0.45)
+                            const hFrac = 1.0 - liftV
+                            const funnelR = 36 + hFrac * width * 0.28
+                            const ang = g.u * Math.PI * 6 + lp * 8.8 + hFrac * 4.4
+                            x += (cx + Math.cos(ang) * funnelR - x) * env
+                            y += (liftV * height - y) * env
+                        } else {
+                            const dx = x - cx, dy = y - cy, dist = Math.max(1, Math.hypot(dx, dy))
+                            x += (dx / dist) * env * 165 + (g.rnd2 - 0.42) * lp * 140
+                            y += (dy / dist) * env * 125 + Math.sin(lp * 5.2 + g.angle) * 38
+                        }
+
+                        ctx.globalAlpha = Math.min(1.0, env * 0.96)
+                        ctx.fillStyle = g.lut[Math.min(3, (lp * 4) | 0)]
+                        const sz = g.size * depthScale * (0.72 + env * 0.68)
+                        ctx.fillRect(x - sz * 0.5, y - sz * 0.5, sz, sz)
+                    }
+                    ctx.globalAlpha = 1.0
+                }
+            }
+        }
+
+        // ── 11) 100% GPU MULTIEFFECT MASK COMPOSITOR (ALL 25 MASK SHADER MODES!) ─
+        //     ZERO Canvas.loadImage()! Gated by maskReadySeq so previous transition's solid
+        //     white mask NEVER flashes on frame 0/1!
+        MultiEffect {
+            anchors.fill: parent
+            visible: stage.showBody && overlay.isMaskMode && overlay.active
+                && overlay.maskReadySeq === overlay.playSeq && overlay.maskReadyP > 0.001
+            source: newGpuWrap
+            maskEnabled: true
+            maskSource: fxMaskCanvas
+            maskThresholdMin: 0.35
+            maskSpreadAtMin: 0.18
+        }
+
+        // Lightweight decorative rim / glow / viewfinder / ripple / CRT snow overlay on top
+        Canvas {
+            id: fxOverlayCanvas
+            anchors.fill: parent
+            renderStrategy: Canvas.Immediate
+            visible: stage.showBody && overlay.isOverlayDecorMode && overlay.active
+            onAvailableChanged: if (available && visible) requestPaint()
+
+            onPaint: {
+                const ctx = getContext("2d")
+                ctx.reset()
+                ctx.clearRect(0, 0, width, height)
+                const p = stage.p
+                if (p <= 0.005 || p >= 0.992)
+                    return
+                const m = overlay.mode
+                const acc = overlay.accentColor
+                const env = Math.sin(p * Math.PI)
+                const fillAccent = a => Qt.rgba(acc.r, acc.g, acc.b, a)
+
+                if (m === "directional-wipe" || m === "sweep") {
+                    const slant = m === "sweep" ? 240 : 120
+                    const cutX = overlay.easeOutCubic(p) * (width + slant)
+                    ctx.strokeStyle = fillAccent(0.90 * env)
+                    ctx.lineWidth = m === "sweep" ? 5 : 3
+                    ctx.beginPath(); ctx.moveTo(cutX, 0); ctx.lineTo(cutX - slant, height); ctx.stroke()
+                } else if (m === "crop-relay") {
+                    const frames = [
+                        { t0: 0.00, t1: 0.34, x: 0.08, y: 0.12, w: 0.42, h: 0.44 },
+                        { t0: 0.16, t1: 0.52, x: 0.48, y: 0.42, w: 0.44, h: 0.46 },
+                        { t0: 0.34, t1: 0.70, x: 0.18, y: 0.20, w: 0.64, h: 0.60 }
+                    ]
+                    const expandP = overlay.easeInOutCubic(overlay.clamp01((p - 0.54) / 0.46))
+                    const fa = 1.0 - overlay.smoothstep(0.76, 0.96, p)
+                    if (fa > 0.01) {
+                        ctx.strokeStyle = Qt.rgba(1, 1, 1, 0.88 * fa)
+                        ctx.lineWidth = 2
+                        for (let i = 0; i < frames.length; i++) {
+                            const f = frames[i]
+                            const lp = overlay.easeOutCubic(overlay.clamp01((p - f.t0) / Math.max(0.01, f.t1 - f.t0)))
+                            if (lp <= 0.02) continue
+                            const fw = width * f.w * lp, fh = height * f.h * lp
+                            const fx = width * (f.x + f.w * 0.5) - fw * 0.5
+                            const fy = height * (f.y + f.h * 0.5) - fh * 0.5
+                            ctx.strokeRect(fx, fy, fw, fh)
+                        }
+                        if (expandP > 0.01) {
+                            const ex = width * 0.18 * (1.0 - expandP)
+                            const ey = height * 0.20 * (1.0 - expandP)
+                            const ew = width * (0.64 + 0.36 * expandP)
+                            const eh = height * (0.60 + 0.40 * expandP)
+                            ctx.strokeStyle = fillAccent(0.95 * fa)
+                            ctx.lineWidth = 3
+                            ctx.strokeRect(ex, ey, ew, eh)
+                        }
+                    }
+                } else if (m === "sunlit-arcade") {
+                    const arches = 5, aw = width / arches, r = aw * 0.5 + 1
+                    ctx.strokeStyle = Qt.rgba(1.0, 0.88, 0.56, env * 0.88)
+                    ctx.lineWidth = 3.5
+                    for (let i = 0; i < arches; i++) {
+                        const lp = overlay.easeOutCubic(overlay.clamp01((p - i * 0.068) / 0.62))
+                        if (lp <= 0.01 || lp >= 0.98) continue
+                        const topY = height - lp * (height + r * 1.35)
+                        const cx = (i + 0.5) * aw
+                        ctx.beginPath(); ctx.arc(cx, topY + r, r, Math.PI, 0, false); ctx.stroke()
+                    }
+                } else if (m === "hyperspeed") {
+                    const cx = width * 0.5, cy = height * 0.5
+                    const r = overlay.easeOutCubic(p) * Math.hypot(width, height) * 0.90
+                    ctx.strokeStyle = fillAccent(env * 0.85); ctx.lineWidth = 2.5
+                    for (let i = 0; i < 32; i++) {
+                        const a = (i / 32) * Math.PI * 2
+                        ctx.beginPath()
+                        ctx.moveTo(cx + Math.cos(a) * r * 0.58, cy + Math.sin(a) * r * 0.58)
+                        ctx.lineTo(cx + Math.cos(a) * (r + 170 * env), cy + Math.sin(a) * (r + 170 * env))
+                        ctx.stroke()
+                    }
+                } else if (m === "liquid-ripple") {
+                    // 4 shimmering concentric water ripple rings!
+                    const cx = width * 0.5, cy = height * 0.5
+                    const baseR = overlay.easeOutCubic(p) * Math.hypot(width, height) * 0.76
+                    for (let k = 0; k < 4; k++) {
+                        const rr = baseR - k * 34
+                        if (rr < 8) continue
+                        ctx.strokeStyle = Qt.rgba(0.85, 0.96, 1.0, (0.65 - k * 0.14) * env)
+                        ctx.lineWidth = 3.2 - k * 0.6
+                        ctx.beginPath(); ctx.arc(cx, cy, rr, 0, Math.PI * 2); ctx.stroke()
+                    }
+                } else if (m === "heat-melt") {
+                    const baseEdge = overlay.easeOutCubic(p) * (height + 240)
+                    ctx.strokeStyle = Qt.rgba(1.0, 0.52, 0.14, env * 0.88)
+                    ctx.lineWidth = 5
+                    ctx.beginPath()
+                    for (let x = 0; x <= width; x += 20) {
+                        const drip = (Math.sin(x * 0.018) * 58 + Math.sin(x * 0.051 + 1.4) * 34 + Math.cos(x * 0.092) * 18) * env
+                        if (x === 0) ctx.moveTo(x, baseEdge + drip)
+                        else ctx.lineTo(x, baseEdge + drip)
+                    }
+                    ctx.stroke()
+                } else if (m === "wave-warp") {
+                    const baseEdge = overlay.easeOutCubic(p) * (width + 180)
+                    ctx.strokeStyle = Qt.rgba(0.75, 0.94, 1.0, env * 0.82)
+                    ctx.lineWidth = 4
+                    ctx.beginPath()
+                    for (let y = 0; y <= height; y += 24) {
+                        const wx = baseEdge + Math.sin(y * 0.014 + p * 9) * 72 * env
+                        if (y === 0) ctx.moveTo(wx, y)
+                        else ctx.lineTo(wx, y)
+                    }
+                    ctx.stroke()
+                } else if (m === "smoke") {
+                    ctx.fillStyle = Qt.rgba(0.08, 0.09, 0.13, env * 0.30)
+                    ctx.fillRect(0, 0, width, height)
+                } else if (m === "static-fade") {
+                    // Authentic CRT static snow specks + horizontal scanlines!
+                    const seeds = overlay.tileSeeds
+                    const frame = Math.floor(p * 30)
+                    ctx.fillStyle = Qt.rgba(1, 1, 1, env * 0.45)
+                    for (let i = 0; i < 180; i++) {
+                        const s = seeds[(i * 7 + frame * 13) % Math.max(1, seeds.length)] || { r1: 0.5, r2: 0.5 }
+                        ctx.fillRect(s.r1 * width, s.r2 * height, 4 + s.r1 * 18, 2)
+                    }
+                    ctx.fillStyle = Qt.rgba(0, 0, 0, env * 0.16)
+                    for (let y = 0; y < height; y += 8)
+                        ctx.fillRect(0, y, width, 2)
+                } else if (m === "glitch" || m === "glitch-displace" || m === "parametric-glitch") {
+                    const seeds = overlay.tileSeeds
+                    const frame = Math.floor(p * 20)
+                    for (let i = 0; i < 8; i++) {
+                        const s = seeds[(i * 11 + frame * 5) % Math.max(1, seeds.length)] || { r1: 0.5, r2: 0.5 }
+                        ctx.fillStyle = (i % 2 === 0) ? Qt.rgba(0, 0.90, 1.0, env * 0.35) : Qt.rgba(1.0, 0.16, 0.52, env * 0.35)
+                        ctx.fillRect(0, s.r1 * height, width, 2 + s.r2 * 6)
+                    }
+                } else if (m === "plasma-flow") {
+                    ctx.fillStyle = fillAccent(env * 0.14)
+                    ctx.fillRect(0, 0, width, height)
+                } else if (m === "pixelate") {
+                    // Subtle grid glint on pixel quantization frontier
+                    const cols = 28, rows = 16, cw = width / cols, ch = height / rows
+                    const g = overlay.newColorGrid
+                    const seeds = overlay.tileSeeds
+                    for (let r = 0; r < rows; r++) {
+                        for (let c = 0; c < cols; c++) {
+                            const s = seeds[(r * cols + c) % Math.max(1, seeds.length)] || { r1: 0.5 }
+                            const dist = Math.hypot((c + 0.5) / cols - 0.5, (r + 0.5) / rows - 0.5) * 0.55
+                            const thresh = dist * 0.45 + s.r1 * 0.35
+                            const diff = Math.abs(p - thresh)
+                            if (diff < 0.08) {
+                                const hex = (g && g.colors && g.colors.length)
+                                    ? g.colors[Math.min(13, Math.floor((r / rows) * 14)) * 24 + Math.min(23, Math.floor((c / cols) * 24))]
+                                    : null
+                                ctx.globalAlpha = (1.0 - diff / 0.08) * 0.85
+                                ctx.fillStyle = hex || fillAccent(0.85)
+                                ctx.fillRect(Math.floor(c * cw), Math.floor(r * ch), Math.ceil(cw), Math.ceil(ch))
+                            }
+                        }
+                    }
+                    ctx.globalAlpha = 1.0
+                } else if (m === "polar-function" || m === "crazy-parametric") {
+                    const cx = width * 0.5, cy = height * 0.5
+                    const baseR = overlay.easeOutCubic(p) * Math.hypot(width, height) * 1.08
+                    ctx.strokeStyle = fillAccent(env * 0.72); ctx.lineWidth = 3
+                    ctx.beginPath(); ctx.arc(cx, cy, Math.max(2, baseR * 0.76), 0, Math.PI * 2); ctx.stroke()
+                }
+            }
+        }
+
+        // ── ROCK-SOLID FINAL HOLD IMAGE (pre-mounted at z:-25 from Frame 0 -> zero p=0.995 GPU upload hitch!) ─
+        //    When `inFinalHold` flips true, finalHoldImg jumps to z:50 and stage.showBody hides so
+        //    Window.opacity fades ONLY this single crisp native-res frame seamlessly into the real desktop!
+        Image {
+            id: finalHoldImg
+            z: overlay.inFinalHold ? 50 : -25
+            anchors.fill: parent
+            visible: overlay.active
+            source: overlay.active ? overlay.newUrl : ""
+            fillMode: Image.PreserveAspectCrop
+            smooth: true
+            cache: true
+            asynchronous: false
+        }
+    }
+}

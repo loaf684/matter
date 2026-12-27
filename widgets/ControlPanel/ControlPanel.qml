@@ -1368,6 +1368,106 @@ Item {
                         }
                     }
                 }
+
+                // ── Quick Launchers: Wallpapers Manager & Universal Matter Settings ──
+                Row {
+                    width: parent.width
+                    spacing: 8
+
+                    // Wallpapers Manager launcher
+                    Rectangle {
+                        width: Math.floor((parent.width - 8) / 2)
+                        height: 40
+                        radius: 11
+                        color: wpMgrHover.containsMouse ? panel.settings.hoverColor : panel.settings.cardColor
+                        border.width: 1
+                        border.color: wpMgrHover.containsMouse
+                            ? Qt.alpha(panel.settings.accentColor, 0.45)
+                            : panel.settings.cardBorderColor
+
+                        Behavior on color {
+                            ColorAnimation { duration: 130; easing.type: Easing.OutCubic }
+                        }
+
+                        Row {
+                            anchors.centerIn: parent
+                            spacing: 7
+
+                            Label {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: panel.theme.icons.wallpaper
+                                color: panel.settings.accentColor
+                                font: panel.settings.iconFont
+                            }
+
+                            Label {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: qsTr("Wallpapers")
+                                color: panel.settings.textColor
+                                font: panel.settings.popupSmallFont
+                            }
+                        }
+
+                        MouseArea {
+                            id: wpMgrHover
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                popup.close()
+                                if (panel.theme && typeof panel.theme.openWallpapersManager === "function")
+                                    panel.theme.openWallpapersManager()
+                            }
+                        }
+                    }
+
+                    // Universal Matter Settings launcher
+                    Rectangle {
+                        width: parent.width - Math.floor((parent.width - 8) / 2) - 8
+                        height: 40
+                        radius: 11
+                        color: univSetHover.containsMouse ? panel.settings.hoverColor : panel.settings.cardColor
+                        border.width: 1
+                        border.color: univSetHover.containsMouse
+                            ? Qt.alpha(panel.settings.accentColor, 0.45)
+                            : panel.settings.cardBorderColor
+
+                        Behavior on color {
+                            ColorAnimation { duration: 130; easing.type: Easing.OutCubic }
+                        }
+
+                        Row {
+                            anchors.centerIn: parent
+                            spacing: 7
+
+                            Label {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: panel.theme.icons.settings
+                                color: panel.settings.accentColor
+                                font: panel.settings.iconFont
+                            }
+
+                            Label {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: qsTr("Matter Settings")
+                                color: panel.settings.textColor
+                                font: panel.settings.popupSmallFont
+                            }
+                        }
+
+                        MouseArea {
+                            id: univSetHover
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                popup.close()
+                                if (panel.theme && typeof panel.theme.openUniversalSettings === "function")
+                                    panel.theme.openUniversalSettings("bar")
+                            }
+                        }
+                    }
+                }
             }
         }
     }

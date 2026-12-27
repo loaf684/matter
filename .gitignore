@@ -1,4 +1,7 @@
 yasb.log*
 themes/matugen-colors.json
 themes/matugen-colors.json.tmp
+__pycache__/
+*.pyc
+*.pyo
 
