@@ -498,21 +498,17 @@ Rectangle {
         })
     }
 
-    readonly property bool canStepPrev: source === "pawchive"
-        ? (pwMediaList.length > 1 && mediaIndex > 0)
-        : true
-    readonly property bool canStepNext: source === "pawchive"
-        ? (pwMediaList.length > 1 && mediaIndex < pwMediaList.length - 1)
-        : true
+    readonly property bool canStepPrev: true
+    readonly property bool canStepNext: true
 
     function stepMedia(delta: int) {
         if (source === "pawchive") {
             const next = mediaIndex + delta
-            if (next >= 0 && next < pwMediaList.length) {
+            if (pwMediaList.length > 1 && next >= 0 && next < pwMediaList.length) {
                 mediaIndex = next
                 zoomLevel = 1.0
+                return
             }
-            return
         }
         navigatePost(delta)
     }

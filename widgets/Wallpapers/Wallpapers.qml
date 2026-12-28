@@ -92,7 +92,7 @@ Item {
     // Held so GC never destroys the open windows or edge trigger
     property Gallery opened: null
     readonly property bool galleryVisible: opened !== null && opened.visible && !opened.closing
-    property DesktopPicker desktopPicker: null
+    property DesktopPickerWindow desktopPicker: null
     readonly property bool desktopPickerVisible: desktopPicker !== null && desktopPicker.visible && !desktopPicker.closing
     property EdgeTrigger edgeTrigger: null
 
@@ -117,6 +117,14 @@ Item {
     property int hexRadius: 108
     property bool hexArc: true
     property var subjectCache: ({})
+    property var subjectDiskIndex: ({})
+    property bool subjectDiskIndexLoaded: false
+    property int subjectWorkerPort: 0
+    property string subjectWorkerToken: ""
+    property bool subjectWorkerStarting: false
+    property var subjectPrewarmQueue: []
+    property bool subjectPrewarmBusy: false
+    property var subjectPrewarmFailed: ({})
     property string lastAppliedImagePath: ""
     property var pendingTransitionJob: null
     property var pendingCommitFn: null
@@ -226,6 +234,16 @@ Item {
     property int wsEnhRev: 0
     property bool galleryCachePrunedOnce: false
     property bool weCachePrunedOnce: false
+    // Live Windows desktop wallpaper placement config (HKCU\Control Panel\Desktop + Colors + physical monitors)
+    property var desktopWallpaperLayout: ({
+        fitMode: "fill",
+        bgColor: "#000000",
+        maxVirtualDesktop: 0,
+        maxMonitor: 0,
+        panoramaThreshold: 2.22,
+        monitors: [],
+        virtualRect: null
+    })
 
     // Wallpaper Engine Steam Workshop (Discover) state
     property string weSubTab: "installed" // "installed" | "workshop"
@@ -613,7 +631,8 @@ Item {
         const set = {}
         const imgs = library.images || []
         for (let i = 0; i < imgs.length; i++) {
-            const p = imgs[i]
+            const entry = imgs[i]
+            const p = (entry && typeof entry === "object") ? entry.path : entry
             if (p) set[normalizePath(p)] = true
         }
         return set
@@ -1849,27 +1868,6 @@ Item {
         xhr.send()
     }
 
-    function lookupWeWsMeta(wsId: string): var {
-        const id = String(wsId || "").trim()
-        if (id === "")
-            return { title: "", thumbUrl: "", fileSize: 0 }
-        const cached = (weWsMetaCache || {})[id]
-        if (cached)
-            return cached
-        for (let i = 0; i < (weWsItems ? weWsItems.length : 0); i++) {
-            const it = weWsItems[i]
-            if (it && String(it.wsId) === id)
-                return { title: it.title || ("Workshop #" + id), thumbUrl: it.thumbUrl || it.fullUrl || "", fileSize: it.fileSize || 0 }
-        }
-        const snap = (favoriteWhMap || {})["wews:" + id]
-        if (snap)
-            return { title: snap.title || ("Workshop #" + id), thumbUrl: snap.thumbUrl || snap.fullUrl || "", fileSize: snap.fileSize || 0 }
-        const inst = findInstalledWeByWorkshopId(id)
-        if (inst)
-            return { title: inst.title || ("Workshop #" + id), thumbUrl: inst.previewPath ? pathToFileUrl(inst.previewPath) : "", fileSize: 0 }
-        return { title: "Workshop #" + id, thumbUrl: "", fileSize: 0 }
-    }
-
     function cancelQueuedWeSubscribe(wsId: string) {
         const before = weWsBatchQueue.length
         weWsBatchQueue = weWsBatchQueue.filter(x => {
@@ -2075,8 +2073,8 @@ Item {
         const dir = cleanDirPath(whCacheDir)
         if (dir === "" || whCacheCleanProc.running)
             return
-        // Never delete temp wallpapers while a download, prep, static commit, or transition overlay is using them!
-        if (whDownloadProc.running || staticSetProc.running || pendingTransitionJob !== null || subjectPrepProc.running || subjectPrewarmProc.running || transitionOverlay.active) {
+        // Never delete temp wallpapers while a download, prep, static commit (in-flight or queued), or transition overlay is using them!
+        if (whDownloadProc.running || staticSetProc.running || staticSetProc.queuedPath !== "" || weCloseProc.running || pendingTransitionJob !== null || subjectPrepProc.running || subjectPrewarmBusy || transitionOverlay.active) {
             pendingWhCacheClean = true
             return
         }
@@ -2224,6 +2222,114 @@ Item {
         return pool[Math.floor(Math.random() * pool.length)]
     }
 
+    function modeNeedsSketch(mode: string): bool {
+        const m = String(mode || "").toLowerCase()
+        return m === "" || m === "auto" || m === "random" || m === "drawing" || m === "sketch" || m === "edge-transition"
+    }
+
+    function loadSubjectDiskIndex(force: bool) {
+        if (subjectDiskIndexLoaded && !force)
+            return
+        subjectDiskIndexLoaded = true
+        try {
+            const idxPath = dataStore.file("subject_cache\\index.json")
+            if (!FileStore.exists(idxPath))
+                return
+            const raw = FileStore.read(idxPath)
+            if (!raw)
+                return
+            const obj = JSON.parse(raw)
+            if (obj && obj.bySource && typeof obj.bySource === "object")
+                subjectDiskIndex = obj.bySource
+        } catch (e) {}
+    }
+
+    function subjectRecordValidFor(rec: var, imgPath: string, mode: string): bool {
+        if (!rec || !rec.ok || rec.gridOnly)
+            return false
+        if (!rec.cutoutPath || !FileStore.exists(rec.cutoutPath))
+            return false
+        if (modeNeedsSketch(mode) && (!rec.sketchPath || !FileStore.exists(rec.sketchPath)))
+            return false
+        if (String(imgPath || "").toLowerCase().endsWith(".gif") && (!rec.framePath || !FileStore.exists(rec.framePath)))
+            return false
+        return true
+    }
+
+    function lookupSubjectCache(imgPath: string, mode: string): var {
+        const clean = cleanDirPath(imgPath)
+        if (clean === "")
+            return null
+        const norm = normalizePath(clean)
+        const mem = subjectCache[norm]
+        if (subjectRecordValidFor(mem, clean, mode))
+            return mem
+        loadSubjectDiskIndex(false)
+        let metaFile = subjectDiskIndex[norm] || ""
+        if (metaFile === "") {
+            loadSubjectDiskIndex(true)
+            metaFile = subjectDiskIndex[norm] || ""
+        }
+        if (metaFile === "")
+            return null
+        try {
+            const metaPath = dataStore.file("subject_cache\\" + metaFile)
+            if (!FileStore.exists(metaPath))
+                return null
+            const raw = FileStore.read(metaPath)
+            if (!raw)
+                return null
+            const rec = JSON.parse(raw)
+            if (!subjectRecordValidFor(rec, clean, mode))
+                return null
+            const copy = Object.assign({}, subjectCache)
+            copy[norm] = rec
+            subjectCache = copy
+            return rec
+        } catch (e) {}
+        return null
+    }
+
+    function subjectPreviewPathForItem(item: var): string {
+        if (!item)
+            return ""
+        if (item.kind === "static")
+            return item.hdPreviewPath || galleryHdThumbForPath(item.path || "") || item.path || ""
+        if (item.kind === "we")
+            return resolveWePreviewPath(item.path || item.projectPath || "", item.previewPath || "")
+        return ""
+    }
+
+    function ensureSubjectWorker(ignoreDiskState: bool) {
+        if (subjectWorkerPort > 0 && subjectWorkerToken !== "")
+            return
+        if (subjectWorkerStarting || subjectWorkerStartProc.running)
+            return
+        // Fast-adopt existing warm worker state from disk (skipped on error retry so dead state never loops!)
+        if (!ignoreDiskState) {
+            try {
+                const stPath = dataStore.file("subject_worker.json")
+                if (FileStore.exists(stPath)) {
+                    const raw = FileStore.read(stPath)
+                    if (raw) {
+                        const st = JSON.parse(raw)
+                        if (st && st.port > 0 && st.token) {
+                            subjectWorkerPort = Number(st.port)
+                            subjectWorkerToken = String(st.token)
+                            return
+                        }
+                    }
+                }
+            } catch (e) {}
+        }
+        const script = widgetFile("subject-cutout.py")
+        if (script === "")
+            return
+        subjectWorkerStarting = true
+        subjectWorkerStartProc.command = ["python", "-B", script, "--worker-start", "--idle", "90"]
+        subjectWorkerStartProc.run()
+    }
+
     function scheduleSubjectPrewarm(imgPath: string, isAnimated: bool, titleText: string, tagsText: string) {
         const clean = cleanDirPath(imgPath)
         if (clean === "" || activeTransition === "")
@@ -2232,8 +2338,20 @@ Item {
             return
         if (activeTransition !== "random" && !transitionNeedsPrep(activeTransition, clean))
             return
-        if (subjectCache[normalizePath(clean)] || !FileStore.exists(clean))
+        if (!FileStore.exists(clean))
             return
+        ensureSubjectWorker(false)
+        if (lookupSubjectCache(clean, activeTransition) !== null)
+            return
+        const norm = normalizePath(clean)
+        const nextQ = (subjectPrewarmQueue || []).filter(q => q && normalizePath(q.path) !== norm)
+        nextQ.unshift({
+            path: clean,
+            isAnimated: !!isAnimated || clean.toLowerCase().endsWith(".gif"),
+            title: titleText || "",
+            tags: tagsText || ""
+        })
+        subjectPrewarmQueue = nextQ.slice(0, 6)
         prewarmTargetPath = clean
         prewarmIsAnimated = !!isAnimated || clean.toLowerCase().endsWith(".gif")
         prewarmTitle = titleText || ""
@@ -2241,8 +2359,270 @@ Item {
         subjectPrewarmTimer.restart()
     }
 
-    function buildSubjectPrepCmd(script: string, imgPath: string, forActiveJob: bool, isAnimated: bool, titleText: string, tagsText: string, oldPath: string, gridOnly: bool): var {
-        const cmd = ["python", script, "--prepare", imgPath]
+    function prewarmItemAndNeighbors(itemsList: var, centerIdx: int, wrap: bool) {
+        if (!itemsList || itemsList.length === 0 || activeTransition === "")
+            return
+        if (!isFancyTransition(activeTransition))
+            return
+        if (activeTransition !== "random" && !transitionNeedsSubject(activeTransition))
+            return
+        ensureSubjectWorker(false)
+        const n = itemsList.length
+        const offsets = [0, 1, -1, 2, -2]
+        const added = []
+        const seen = {}
+        for (let k = 0; k < offsets.length; k++) {
+            let idx = centerIdx + offsets[k]
+            if (wrap && n > 1)
+                idx = ((idx % n) + n) % n
+            if (idx < 0 || idx >= n)
+                continue
+            const it = itemsList[idx]
+            if (!it || (it.kind !== "static" && it.kind !== "we"))
+                continue
+            const p = cleanDirPath(subjectPreviewPathForItem(it))
+            if (p === "" || !FileStore.exists(p))
+                continue
+            const norm = normalizePath(p)
+            if (seen[norm])
+                continue
+            seen[norm] = true
+            if (lookupSubjectCache(p, activeTransition) !== null)
+                continue
+            added.push({
+                path: p,
+                isAnimated: it.kind === "we" || p.toLowerCase().endsWith(".gif"),
+                title: it.title || "",
+                tags: Array.isArray(it.tags) ? it.tags.join(",") : ""
+            })
+        }
+        if (added.length === 0)
+            return
+        const merged = added.slice()
+        const oldQ = subjectPrewarmQueue || []
+        for (let i = 0; i < oldQ.length && merged.length < 6; i++) {
+            const q = oldQ[i]
+            if (!q || seen[normalizePath(q.path)])
+                continue
+            seen[normalizePath(q.path)] = true
+            merged.push(q)
+        }
+        subjectPrewarmQueue = merged
+        subjectPrewarmTimer.restart()
+    }
+
+    function drainSubjectPrewarmQueue() {
+        if (subjectPrewarmBusy || subjectPrepProc.running || transitionOverlay.active)
+            return
+        let q = (subjectPrewarmQueue || []).slice()
+        let next = null
+        while (q.length > 0) {
+            const cand = q.shift()
+            if (!cand || !cand.path || !FileStore.exists(cand.path))
+                continue
+            const cNorm = normalizePath(cand.path)
+            if ((subjectPrewarmFailed[cNorm] || 0) >= 2)
+                continue
+            if (lookupSubjectCache(cand.path, activeTransition) !== null)
+                continue
+            next = cand
+            break
+        }
+        subjectPrewarmQueue = q
+        if (!next)
+            return
+        const nextNorm = normalizePath(next.path)
+        if (subjectWorkerPort > 0 && subjectWorkerToken !== "") {
+            subjectPrewarmBusy = true
+            postSubjectWorkerPrepare(
+                next.path,
+                activeTransition,
+                !!next.isAnimated,
+                next.title || "",
+                next.tags || "",
+                "",
+                false,
+                true,
+                d => {
+                    subjectPrewarmBusy = false
+                    if (d && d.ok && !d.gridOnly && d.cutoutPath && FileStore.exists(d.cutoutPath)) {
+                        const tagged = Object.assign({}, d, { _title: next.title || "", _tags: next.tags || "" })
+                        const copy = Object.assign({}, wallpapers.subjectCache)
+                        copy[nextNorm] = tagged
+                        wallpapers.subjectCache = copy
+                        if (wallpapers.subjectPrewarmFailed[nextNorm]) {
+                            const fCopy = Object.assign({}, wallpapers.subjectPrewarmFailed)
+                            delete fCopy[nextNorm]
+                            wallpapers.subjectPrewarmFailed = fCopy
+                        }
+                    } else if (!d || !d.ok) {
+                        const fCopy = Object.assign({}, wallpapers.subjectPrewarmFailed)
+                        fCopy[nextNorm] = (fCopy[nextNorm] || 0) + 1
+                        wallpapers.subjectPrewarmFailed = fCopy
+                    }
+                    Qt.callLater(drainSubjectPrewarmQueue)
+                },
+                (isAppErr) => {
+                    subjectPrewarmBusy = false
+                    const fCopy = Object.assign({}, wallpapers.subjectPrewarmFailed)
+                    const fails = (fCopy[nextNorm] || 0) + 1
+                    fCopy[nextNorm] = fails
+                    wallpapers.subjectPrewarmFailed = fCopy
+                    if (!isAppErr) {
+                        if (fails < 2) {
+                            const rq = (subjectPrewarmQueue || []).slice()
+                            rq.unshift(next)
+                            subjectPrewarmQueue = rq.slice(0, 6)
+                        }
+                        ensureSubjectWorker(true)
+                    } else {
+                        Qt.callLater(drainSubjectPrewarmQueue)
+                    }
+                }
+            )
+            return
+        }
+        if (subjectWorkerStarting || subjectWorkerStartProc.running) {
+            const rq = (subjectPrewarmQueue || []).slice()
+            rq.unshift(next)
+            subjectPrewarmQueue = rq.slice(0, 6)
+            return
+        }
+        ensureSubjectWorker(false)
+        const rq2 = (subjectPrewarmQueue || []).slice()
+        rq2.unshift(next)
+        subjectPrewarmQueue = rq2.slice(0, 6)
+    }
+
+    function postSubjectWorkerPrepare(imgPath: string, mode: string, isAnimated: bool, titleText: string, tagsText: string, oldPath: string, gridOnly: bool, allowDownload: bool, onOk: var, onErr: var) {
+        const xhr = new XMLHttpRequest()
+        let settled = false
+        const guardTimer = subjectXhrTimerComp.createObject(wallpapers, {
+            interval: allowDownload ? 25000 : 12000
+        })
+        const finishTimer = () => {
+            if (guardTimer) {
+                guardTimer.stop()
+                guardTimer.destroy()
+            }
+        }
+        if (guardTimer) {
+            guardTimer.timedOut.connect(() => {
+                if (settled) return
+                settled = true
+                finishTimer()
+                try { xhr.abort() } catch (e) {}
+                subjectWorkerPort = 0
+                subjectWorkerToken = ""
+                if (typeof onErr === "function")
+                    onErr(false)
+            })
+        }
+        xhr.open("POST", "http://127.0.0.1:" + subjectWorkerPort + "/prepare?t=" + encodeURIComponent(subjectWorkerToken))
+        xhr.setRequestHeader("Content-Type", "application/json")
+        const scr = wallpapers.Screen
+        const aspect = (scr && scr.height > 0) ? (scr.width / scr.height) : (16.0 / 9.0)
+        xhr.onreadystatechange = function() {
+            if (xhr.readyState !== XMLHttpRequest.DONE || settled)
+                return
+            settled = true
+            finishTimer()
+            if (xhr.status === 200) {
+                try {
+                    const parsed = JSON.parse(xhr.responseText || "{}")
+                    if (typeof onOk === "function")
+                        onOk(parsed)
+                    return
+                } catch (e) {}
+            }
+            // Distinguish HTTP 400/500 application errors (live worker, bad image) from dead worker / auth failure
+            if (xhr.status === 400 || xhr.status === 404 || xhr.status === 500) {
+                if (typeof onErr === "function")
+                    onErr(true)
+                return
+            }
+            // Connection refused (0), 403 stale token, or dead worker -> invalidate port and notify caller to respawn
+            subjectWorkerPort = 0
+            subjectWorkerToken = ""
+            if (typeof onErr === "function")
+                onErr(false)
+        }
+        if (guardTimer)
+            guardTimer.start()
+        xhr.send(JSON.stringify({
+            path: imgPath,
+            mode: mode || "",
+            title: titleText || "",
+            tags: tagsText || "",
+            animated: !!isAnimated,
+            recent: recentAutoTransitions || [],
+            oldPath: (oldPath && FileStore.exists(oldPath)) ? oldPath : "",
+            aspect: aspect,
+            gridOnly: !!gridOnly,
+            allowDownload: !!allowDownload
+        }))
+    }
+
+    function postSubjectWorkerCapture(outPath: string, bboxStr: string, onOk: var, onErr: var) {
+        const xhr = new XMLHttpRequest()
+        let settled = false
+        const guardTimer = subjectXhrTimerComp.createObject(wallpapers, {
+            interval: 6000
+        })
+        const finishTimer = () => {
+            if (guardTimer) {
+                guardTimer.stop()
+                guardTimer.destroy()
+            }
+        }
+        if (guardTimer) {
+            guardTimer.timedOut.connect(() => {
+                if (settled) return
+                settled = true
+                finishTimer()
+                try { xhr.abort() } catch (e) {}
+                subjectWorkerPort = 0
+                subjectWorkerToken = ""
+                if (typeof onErr === "function")
+                    onErr(false)
+            })
+        }
+        xhr.open("POST", "http://127.0.0.1:" + subjectWorkerPort + "/capture?t=" + encodeURIComponent(subjectWorkerToken))
+        xhr.setRequestHeader("Content-Type", "application/json")
+        xhr.onreadystatechange = function() {
+            if (xhr.readyState !== XMLHttpRequest.DONE || settled)
+                return
+            settled = true
+            finishTimer()
+            if (xhr.status === 200) {
+                try {
+                    const parsed = JSON.parse(xhr.responseText || "{}")
+                    if (typeof onOk === "function")
+                        onOk(parsed)
+                    return
+                } catch (e) {}
+            }
+            if (xhr.status === 400 || xhr.status === 500) {
+                if (typeof onErr === "function")
+                    onErr(true)
+                return
+            }
+            subjectWorkerPort = 0
+            subjectWorkerToken = ""
+            if (typeof onErr === "function")
+                onErr(false)
+        }
+        if (guardTimer)
+            guardTimer.start()
+        xhr.send(JSON.stringify({ outPath: outPath, bbox: bboxStr || "" }))
+    }
+
+    function buildSubjectPrepCmd(script: string, imgPath: string, forActiveJob: bool, isAnimated: bool, titleText: string, tagsText: string, oldPath: string, gridOnly: bool, mode: string): var {
+        const cmd = ["python", "-B", script, "--prepare", imgPath]
+        if (mode && mode !== "") {
+            cmd.push("--mode")
+            cmd.push(mode)
+        }
         if (forActiveJob)
             cmd.push("--no-download")
         if (gridOnly)
@@ -2273,41 +2653,69 @@ Item {
         return cmd
     }
 
-    function runSubjectPrep(imgPath: string, forActiveJob: bool, isAnimated: bool, jobId: int, titleText: string, tagsText: string, oldPath: string, gridOnly: bool) {
+    function runSubjectPrep(imgPath: string, forActiveJob: bool, isAnimated: bool, jobId: int, titleText: string, tagsText: string, oldPath: string, gridOnly: bool, mode: string) {
         const script = widgetFile("subject-cutout.py")
+        const effMode = mode || activeTransition || ""
         if (script === "" || imgPath === "") {
             if (forActiveJob)
                 launchPendingTransitionOverlay(null, jobId)
             return
         }
         if (!forActiveJob) {
-            // Background hover prewarm runs on its own Process so it NEVER blocks an active click!
-            // If busy, coalesce into a 1-slot pending queue so the currently hovered item always prewarms next!
-            if (subjectPrewarmProc.running || subjectPrepProc.running) {
-                subjectPrewarmProc.queuedPrewarm = {
-                    path: imgPath,
-                    isAnimated: !!isAnimated,
-                    title: titleText || "",
-                    tags: tagsText || ""
+            scheduleSubjectPrewarm(imgPath, isAnimated, titleText, tagsText)
+            return
+        }
+        // Active click: prefer warm localhost RTX GPU worker (~110ms cold, ~2ms cached, auto-dedups in-flight prewarm!)
+        if (subjectWorkerPort > 0 && subjectWorkerToken !== "") {
+            postSubjectWorkerPrepare(
+                imgPath,
+                effMode,
+                isAnimated,
+                titleText,
+                tagsText,
+                oldPath,
+                !!gridOnly,
+                false,
+                d => {
+                    if (d && d.desktopLayout && typeof d.desktopLayout === "object")
+                        wallpapers.desktopWallpaperLayout = d.desktopLayout
+                    if (d && d.ok && !d.gridOnly && d.cutoutPath && FileStore.exists(d.cutoutPath)) {
+                        const tagged = Object.assign({}, d, { _title: titleText || "", _tags: tagsText || "" })
+                        const copy = Object.assign({}, wallpapers.subjectCache)
+                        copy[wallpapers.normalizePath(imgPath)] = tagged
+                        wallpapers.subjectCache = copy
+                    } else if (d && d.ok && d.gridOnly && d.width > 0 && d.height > 0) {
+                        const normImg = wallpapers.normalizePath(imgPath)
+                        const existing = wallpapers.subjectCache[normImg]
+                        if (!existing || !existing.width || !existing.height) {
+                            const copy = Object.assign({}, wallpapers.subjectCache)
+                            copy[normImg] = Object.assign({}, existing || {}, { width: d.width, height: d.height, colorGrid: d.colorGrid || (existing && existing.colorGrid) || null })
+                            wallpapers.subjectCache = copy
+                        }
+                    }
+                    launchPendingTransitionOverlay((d && d.ok) ? d : null, jobId)
+                },
+                (isAppErr) => {
+                    // If the worker died (not a 400/500 bad image), respawn fresh & fall back to CLI
+                    if (!isAppErr)
+                        ensureSubjectWorker(true)
+                    if (!isAppErr && !subjectPrepProc.running) {
+                        subjectPrepProc.targetPath = imgPath
+                        subjectPrepProc.targetTitle = titleText || ""
+                        subjectPrepProc.targetTags = tagsText || ""
+                        subjectPrepProc.jobId = jobId
+                        subjectPrepProc.command = buildSubjectPrepCmd(script, imgPath, true, isAnimated, titleText, tagsText, oldPath, !!gridOnly, effMode)
+                        subjectPrepProc.run()
+                    } else {
+                        launchPendingTransitionOverlay(null, jobId)
+                    }
                 }
-                return
-            }
-            subjectPrewarmProc.queuedPrewarm = null
-            subjectPrewarmProc.targetPath = imgPath
-            subjectPrewarmProc.targetTitle = titleText || ""
-            subjectPrewarmProc.targetTags = tagsText || ""
-            subjectPrewarmProc.upgradedJobId = -1
-            subjectPrewarmProc.command = buildSubjectPrepCmd(script, imgPath, false, isAnimated, titleText, tagsText, "", false)
-            subjectPrewarmProc.run()
+            )
             return
         }
-        // Active click: if background prewarm is already preparing THIS exact image, upgrade it in-place!
-        if (!gridOnly && subjectPrewarmProc.running && normalizePath(subjectPrewarmProc.targetPath) === normalizePath(imgPath)) {
-            subjectPrewarmProc.upgradedJobId = jobId
-            return
-        }
+        // Warm worker not yet up: launch it for all future clicks AND run CLI fallback immediately!
+        ensureSubjectWorker(false)
         if (subjectPrepProc.running) {
-            // Prior active prep is still running for an older job; fall back cleanly for this click
             launchPendingTransitionOverlay(null, jobId)
             return
         }
@@ -2315,7 +2723,7 @@ Item {
         subjectPrepProc.targetTitle = titleText || ""
         subjectPrepProc.targetTags = tagsText || ""
         subjectPrepProc.jobId = jobId
-        subjectPrepProc.command = buildSubjectPrepCmd(script, imgPath, true, isAnimated, titleText, tagsText, oldPath, !!gridOnly)
+        subjectPrepProc.command = buildSubjectPrepCmd(script, imgPath, true, isAnimated, titleText, tagsText, oldPath, !!gridOnly, effMode)
         subjectPrepProc.run()
     }
 
@@ -2354,7 +2762,7 @@ Item {
             return
         pendingTransitionJob = null
         pendingCommitFn = job.commitFn
-        const m = meta || subjectCache[normalizePath(job.newPath)] || null
+        const m = meta || lookupSubjectCache(job.newPath, job.mode) || null
         let resolvedMode = job.mode
         let autoReason = ""
         if (job.mode === "auto") {
@@ -2379,6 +2787,9 @@ Item {
         const subSc = (m && typeof m.subjectScore === "number")
             ? m.subjectScore
             : ((m && m.cvMetrics && typeof m.cvMetrics.subject_score === "number") ? m.cvMetrics.subject_score : 0.75)
+        const effLayout = (m && m.desktopLayout && typeof m.desktopLayout === "object")
+            ? m.desktopLayout
+            : wallpapers.desktopWallpaperLayout
 
         transitionOverlay.play({
             screen: wallpapers.Screen,
@@ -2395,6 +2806,12 @@ Item {
             subjectScore: subSc,
             oldColorGrid: oldGrid,
             newColorGrid: newGrid,
+            desktopLayout: effLayout,
+            oldIsStatic: !!job.oldIsStatic,
+            newOrigWidth: (m && m.width) ? Number(m.width) : 0,
+            newOrigHeight: (m && m.height) ? Number(m.height) : 0,
+            oldOrigWidth: (oldCached && oldCached.width) ? Number(oldCached.width) : 0,
+            oldOrigHeight: (oldCached && oldCached.height) ? Number(oldCached.height) : 0,
             waitForCommit: !!job.waitForCommit,
             isLiveCommit: !!job.isAnimated,
             commitToken: job.commitToken || 0
@@ -2414,46 +2831,33 @@ Item {
         return norm === "" ? qsTr("None") : norm
     }
 
-    function cycleTransition() {
-        const order = [
-            "subject-scan", "photo-cutout", "drawing", "slat-turn", "crop-relay",
-            "sunlit-arcade", "paper-heart", "sand-bloom", "sand-maelstrom", "sand-mobius",
-            "sand-galaxy", "sand-tornado", "voronoi-shatter", "ink-splash", "glitch",
-            "chromatic-bloom", "iris", "mosaic-tumble", "polar-function", "bounce",
-            "crossfade", "random", "sweep", ""
-        ]
-        const legacy = { "subject-pop": "photo-cutout", "slats": "slat-turn", "sketch": "drawing", "fade": "crossfade", "sand": "sand-bloom" }
-        const cur = legacy[activeTransition] || activeTransition
-        const idx = order.indexOf(cur)
-        activeTransition = order[(idx + 1) % order.length]
-        if (isFancyTransition(activeTransition) && activeTransitionDuration < 900)
-            activeTransitionDuration = 1200
-        saveFolders()
-        showToast(qsTr("Transition: %1").arg(transitionLabel(activeTransition)))
-    }
-
     function continueTransitionAfterOld(jobId: int) {
         const job = pendingTransitionJob
         if (!job || job.id !== jobId)
             return
-        const cached = subjectCache[normalizePath(job.newPath)] || null
+        const cached = lookupSubjectCache(job.newPath, job.mode)
         // Include "auto" so Smart Auto ALWAYS gets oldColorGrid when selecting any sand-* mode!
         const isSand = job.mode === "auto" || job.mode === "sand" || job.mode.startsWith("sand-")
-        const oldCached = job.oldPath ? (subjectCache[normalizePath(job.oldPath)] || null) : null
+        const oldCached = job.oldPath ? (subjectCache[normalizePath(job.oldPath)] || lookupSubjectCache(job.oldPath, "")) : null
+        const fitM = (desktopWallpaperLayout && desktopWallpaperLayout.fitMode) ? String(desktopWallpaperLayout.fitMode) : "fill"
+        const needOrigDims = !job.isAnimated && (fitM === "center" || fitM === "tile") && !(cached && cached.width > 0 && cached.height > 0)
         const needOldGrid = isSand && !job.oldColorGrid && !(oldCached && oldCached.colorGrid) && job.oldPath !== ""
-        const needPrep = transitionNeedsPrep(job.mode, job.newPath)
+        const needPrep = transitionNeedsPrep(job.mode, job.newPath) || needOrigDims
         const autoMetaMatch = cached && Array.isArray(cached.recommendations) && cached.recommendations.length > 0
             && (cached._title || "") === (job.title || "")
             && (cached._tags || "") === (job.tags || "")
-        const hasFreshMeta = cached && cached.colorGrid && cached.framePath && FileStore.exists(cached.framePath)
+        const hasFreshMeta = cached
+            && (!isSand || !!cached.colorGrid)
+            && subjectRecordValidFor(cached, job.newPath, job.mode)
             && !needOldGrid
+            && !needOrigDims
             && (job.mode !== "auto" || autoMetaMatch || (job.title === "" && job.tags === ""))
         if ((hasFreshMeta || !needPrep) && !needOldGrid) {
             launchPendingTransitionOverlay(cached, jobId)
         } else {
-            // Sand-only transitions only need fast 25ms colorGrid + oldColorGrid (skip 2.5s neural cutout!)
+            // Sand/dims-only transitions only need fast ~15ms colorGrid + dims (skip neural cutout!)
             const onlyGrid = !transitionNeedsSubject(job.mode) && !String(job.newPath || "").toLowerCase().endsWith(".gif")
-            runSubjectPrep(job.newPath, true, !!job.isAnimated, jobId, job.title || "", job.tags || "", needOldGrid ? job.oldPath : "", onlyGrid)
+            runSubjectPrep(job.newPath, true, !!job.isAnimated, jobId, job.title || "", job.tags || "", needOldGrid ? job.oldPath : "", onlyGrid, job.mode)
         }
     }
 
@@ -2501,8 +2905,10 @@ Item {
         }
         const hasValidStaticOld = staticOldFile !== ""
         const hasValidWeOld = weActive && weActivePreviewPath !== "" && FileStore.exists(weActivePreviewPath)
+        const fitM = (desktopWallpaperLayout && desktopWallpaperLayout.fitMode) ? String(desktopWallpaperLayout.fitMode) : "fill"
+        const needOrigPixels = (fitM === "center" || fitM === "tile")
         const directOldPath = hasValidStaticOld
-            ? (galleryHdThumbForPath(staticOldFile) || staticOldFile)
+            ? ((!needOrigPixels && galleryHdThumbForPath(staticOldFile)) || staticOldFile)
             : (hasValidWeOld ? weActivePreviewPath : "")
         const job = {
             id: jobId,
@@ -2510,6 +2916,7 @@ Item {
             mode: resolved,
             newPath: cleanNew,
             oldPath: directOldPath,
+            oldIsStatic: hasValidStaticOld,
             oldColorGrid: null,
             title: titleText || "",
             tags: tagsText || "",
@@ -2639,7 +3046,7 @@ Item {
         const normFile = normalizePath(filePath)
         const normCache = normalizePath(whCacheDir) + "\\"
         const isTemp = normFile.startsWith(normCache)
-        const needWeClose = weActive || (weRunning && intentKind === "we")
+        const needWeClose = weActive || weCloseProc.running || (weRunning && intentKind === "we")
 
         // Preferred async off-main-thread path for all-monitors static wallpapers:
         // avoids Qt MainThread stalls on large 5K PNGs, auto-converts CMYK JPEGs (zero COMError!),
@@ -2657,11 +3064,8 @@ Item {
                         desktopPicker.dismiss()
                 }
                 const startedWeClose = closeWeWallpaper(screen, false, weGlobalSettings.autostart !== false, filePath, commitToken)
-                if (startedWeClose) {
-                    weCloseProc.appliedStaticPath = filePath
-                    weCloseProc.appliedIsTemp = isTemp
+                if (startedWeClose)
                     return true
-                }
             }
             if (weSteamBridgePath !== "" && FileStore.exists(weSteamBridgePath)) {
                 lastAppliedImagePath = filePath
@@ -2720,7 +3124,9 @@ Item {
         if (screen < 0 && activeTransition !== "" && (isFancyTransition(activeTransition) || switchingFromWe)) {
             const parts = String(filePath).replace(/\\/g, "/").split("/")
             const fallbackName = parts[parts.length - 1].replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ")
-            const fastPreview = galleryHdThumbForPath(filePath) || filePath
+            const fitM = (desktopWallpaperLayout && desktopWallpaperLayout.fitMode) ? String(desktopWallpaperLayout.fitMode) : "fill"
+            const needOrigPixels = (fitM === "center" || fitM === "tile")
+            const fastPreview = (!needOrigPixels && galleryHdThumbForPath(filePath)) || filePath
             // Always waitForCommit=true so TransitionOverlay holds finalHold until Windows
             // finishes applying & settling the new desktop wallpaper (zero flash-back to old image!).
             startFancyTransition(fastPreview, titleText || fallbackName, "STATIC", tok => {
@@ -3038,6 +3444,11 @@ Item {
             if (weCloseProc.running) {
                 weCloseProc.autostartOffAfter = false
                 weCloseProc.staticAfterClose = ""
+                weCloseProc.staticAfterCloseIsTemp = false
+                weCloseProc.staticAfterCloseToken = 0
+                weCloseProc.appliedStaticPath = ""
+                weCloseProc.appliedIsTemp = false
+                weCloseProc.commitToken = 0
             }
             pendingWeApply = { item: item, screen: screen, commitToken: commitToken || 0, direct: true }
             return
@@ -3136,10 +3547,12 @@ Item {
         if (weCloseProc.running) {
             if (autostartOffAfter)
                 weCloseProc.autostartOffAfter = true
-            if (staticAfterClose)
+            if (staticAfterClose) {
                 weCloseProc.staticAfterClose = staticAfterClose
+                weCloseProc.staticAfterCloseIsTemp = normalizePath(staticAfterClose).startsWith(normalizePath(whCacheDir) + "\\")
+            }
             if (commitToken > 0)
-                weCloseProc.commitToken = commitToken
+                weCloseProc.staticAfterCloseToken = commitToken
             return true
         }
         if (!weInstalled || (!weRunning && !weActive))
@@ -3151,8 +3564,10 @@ Item {
         weCloseProc.closedAll = screen < 0
         weCloseProc.autostartOffAfter = !!autostartOffAfter
         weCloseProc.staticAfterClose = staticAfterClose || ""
-        weCloseProc.appliedStaticPath = staticAfterClose || ""
-        weCloseProc.appliedIsTemp = staticAfterClose ? normalizePath(staticAfterClose).startsWith(normalizePath(whCacheDir) + "\\") : false
+        weCloseProc.appliedStaticPath = ""
+        weCloseProc.appliedIsTemp = false
+        weCloseProc.staticAfterCloseIsTemp = false
+        weCloseProc.staticAfterCloseToken = 0
         weCloseProc.commitToken = commitToken || 0
         const args = [
             "powershell", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
@@ -3164,6 +3579,8 @@ Item {
         } else if (staticAfterClose && staticAfterClose !== "" && FileStore.exists(staticAfterClose)) {
             args.push("-SetStatic", staticAfterClose)
             weCloseProc.staticAfterClose = ""
+            weCloseProc.appliedStaticPath = staticAfterClose
+            weCloseProc.appliedIsTemp = normalizePath(staticAfterClose).startsWith(normalizePath(whCacheDir) + "\\")
         }
         if (screen < 0) {
             weActive = false
@@ -4312,6 +4729,7 @@ Item {
         loadFavoriteAuthors()
         loadFavoriteUploaders()
         loadFolders()
+        loadSubjectDiskIndex(false)
         loadWallhavenConfig()
         loadHidden()
         loadWePlaybackState()
@@ -4602,13 +5020,17 @@ Item {
             return
         }
         desktopPicker = desktopPickerComp.createObject(null, {
+            wallpapers: wallpapers,
+            library: library,
             screenName: screen.name,
             screenArea: dRect
-        }) as DesktopPicker
+        }) as DesktopPickerWindow
     }
 
     // Full boxed Wallpapers Manager window (Ctrl+Alt+M or Control Center -> Wallpapers)
     function openManagerWindow() {
+        if (isFancyTransition(activeTransition))
+            ensureSubjectWorker(false)
         ensureWindowForMode("manager", "")
     }
 
@@ -4652,10 +5074,6 @@ Item {
             return
         }
         openUniversalSettingsWindow("bar")
-    }
-
-    function toggleGallery() {
-        toggleDesktopPicker()
     }
 
     MediaController {
@@ -4734,6 +5152,8 @@ Item {
             targetPath = ""
             commitToken = 0
             let ok = !!(d && d.ok)
+            if (d && d.desktopLayout && typeof d.desktopLayout === "object")
+                wallpapers.desktopWallpaperLayout = d.desktopLayout
             if (d && d.weStopped) {
                 wallpapers.weActive = false
                 wallpapers.weActiveProjectPath = ""
@@ -4747,11 +5167,13 @@ Item {
                 wallpapers.suppressNativeTransition = false
                 ranLib = ok
             }
-            if (ok)
-                wallpapers.finalizeStaticApply(p, tmp, dis, autoOff, !ranLib)
             if (tok > 0)
                 transitionOverlay.notifyCommitDone(tok)
-            drainQueuedStaticSet()
+            const hasQueued = queuedPath !== ""
+            if (ok)
+                wallpapers.finalizeStaticApply(p, tmp, dis, autoOff, !ranLib)
+            if (hasQueued)
+                drainQueuedStaticSet()
         }
 
         function drainQueuedStaticSet() {
@@ -4831,69 +5253,45 @@ Item {
                 wallpapers.pendingWeHdExtract = false
                 wallpapers.triggerWeHdBatchExtract()
             }
+            wallpapers.drainSubjectPrewarmQueue()
+        }
+    }
+
+    Process {
+        id: subjectWorkerStartProc
+
+        format: "json"
+        timeout: 8000
+        onFailed: {
+            wallpapers.subjectWorkerStarting = false
+        }
+        onFinished: {
+            wallpapers.subjectWorkerStarting = false
+            const d = subjectWorkerStartProc.data
+            if (d && d.ok && d.port > 0 && d.token) {
+                wallpapers.subjectWorkerPort = Number(d.port)
+                wallpapers.subjectWorkerToken = String(d.token)
+                wallpapers.drainSubjectPrewarmQueue()
+            }
+        }
+    }
+
+    Component {
+        id: subjectXhrTimerComp
+
+        Timer {
+            signal timedOut()
+            repeat: false
+            onTriggered: timedOut()
         }
     }
 
     Timer {
         id: subjectPrewarmTimer
 
-        interval: 120
+        interval: 45
         repeat: false
-        onTriggered: {
-            if (wallpapers.prewarmTargetPath !== "")
-                wallpapers.runSubjectPrep(
-                    wallpapers.prewarmTargetPath,
-                    false,
-                    wallpapers.prewarmIsAnimated,
-                    -1,
-                    wallpapers.prewarmTitle,
-                    wallpapers.prewarmTags,
-                    "",
-                    false
-                )
-        }
-    }
-
-    Process {
-        id: subjectPrewarmProc
-
-        property string targetPath: ""
-        property string targetTitle: ""
-        property string targetTags: ""
-        property int upgradedJobId: -1
-        property var queuedPrewarm: null
-
-        format: "json"
-        timeout: 30000
-        onFailed: {
-            const uid = upgradedJobId
-            upgradedJobId = -1
-            if (uid > 0)
-                wallpapers.launchPendingTransitionOverlay(null, uid)
-            drainQueuedPrewarm()
-        }
-        onFinished: {
-            const d = subjectPrewarmProc.data
-            const uid = upgradedJobId
-            upgradedJobId = -1
-            if (d && d.ok && !d.gridOnly && targetPath !== "") {
-                const tagged = Object.assign({}, d, { _title: targetTitle, _tags: targetTags })
-                const copy = Object.assign({}, wallpapers.subjectCache)
-                copy[wallpapers.normalizePath(targetPath)] = tagged
-                wallpapers.subjectCache = copy
-            }
-            if (uid > 0)
-                wallpapers.launchPendingTransitionOverlay((d && d.ok) ? d : null, uid)
-            drainQueuedPrewarm()
-        }
-
-        function drainQueuedPrewarm() {
-            const q = queuedPrewarm
-            queuedPrewarm = null
-            if (!q || !q.path || wallpapers.subjectCache[wallpapers.normalizePath(q.path)] || !FileStore.exists(q.path))
-                return
-            wallpapers.runSubjectPrep(q.path, false, !!q.isAnimated, -1, q.title || "", q.tags || "", "", false)
-        }
+        onTriggered: wallpapers.drainSubjectPrewarmQueue()
     }
 
     Process {
@@ -4916,14 +5314,25 @@ Item {
             const d = subjectPrepProc.data
             const jid = jobId
             jobId = -1
+            if (d && d.desktopLayout && typeof d.desktopLayout === "object")
+                wallpapers.desktopWallpaperLayout = d.desktopLayout
             if (d && d.ok && !d.gridOnly && targetPath !== "") {
                 const tagged = Object.assign({}, d, { _title: targetTitle, _tags: targetTags })
                 const copy = Object.assign({}, wallpapers.subjectCache)
                 copy[wallpapers.normalizePath(targetPath)] = tagged
                 wallpapers.subjectCache = copy
+            } else if (d && d.ok && d.gridOnly && d.width > 0 && d.height > 0 && targetPath !== "") {
+                const normImg = wallpapers.normalizePath(targetPath)
+                const existing = wallpapers.subjectCache[normImg]
+                if (!existing || !existing.width || !existing.height) {
+                    const copy = Object.assign({}, wallpapers.subjectCache)
+                    copy[normImg] = Object.assign({}, existing || {}, { width: d.width, height: d.height, colorGrid: d.colorGrid || (existing && existing.colorGrid) || null })
+                    wallpapers.subjectCache = copy
+                }
             }
             if (jid > 0)
                 wallpapers.launchPendingTransitionOverlay((d && d.ok) ? d : null, jid)
+            wallpapers.drainSubjectPrewarmQueue()
         }
     }
 
@@ -4941,19 +5350,54 @@ Item {
                 return
             desktopCaptureProc.outPath = capPath
             desktopCaptureProc.jobId = jobId
-            const cmd = ["python", scriptPath, "--capture", capPath]
             const scr = wallpapers.Screen
+            let bboxStr = ""
             if (scr && scr.width > 0 && scr.height > 0) {
                 const dpr = Math.max(1.0, scr.devicePixelRatio || 1.0)
                 const bx = Math.round((scr.virtualX || 0) * dpr)
                 const by = Math.round((scr.virtualY || 0) * dpr)
                 const bw = Math.round(scr.width * dpr)
                 const bh = Math.round(scr.height * dpr)
-                cmd.push("--bbox")
-                cmd.push(`${bx},${by},${bw},${bh}`)
+                bboxStr = `${bx},${by},${bw},${bh}`
             }
-            desktopCaptureProc.command = cmd
-            desktopCaptureProc.run()
+            const capJid = jobId
+            const capOut = capPath
+            const runCliCap = () => {
+                const cmd = ["python", "-B", scriptPath, "--capture", capOut]
+                if (bboxStr !== "") {
+                    cmd.push("--bbox")
+                    cmd.push(bboxStr)
+                }
+                desktopCaptureProc.command = cmd
+                desktopCaptureProc.run()
+            }
+            if (wallpapers.subjectWorkerPort > 0 && wallpapers.subjectWorkerToken !== "") {
+                wallpapers.postSubjectWorkerCapture(
+                    capOut,
+                    bboxStr,
+                    d => {
+                        if (d && d.desktopLayout && typeof d.desktopLayout === "object")
+                            wallpapers.desktopWallpaperLayout = d.desktopLayout
+                        if (wallpapers.pendingTransitionJob && wallpapers.pendingTransitionJob.id === capJid) {
+                            if (d && d.ok && capOut !== "") {
+                                wallpapers.pendingTransitionJob.oldPath = capOut
+                                wallpapers.pendingTransitionJob.oldIsStatic = !!d.isStatic
+                                if (d.width > 0 && d.height > 0) {
+                                    const copy = Object.assign({}, wallpapers.subjectCache)
+                                    copy[wallpapers.normalizePath(capOut)] = Object.assign({}, copy[wallpapers.normalizePath(capOut)] || {}, { width: d.width, height: d.height, colorGrid: d.colorGrid || null })
+                                    wallpapers.subjectCache = copy
+                                }
+                                if (d.colorGrid)
+                                    wallpapers.pendingTransitionJob.oldColorGrid = d.colorGrid
+                            }
+                            wallpapers.continueTransitionAfterOld(capJid)
+                        }
+                    },
+                    runCliCap
+                )
+            } else {
+                runCliCap()
+            }
         }
     }
 
@@ -4975,9 +5419,17 @@ Item {
             const d = desktopCaptureProc.data
             const jid = jobId
             jobId = -1
+            if (d && d.desktopLayout && typeof d.desktopLayout === "object")
+                wallpapers.desktopWallpaperLayout = d.desktopLayout
             if (wallpapers.pendingTransitionJob && wallpapers.pendingTransitionJob.id === jid) {
                 if (d && d.ok && outPath !== "") {
                     wallpapers.pendingTransitionJob.oldPath = outPath
+                    wallpapers.pendingTransitionJob.oldIsStatic = !!d.isStatic
+                    if (d.width > 0 && d.height > 0) {
+                        const copy = Object.assign({}, wallpapers.subjectCache)
+                        copy[wallpapers.normalizePath(outPath)] = Object.assign({}, copy[wallpapers.normalizePath(outPath)] || {}, { width: d.width, height: d.height, colorGrid: d.colorGrid || null })
+                        wallpapers.subjectCache = copy
+                    }
                     if (d.colorGrid)
                         wallpapers.pendingTransitionJob.oldColorGrid = d.colorGrid
                 }
@@ -5116,6 +5568,8 @@ Item {
                 }
             }
             wallpapers.weSteamRunning = !!d.steamRunning
+            if (d.desktopLayout && typeof d.desktopLayout === "object")
+                wallpapers.desktopWallpaperLayout = d.desktopLayout
             wallpapers.weDir = d.weDir || ""
             wallpapers.weExePath = d.exePath || ""
             wallpapers.weSteamBridgePath = d.steamBridgePath || ""
@@ -5325,6 +5779,7 @@ Item {
         onFailed: {
             const tok = commitToken
             commitToken = 0
+            hadOverlay = false
             console.warn("wallpaper-engine.ps1 -Apply", weApplyProc.error)
             wallpapers.weActive = prevActive
             wallpapers.weActiveProjectPath = prevProjectPath
@@ -5351,8 +5806,10 @@ Item {
             const usedOverlay = hadOverlay
             commitToken = 0
             hadOverlay = false
-            transitionOverlay.notifyCommitDone(tok)
             const d = weApplyProc.data
+            if (d && d.desktopLayout && typeof d.desktopLayout === "object")
+                wallpapers.desktopWallpaperLayout = d.desktopLayout
+            transitionOverlay.notifyCommitDone(tok)
             if (d && d.ok && !wallpapers.pendingWeClose) {
                 wallpapers.weRunning = true
                 wallpapers.weActive = true
@@ -5424,6 +5881,8 @@ Item {
         property bool closedAll: true
         property bool autostartOffAfter: false
         property string staticAfterClose: ""
+        property bool staticAfterCloseIsTemp: false
+        property int staticAfterCloseToken: 0
         property string appliedStaticPath: ""
         property bool appliedIsTemp: false
         property int commitToken: 0
@@ -5434,22 +5893,28 @@ Item {
             const tok = commitToken
             const appP = appliedStaticPath
             const appTmp = appliedIsTemp
+            const queuedP = staticAfterClose
+            const queuedTmp = staticAfterCloseIsTemp
+            const queuedTok = staticAfterCloseToken
             commitToken = 0
             appliedStaticPath = ""
             appliedIsTemp = false
+            staticAfterClose = ""
+            staticAfterCloseIsTemp = false
+            staticAfterCloseToken = 0
             console.warn("wallpaper-engine.ps1 -Close", weCloseProc.error)
-            transitionOverlay.notifyCommitDone(tok)
             if (autostartOffAfter) {
                 autostartOffAfter = false
                 if (wallpapers.intentKind === "static" && wallpapers.weGlobalSettings.autostart !== false)
                     wallpapers.setWeAutostart(false)
             }
-            if (staticAfterClose !== "") {
-                const p = staticAfterClose
-                staticAfterClose = ""
-                wallpapers.setStaticStraight(p)
-            } else if (appP !== "" && FileStore.exists(appP)) {
-                wallpapers.runAsyncStaticSet(appP, appTmp, false, false, 0, 0)
+            if (queuedP !== "" && FileStore.exists(queuedP)) {
+                wallpapers.runAsyncStaticSet(queuedP, queuedTmp, false, false, queuedTok > 0 ? queuedTok : tok, -1)
+            } else {
+                if (tok > 0)
+                    transitionOverlay.notifyCommitDone(tok)
+                if (appP !== "" && FileStore.exists(appP))
+                    wallpapers.runAsyncStaticSet(appP, appTmp, false, false, 0, 0)
             }
             if (wallpapers.pendingWeApply) {
                 const next = wallpapers.pendingWeApply
@@ -5467,10 +5932,18 @@ Item {
             const tok = commitToken
             const appP = appliedStaticPath
             const appTmp = appliedIsTemp
+            const queuedP = staticAfterClose
+            const queuedTmp = staticAfterCloseIsTemp
+            const queuedTok = staticAfterCloseToken
             commitToken = 0
             appliedStaticPath = ""
             appliedIsTemp = false
+            staticAfterClose = ""
+            staticAfterCloseIsTemp = false
+            staticAfterCloseToken = 0
             const d = weCloseProc.data
+            if (d && d.desktopLayout && typeof d.desktopLayout === "object")
+                wallpapers.desktopWallpaperLayout = d.desktopLayout
             const stillUp = !!(d && d.stillActive)
             if (closedAll) {
                 if (!stillUp) {
@@ -5483,23 +5956,9 @@ Item {
                 }
                 wallpapers.stateRev++
             }
-            if (!stillUp && appP !== "")
-                wallpapers.finalizeStaticApply(appP, appTmp, false, false, true)
-            transitionOverlay.notifyCommitDone(tok)
-            if (syncAfter)
-                wallpapers.syncCurrentPalette()
-            if (autostartOffAfter) {
-                autostartOffAfter = false
-                if (wallpapers.intentKind === "static" && wallpapers.weGlobalSettings.autostart !== false)
-                    wallpapers.setWeAutostart(false)
-            }
-            if (staticAfterClose !== "") {
-                const p = staticAfterClose
-                staticAfterClose = ""
-                if (!d || d.closed !== false)
-                    wallpapers.setStaticStraight(p)
-            }
             if (wallpapers.pendingWeApply) {
+                if (tok > 0) transitionOverlay.notifyCommitDone(tok)
+                if (queuedTok > 0) transitionOverlay.notifyCommitDone(queuedTok)
                 const next = wallpapers.pendingWeApply
                 wallpapers.pendingWeApply = null
                 if (next.direct)
@@ -5507,6 +5966,39 @@ Item {
                 else
                     wallpapers.applyWeWallpaper(next.item, next.screen)
                 return
+            }
+            // If another static wallpaper was queued while weCloseProc ran (e.g. WE -> Static A -> Static B,
+            // or boot close + user click), apply the queued wallpaper FIRST before finalizing or fading!
+            if (!stillUp && queuedP !== "" && (!d || d.closed !== false)) {
+                if (tok > 0 && queuedTok > 0 && tok !== queuedTok)
+                    transitionOverlay.notifyCommitDone(tok)
+                if (queuedTok > 0) {
+                    wallpapers.runAsyncStaticSet(queuedP, queuedTmp, false, false, queuedTok, -1)
+                } else {
+                    wallpapers.setStaticStraight(queuedP)
+                    if (tok > 0) transitionOverlay.notifyCommitDone(tok)
+                }
+            } else if (!stillUp && appP !== "") {
+                if (d && (d.staticFallback || d.staticOk === false) && FileStore.exists(appP)) {
+                    // Shell decoder required (e.g. .webp / .avif): fall back to Qt/IDesktopWallpaper library.setWallpaper()
+                    wallpapers.suppressNativeTransition = true
+                    const libOk = library.setWallpaper(appP)
+                    wallpapers.suppressNativeTransition = false
+                    if (libOk)
+                        wallpapers.finalizeStaticApply(appP, appTmp, false, false, false)
+                } else {
+                    wallpapers.finalizeStaticApply(appP, appTmp, false, false, true)
+                }
+                if (tok > 0) transitionOverlay.notifyCommitDone(tok)
+            } else {
+                if (tok > 0) transitionOverlay.notifyCommitDone(tok)
+            }
+            if (syncAfter)
+                wallpapers.syncCurrentPalette()
+            if (autostartOffAfter) {
+                autostartOffAfter = false
+                if (wallpapers.intentKind === "static" && wallpapers.weGlobalSettings.autostart !== false)
+                    wallpapers.setWeAutostart(false)
             }
             if (stillUp && wallpapers.intentKind === "static" && wallpapers.weBootScanRetries < wallpapers.bootMaxRetries()) {
                 wallpapers.weBootScanRetries++
@@ -6229,6 +6721,8 @@ Item {
         required property var targetScreen
         property real hoverProgress: 0
         property real indicatorY: height / 2
+        property bool pendingHover: false
+        property bool fsBlocked: false
 
         flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus | Qt.NoDropShadowWindowHint
         color: "transparent"
@@ -6241,11 +6735,46 @@ Item {
             && !wallpapers.desktopPickerVisible
             && (wallpapers.Window.window?.visible ?? true)
 
+        function beginHoverCharge() {
+            if (!pendingHover || fsBlocked)
+                return
+            hoverOpenTimer.restart()
+            chargeAnim.restart()
+            if (wallpapers.isFancyTransition(wallpapers.activeTransition))
+                wallpapers.ensureSubjectWorker(false)
+        }
+
         onVisibleChanged: {
             if (!visible) {
+                pendingHover = false
+                fsBlocked = false
                 hoverOpenTimer.stop()
                 chargeAnim.stop()
                 hoverProgress = 0
+            }
+        }
+
+        Process {
+            id: edgeFsProc
+
+            format: "json"
+            timeout: 2500
+            onFailed: {
+                if (triggerWin.pendingHover)
+                    triggerWin.beginHoverCharge()
+            }
+            onFinished: {
+                if (!triggerWin.pendingHover)
+                    return
+                const d = edgeFsProc.data
+                if (d && d.ok && d.fullscreen) {
+                    triggerWin.fsBlocked = true
+                    hoverOpenTimer.stop()
+                    chargeAnim.stop()
+                    triggerWin.hoverProgress = 0
+                } else {
+                    triggerWin.beginHoverCharge()
+                }
             }
         }
 
@@ -6254,6 +6783,8 @@ Item {
 
             interval: Math.max(200, wallpapers.hoverDelayMs)
             onTriggered: {
+                if (triggerWin.fsBlocked)
+                    return
                 triggerWin.hoverProgress = 0
                 wallpapers.openGallery()
             }
@@ -6286,9 +6817,25 @@ Item {
                 onHoveredChanged: {
                     if (hovered) {
                         triggerWin.indicatorY = Math.max(44, Math.min(triggerWin.height - 44, point.position.y))
-                        hoverOpenTimer.restart()
-                        chargeAnim.restart()
+                        triggerWin.pendingHover = true
+                        triggerWin.fsBlocked = false
+                        // Suppress right-edge hover whenever a fullscreen or borderless app covers this monitor
+                        if (wallpapers.weSteamBridgePath !== "" && FileStore.exists(wallpapers.weSteamBridgePath)) {
+                            const s = triggerWin.targetScreen
+                            const dpr = Math.max(1.0, (s && s.devicePixelRatio) ? s.devicePixelRatio : 1.0)
+                            const rx = Math.round(((s && s.virtualX) ? s.virtualX : 0) * dpr)
+                            const ry = Math.round(((s && s.virtualY) ? s.virtualY : 0) * dpr)
+                            const rw = Math.round(((s && s.width) ? s.width : 0) * dpr)
+                            const rh = Math.round(((s && s.height) ? s.height : 0) * dpr)
+                            edgeFsProc.command = [wallpapers.weSteamBridgePath, "is-fullscreen", "--x", `${rx}`, "--y", `${ry}`, "--w", `${rw}`, "--h", `${rh}`]
+                            if (!edgeFsProc.running)
+                                edgeFsProc.run()
+                        } else {
+                            triggerWin.beginHoverCharge()
+                        }
                     } else {
+                        triggerWin.pendingHover = false
+                        triggerWin.fsBlocked = false
                         hoverOpenTimer.stop()
                         chargeAnim.stop()
                         triggerWin.hoverProgress = 0
@@ -6310,7 +6857,7 @@ Item {
             height: 76
             radius: 2
             color: Qt.alpha("#FFFFFF", 0.24)
-            opacity: edgeHover.hovered ? 1 : 0
+            opacity: (edgeHover.hovered && !triggerWin.fsBlocked && (hoverOpenTimer.running || triggerWin.hoverProgress > 0)) ? 1 : 0
             visible: opacity > 0
             clip: true
 
@@ -6639,437 +7186,7 @@ Item {
     Component {
         id: desktopPickerComp
 
-        DesktopPicker {}
-    }
-
-    component DesktopPicker: Window {
-        id: dWin
-
-        required property string screenName
-        required property rect screenArea
-        property real reveal: 0
-        property bool closing: false
-        property double openedAt: 0
-        property int selectedIndex: 0
-        property int currentRev: 0
-
-        readonly property string currentWallpaperNorm: {
-            void currentRev
-            void wallpapers.stateRev
-            if (wallpapers.weActive && wallpapers.weActiveProjectPath !== "")
-                return wallpapers.normalizePath(wallpapers.weActiveProjectPath)
-            if (wallpapers.lastAppliedImagePath !== "")
-                return wallpapers.normalizePath(wallpapers.lastAppliedImagePath)
-            const idx = library.currentIndex(screenName)
-            return idx >= 0 && idx < library.images.length ? wallpapers.normalizePath(library.images[idx].path) : ""
-        }
-
-        // Unified auto-feed combining Local Gallery + Installed WE + Favorites + Top 30 Hot Wallhaven + Top 30 Trending 7d WE!
-        readonly property var desktopItems: {
-            void wallpapers.stateRev
-            void wallpapers.localMtimeRev
-            void wallpapers.galleryThumbCacheRev
-            void wallpapers.hiddenMap
-            void wallpapers.favoriteMap
-            void wallpapers.desktopSource
-            void wallpapers.desktopWhHotItems
-            void wallpapers.desktopWeTrendItems
-
-            const hidden = wallpapers.hiddenMap || {}
-            const src = wallpapers.desktopSource || "all"
-
-            const buildLocal = () => {
-                const arr = []
-                const imgs = library.images
-                for (let i = 0; i < imgs.length; i++) {
-                    const img = imgs[i]
-                    const norm = wallpapers.normalizePath(img.path)
-                    if (hidden[norm] || hidden[wallpapers.canonicalFavKeyFromId(norm)])
-                        continue
-                    arr.push({
-                        kind: "static",
-                        id: norm,
-                        path: img.path,
-                        previewPath: img.path,
-                        fastThumbPath: wallpapers.galleryFastThumbForPath(img.path),
-                        hdPreviewPath: wallpapers.galleryHdThumbForPath(img.path),
-                        previewIsGif: false,
-                        norm: norm,
-                        title: wallpapers.stemOf(img),
-                        openDir: wallpapers.folderDirOf(img.path)
-                    })
-                }
-                return arr
-            }
-
-            const buildWe = () => {
-                const arr = []
-                const raw = wallpapers.weItems || []
-                for (let i = 0; i < raw.length; i++) {
-                    const w = raw[i]
-                    const wPath = w ? (w.projectPath || w.path || "") : ""
-                    if (!w || wPath === "" || w.builtin) continue
-                    const norm = wallpapers.normalizePath(wPath)
-                    if (hidden[norm] || hidden[wallpapers.canonicalFavKeyFromId(norm)])
-                        continue
-                    const prev = String(w.previewPath || "")
-                    const animP = String(w.animPreviewPath || "")
-                    arr.push({
-                        kind: "we",
-                        id: norm,
-                        norm: norm,
-                        path: wPath,
-                        previewPath: prev,
-                        animPreviewPath: animP,
-                        previewIsGif: animP !== "" || prev.toLowerCase().endsWith(".gif") || prev.toLowerCase().endsWith(".webp"),
-                        title: w.title || "Wallpaper Engine",
-                        weType: (w.type || "scene").toLowerCase(),
-                        workshopId: w.workshopId || "",
-                        openDir: w.dir || ""
-                    })
-                }
-                return arr
-            }
-
-            const filterHidden = list => {
-                const out = []
-                for (let i = 0; i < list.length; i++) {
-                    const it = list[i]
-                    if (!it) continue
-                    if (hidden[it.norm] || hidden[wallpapers.canonicalFavKeyForItem(it)])
-                        continue
-                    out.push(it)
-                }
-                return out
-            }
-
-            if (src === "gallery")
-                return buildLocal()
-            if (src === "we")
-                return buildWe()
-            if (src === "wallhaven")
-                return filterHidden(wallpapers.desktopWhHotItems || [])
-            if (src === "we_workshop")
-                return filterHidden(wallpapers.desktopWeTrendItems || [])
-
-            const localArr = buildLocal()
-            const weArr = buildWe()
-            const whHot = filterHidden(wallpapers.desktopWhHotItems || [])
-            const weTrend = filterHidden(wallpapers.desktopWeTrendItems || [])
-
-            if (src === "favorites") {
-                const favs = []
-                const seenF = {}
-                const tryFav = it => {
-                    if (!it || !wallpapers.isFavoriteItem(it)) return
-                    const k = String(wallpapers.canonicalFavKeyForItem(it) || it.id || "").toLowerCase()
-                    if (k !== "" && seenF[k]) return
-                    if (k !== "") seenF[k] = true
-                    favs.push(it)
-                }
-                for (const it of weArr) tryFav(it)
-                for (const it of localArr) tryFav(it)
-                for (const it of whHot) tryFav(it)
-                for (const it of weTrend) tryFav(it)
-                return favs
-            }
-
-            // Default "all" = Smart Auto Combined: Local Gallery + Installed WE + Top 30 Hot Wallhaven + Top 30 Trending 7d WE
-            const out = []
-            const seen = {}
-            const push = list => {
-                for (let i = 0; i < list.length; i++) {
-                    const it = list[i]
-                    if (!it) continue
-                    const k = String(wallpapers.canonicalFavKeyForItem(it) || it.id || "").toLowerCase()
-                    if (k !== "" && seen[k]) continue
-                    if (k !== "") seen[k] = true
-                    out.push(it)
-                }
-            }
-            push(localArr)
-            push(weArr)
-            push(whHot)
-            push(weTrend)
-            return out
-        }
-
-        readonly property int safeIndex: desktopItems.length > 0 ? Math.max(0, Math.min(desktopItems.length - 1, selectedIndex)) : -1
-        readonly property var selectedItem: (safeIndex >= 0 && safeIndex < desktopItems.length) ? desktopItems[safeIndex] : null
-
-        function selectIdx(idx: int) {
-            if (desktopItems.length === 0) return
-            const clamped = Math.max(0, Math.min(desktopItems.length - 1, idx))
-            selectedIndex = clamped
-            const selIt = desktopItems[clamped]
-            if (selIt && (selIt.kind === "static" || selIt.kind === "we"))
-                wallpapers.scheduleSubjectPrewarm(
-                    selIt.hdPreviewPath || selIt.previewPath || selIt.path || "",
-                    selIt.kind === "we",
-                    selIt.title || "",
-                    Array.isArray(selIt.tags) ? selIt.tags.join(",") : ""
-                )
-        }
-
-        function applyDesktopItem(item: var) {
-            if (!item) return
-            if (item.kind === "static") {
-                wallpapers.applyLocalStaticFile(item.path, -1, item.title || "", "")
-            } else if (item.kind === "we") {
-                wallpapers.applyWeWallpaper(item, -1)
-            } else if (item.kind === "wallhaven") {
-                wallpapers.downloadWallhaven(item, "set", -1)
-                wallpapers.showToast(qsTr("Downloading & applying wallpaper…"))
-            } else if (item.kind === "we_workshop") {
-                const inst = wallpapers.findInstalledWeByWorkshopId(item.wsId)
-                if (inst) {
-                    wallpapers.applyWeWallpaper(inst, -1)
-                } else {
-                    const st = wallpapers.weWorkshopState(item.wsId)
-                    if (!st.downloading && !st.downloadPending && st.busyAction === "") {
-                        wallpapers.subscribeWeWorkshop(item.wsId, true)
-                    } else {
-                        wallpapers.weWsAutoApplyId = String(item.wsId || "").trim()
-                        wallpapers.addWeWsPollingId(item.wsId)
-                        wallpapers.showToast(qsTr("Downloading — will apply automatically when ready…"))
-                    }
-                }
-            }
-        }
-
-        function present() {
-            dFadeOut.stop()
-            closing = false
-            openedAt = Date.now()
-            reveal = 0
-            if (desktopItems.length > 0 && currentWallpaperNorm !== "") {
-                for (let i = 0; i < desktopItems.length; i++) {
-                    if (desktopItems[i].norm === currentWallpaperNorm) {
-                        selectedIndex = i
-                        break
-                    }
-                }
-            }
-            if (selectedItem && (selectedItem.kind === "static" || selectedItem.kind === "we")) {
-                wallpapers.scheduleSubjectPrewarm(
-                    selectedItem.hdPreviewPath || selectedItem.previewPath || selectedItem.path || "",
-                    selectedItem.kind === "we",
-                    selectedItem.title || "",
-                    Array.isArray(selectedItem.tags) ? selectedItem.tags.join(",") : ""
-                )
-            }
-            visible = true
-            requestActivate()
-            dKeyScope.forceActiveFocus()
-            dFadeIn.restart()
-        }
-
-        function dismiss() {
-            if (closing || !visible) return
-            closing = true
-            dFadeIn.stop()
-            dFadeOut.start()
-        }
-
-        function dismissImmediate() {
-            if (!visible) return
-            closing = false
-            dFadeIn.stop()
-            dFadeOut.stop()
-            reveal = 0
-            visible = false
-        }
-
-        title: "MatterDesktopPreview"
-        flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.NoDropShadowWindowHint
-        color: "transparent"
-        x: screenArea.x
-        y: screenArea.y
-        width: screenArea.width
-        height: screenArea.height
-
-        // NO Backdrop attached here -> 100% crisp unblurred live desktop!
-        Component.onCompleted: present()
-        onActiveChanged: {
-            if (visible && !closing && !active && Date.now() - openedAt > 360)
-                dismiss()
-        }
-
-        NumberAnimation { id: dFadeIn; target: dWin; property: "reveal"; to: 1; duration: 170; easing.type: Easing.OutCubic }
-        SequentialAnimation {
-            id: dFadeOut
-            NumberAnimation { target: dWin; property: "reveal"; to: 0; duration: 120; easing.type: Easing.InCubic }
-            ScriptAction { script: { dWin.visible = false; dWin.closing = false } }
-        }
-
-        FocusScope {
-            id: dKeyScope
-            anchors.fill: parent
-            focus: true
-            opacity: dWin.reveal
-
-            transform: Translate { y: (1 - dWin.reveal) * 14 }
-
-            Keys.onEscapePressed: dWin.dismiss()
-            Keys.onReturnPressed: if (dWin.selectedItem) dWin.applyDesktopItem(dWin.selectedItem)
-            Keys.onEnterPressed: if (dWin.selectedItem) dWin.applyDesktopItem(dWin.selectedItem)
-            Keys.onPressed: event => {
-                if (event.key === Qt.Key_Left || event.key === Qt.Key_Up) { pureDesktopViews.stepBy(-1); event.accepted = true }
-                else if (event.key === Qt.Key_Right || event.key === Qt.Key_Down) { pureDesktopViews.stepBy(1); event.accepted = true }
-                else if (event.key === Qt.Key_PageUp) { pureDesktopViews.stepBy(-5); event.accepted = true }
-                else if (event.key === Qt.Key_PageDown) { pureDesktopViews.stepBy(5); event.accepted = true }
-                else if (event.key === Qt.Key_Home) { dWin.selectIdx(0); event.accepted = true }
-                else if (event.key === Qt.Key_End) { dWin.selectIdx(dWin.desktopItems.length - 1); event.accepted = true }
-                else if (event.key === Qt.Key_F && dWin.selectedItem) { wallpapers.toggleFavoriteItem(dWin.selectedItem); event.accepted = true }
-            }
-
-            // Whisper-invisible transparent hit zone so clicking empty desktop dismisses cleanly
-            Rectangle {
-                anchors.fill: parent
-                color: Qt.rgba(0, 0, 0, 0.01)
-                MouseArea {
-                    anchors.fill: parent
-                    acceptedButtons: Qt.LeftButton | Qt.RightButton
-                    onClicked: dWin.dismiss()
-                }
-            }
-
-            WallpaperViews {
-                id: pureDesktopViews
-                anchors.fill: parent
-                wallpapers: wallpapers
-                items: dWin.desktopItems
-                selectedIndex: dWin.safeIndex
-                viewMode: wallpapers.viewMode
-                sliceSkew: wallpapers.sliceSkew
-                sliceRoundCorners: wallpapers.sliceRoundCorners
-                slicePreset: wallpapers.slicePreset
-                hexRadius: wallpapers.hexRadius
-                hexArc: wallpapers.hexArc
-                currentWallpaperNorm: dWin.currentWallpaperNorm
-                activeVisible: dWin.visible && !dWin.closing
-                stageMounted: dWin.visible
-                desktopMode: true
-                onSelectIndex: idx => dWin.selectIdx(idx)
-                onActivateItem: item => dWin.applyDesktopItem(item)
-                onToggleFavorite: item => wallpapers.toggleFavoriteItem(item)
-                onBackgroundClicked: dWin.dismiss()
-            }
-
-            // Minimal whisper-clean floating bottom caption & Apply pill (zero top bar clutter!)
-            Rectangle {
-                visible: dWin.selectedItem !== null && dWin.desktopItems.length > 0
-                anchors.horizontalCenter: parent.horizontalCenter
-                y: Math.min(parent.height - height - 22, pureDesktopViews.stripBottomY + 18)
-                height: 40
-                width: Math.min(parent.width - 48, dBotRow.implicitWidth + 20)
-                radius: 20
-                color: Qt.alpha("#090C14", 0.84)
-                border.width: 1
-                border.color: Qt.alpha("#FFFFFF", 0.16)
-                z: 15
-
-                MouseArea { anchors.fill: parent; acceptedButtons: Qt.LeftButton | Qt.RightButton }
-
-                Row {
-                    id: dBotRow
-                    anchors.centerIn: parent
-                    spacing: 10
-
-                    Text {
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: Math.min(implicitWidth, 300)
-                        elide: Text.ElideRight
-                        text: dWin.selectedItem ? (dWin.selectedItem.title || "") : ""
-                        color: "#FFFFFF"
-                        font: wallpapers.settings.popupSmallFont
-                    }
-
-                    Text {
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: {
-                            const it = dWin.selectedItem
-                            if (!it) return ""
-                            const tag = it.kind === "we" ? "Wallpaper Engine"
-                                : it.kind === "we_workshop" ? "WE Trending 7d"
-                                : it.kind === "wallhaven" ? "Wallhaven Hot"
-                                : "Gallery"
-                            return `${tag}  ·  ${dWin.safeIndex + 1} / ${dWin.desktopItems.length}`
-                        }
-                        color: Qt.alpha("#FFFFFF", 0.62)
-                        font: wallpapers.settings.popupMicroFont
-                    }
-
-                    Rectangle {
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: 26; height: 26; radius: 13
-                        readonly property bool favOn: {
-                            void wallpapers.favoriteMap
-                            void wallpapers.favoriteCanonMap
-                            return dWin.selectedItem !== null && wallpapers.isFavoriteItem(dWin.selectedItem)
-                        }
-                        color: dBotFavH.containsMouse ? Qt.alpha("#FFFFFF", 0.16) : Qt.alpha("#FFFFFF", 0.08)
-                        border.width: 1
-                        border.color: favOn ? Qt.alpha("#FBBF24", 0.7) : Qt.alpha("#FFFFFF", 0.14)
-
-                        Text {
-                            anchors.centerIn: parent
-                            text: wallpapers.theme.icons.star
-                            color: parent.favOn ? "#FBBF24" : Qt.alpha("#FFFFFF", 0.85)
-                            font.family: parent.favOn ? wallpapers.theme.iconFillFontFamily : wallpapers.theme.iconFontFamily
-                            font.pixelSize: 13 + wallpapers.theme.iconSizeAdjust
-                        }
-
-                        MouseArea {
-                            id: dBotFavH
-                            anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                            onClicked: if (dWin.selectedItem) wallpapers.toggleFavoriteItem(dWin.selectedItem)
-                        }
-                    }
-                }
-            }
-
-            // Subtle floating status toast (e.g. "Subscribing & downloading…" / "Downloading wallpaper…")
-            Rectangle {
-                visible: wallpapers.whStatusToast !== ""
-                anchors.horizontalCenter: parent.horizontalCenter
-                anchors.top: parent.top
-                anchors.topMargin: 20
-                height: 30
-                width: dPrevToastTxt.implicitWidth + 24
-                radius: 15
-                color: Qt.alpha("#090C14", 0.88)
-                border.width: 1
-                border.color: Qt.alpha(wallpapers.settings.accentColor, 0.55)
-                z: 20
-
-                Text {
-                    id: dPrevToastTxt
-                    anchors.centerIn: parent
-                    text: wallpapers.whStatusToast
-                    color: wallpapers.settings.accentColor
-                    font: wallpapers.settings.popupMicroFont
-                }
-            }
-
-            // Loading / Empty fallback card
-            Rectangle {
-                visible: dWin.desktopItems.length === 0
-                anchors.centerIn: parent
-                width: 280; height: 64; radius: 14
-                color: Qt.alpha("#090C14", 0.86)
-                border.width: 1; border.color: Qt.alpha("#FFFFFF", 0.16)
-
-                Text {
-                    anchors.centerIn: parent
-                    text: (wallpapers.desktopWhHotLoading || wallpapers.desktopWeTrendLoading)
-                        ? qsTr("Loading wallpapers…")
-                        : qsTr("No wallpapers found")
-                    color: "#FFFFFF"
-                    font: wallpapers.settings.popupSmallFont
-                }
-            }
-        }
+        DesktopPickerWindow {}
     }
 
     // ── Main Frosted-Glass Matter Wallpapers Manager & Settings Window ──
@@ -7094,8 +7211,6 @@ Item {
         property string activeTab: wallpapers.lastTab === "hidden" ? wallpapers.firstVisibleTab() : wallpapers.lastTab
         property string prevBrowseTab: (wallpapers.lastTab !== "styles" && wallpapers.lastTab !== "hidden") ? wallpapers.lastTab : wallpapers.firstVisibleTab()
         readonly property bool isMediaTab: activeTab === "booru" || activeTab === "pawchive"
-        // Gallery is always the boxed Manager / Settings window; Desktop Preview has its own zero-blur Window
-        readonly property bool desktopOverlayActive: false
         property string settingsSubTab: "bar" // "bar" | "widgets" | "selector" | "transitions" | "we" | "accounts" | "storage"
         property string mediaLbSource: ""
         property int mediaLbIndex: -1
@@ -7647,83 +7762,8 @@ Item {
         readonly property var filteredWhHiddenItems: filterHiddenList(whHiddenItems, whHiddenSearch)
         readonly property var filteredGalleryHiddenItems: filterHiddenList(galleryHiddenItems, gallerySearch)
 
-        // Combined library for Desktop Overlay "All" source (Installed WE + Local Gallery + Favorites, deduplicated)
-        readonly property var allCombinedItems: {
-            const out = []
-            const seen = {}
-            const pushList = list => {
-                for (let i = 0; i < list.length; i++) {
-                    const it = list[i]
-                    if (!it)
-                        continue
-                    const k = String(wallpapers.canonicalFavKeyForItem(it) || it.id || "").toLowerCase()
-                    if (k !== "" && seen[k])
-                        continue
-                    if (k !== "")
-                        seen[k] = true
-                    out.push(it)
-                }
-            }
-            pushList(allWeItems)
-            pushList(localGalleryItems)
-            pushList(allFavoriteItems)
-            return out
-        }
-
-        function setDesktopSource(src: string) {
-            wallpapers.desktopSource = src
-            wallpapers.saveFolders()
-            if (src === "we") {
-                activeTab = "we"
-                wallpapers.lastTab = "we"
-                wallpapers.weSubTab = "installed"
-            } else if (src === "we_workshop") {
-                activeTab = "we"
-                wallpapers.lastTab = "we"
-                wallpapers.weSubTab = "workshop"
-                if (wallpapers.weWsItems.length === 0 && !wallpapers.weWsLoading)
-                    wallpapers.fetchWeWorkshop(1, false)
-            } else if (src === "favorites") {
-                activeTab = "favorites"
-                wallpapers.lastTab = "favorites"
-            } else if (src === "gallery") {
-                activeTab = "gallery"
-                wallpapers.lastTab = "gallery"
-                galleryFilter = "__all__"
-            } else if (src === "wallhaven") {
-                activeTab = "wallhaven"
-                wallpapers.lastTab = "wallhaven"
-                whHiddenView = false
-                if (wallpapers.whItems.length === 0 && !wallpapers.whLoading)
-                    wallpapers.fetchWallhaven(1, false)
-            }
-            userSelected = false
-            selectedId = ""
-            Qt.callLater(syncSelectionToCurrent)
-            keyScope.forceActiveFocus()
-        }
-
-        function enterDesktopViewMode(mode: string) {
-            openDropdown = ""
-            if (activeTab === "we")
-                wallpapers.desktopSource = wallpapers.weSubTab === "workshop" ? "we_workshop" : "we"
-            else if (activeTab === "favorites")
-                wallpapers.desktopSource = "favorites"
-            else if (activeTab === "gallery")
-                wallpapers.desktopSource = "gallery"
-            else if (activeTab === "wallhaven")
-                wallpapers.desktopSource = "wallhaven"
-            else
-                wallpapers.desktopSource = "all"
-            wallpapers.viewMode = mode
-            wallpapers.saveFolders()
-            keyScope.forceActiveFocus()
-        }
-
-        // Active items list driving the right grid, left hero preview & desktop overlay views
+        // Active items list driving the right grid & left hero preview
         readonly property var activeItems: {
-            if (desktopOverlayActive && wallpapers.desktopSource === "all")
-                return allCombinedItems
             if (activeTab === "wallhaven")
                 return whHiddenView ? filteredWhHiddenItems : visibleWallhavenItems
             if (activeTab === "gallery")
@@ -8438,13 +8478,12 @@ Item {
             const selIt = activeItems[clamped]
             if (selIt && (selIt.kind === "static" || selIt.kind === "we"))
                 wallpapers.scheduleSubjectPrewarm(
-                    selIt.hdPreviewPath || selIt.previewPath || selIt.path || "",
+                    wallpapers.subjectPreviewPathForItem(selIt),
                     selIt.kind === "we",
                     selIt.title || "",
                     Array.isArray(selIt.tags) ? selIt.tags.join(",") : ""
                 )
-            if (!desktopOverlayActive)
-                thumbGrid.positionViewAtIndex(clamped, GridView.Contain)
+            thumbGrid.positionViewAtIndex(clamped, GridView.Contain)
             // Auto-paginate Wallhaven or Steam Workshop when arrow-keying near the end
             if (activeTab === "wallhaven" && !whHiddenView && clamped >= activeItems.length - 6
                 && !wallpapers.whLoading && wallpapers.whPage < wallpapers.whLastPage) {
@@ -8457,10 +8496,8 @@ Item {
         }
 
         function syncSelectionToCurrent() {
-            const list = (desktopOverlayActive && wallpapers.desktopSource === "all") ? allCombinedItems
-                : (activeTab === "gallery" && galleryFilter !== "__hidden__") ? filteredGalleryItems
-                : (activeTab === "we" && wallpapers.weSubTab === "installed") ? filteredWeItems
-                : (desktopOverlayActive && activeTab === "favorites") ? filteredFavoriteItems : []
+            const list = (activeTab === "gallery" && galleryFilter !== "__hidden__") ? filteredGalleryItems
+                : (activeTab === "we" && wallpapers.weSubTab === "installed") ? filteredWeItems : []
             if (list.length === 0)
                 return
             const curKey = wallpapers.tabStateKey(activeTab, wallpapers.weSubTab, whHiddenView, galleryFilter)
@@ -9190,10 +9227,10 @@ Item {
         title: "MatterWallpapersManager"
         flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.NoDropShadowWindowHint
         color: "transparent"
-        x: desktopOverlayActive ? screenArea.x : area.x
-        y: desktopOverlayActive ? screenArea.y : area.y
-        width: desktopOverlayActive ? screenArea.width : area.width
-        height: desktopOverlayActive ? screenArea.height : area.height
+        x: area.x
+        y: area.y
+        width: area.width
+        height: area.height
 
         ListModel {
             id: gridModel
@@ -9517,7 +9554,7 @@ Item {
         }
 
         Backdrop {
-            bar: (window.visible && !window.desktopOverlayActive) ? wallpapers.Window.window : null
+            bar: window.visible ? wallpapers.Window.window : null
             item: surface
         }
 
@@ -9555,14 +9592,14 @@ Item {
             id: surface
 
             anchors.fill: parent
-            radius: window.desktopOverlayActive ? 0 : wallpapers.settings.popupRadius
-            color: window.desktopOverlayActive ? "transparent" : wallpapers.settings.popupColor
-            border.width: window.desktopOverlayActive ? 0 : 1
+            radius: wallpapers.settings.popupRadius
+            color: wallpapers.settings.popupColor
+            border.width: 1
             border.color: wallpapers.settings.popupBorderColor
             opacity: window.reveal
-            scale: window.desktopOverlayActive ? 1.0 : (0.985 + window.reveal * 0.015)
+            scale: 0.985 + window.reveal * 0.015
             transformOrigin: Item.Center
-            clip: !window.desktopOverlayActive
+            clip: true
 
             transform: Translate {
                 y: (1 - window.reveal) * 14
@@ -9730,7 +9767,7 @@ Item {
                             return
                         }
                     }
-                    const cols = window.desktopOverlayActive ? 1 : thumbGrid.cols
+                    const cols = thumbGrid.cols
                     const cur = Math.max(0, window.selectedIndex)
                     if (event.key === Qt.Key_Left) {
                         window.selectIndex(cur - 1)
@@ -9741,9 +9778,9 @@ Item {
                     } else if (event.key === Qt.Key_Down) {
                         window.selectIndex(cur + cols)
                     } else if (event.key === Qt.Key_PageUp) {
-                        window.selectIndex(cur - (window.desktopOverlayActive ? 5 : cols * 3))
+                        window.selectIndex(cur - cols * 3)
                     } else if (event.key === Qt.Key_PageDown) {
-                        window.selectIndex(cur + (window.desktopOverlayActive ? 5 : cols * 3))
+                        window.selectIndex(cur + cols * 3)
                     } else if (event.key === Qt.Key_Home) {
                         window.selectIndex(0)
                     } else if (event.key === Qt.Key_End) {
@@ -9757,7 +9794,6 @@ Item {
                 ColumnLayout {
                     id: managerLayout
                     anchors.fill: parent
-                    visible: !window.desktopOverlayActive
                     spacing: 0
 
                     // ── TOP HEADER BAR ──
@@ -15304,7 +15340,7 @@ Item {
                                                     id: cardAnimGifLoader
                                                     anchors.fill: parent
                                                     readonly property string animUrl: wallpapers.weAnimUrlOf(cardCell.itemData)
-                                                    active: window.visible && !window.desktopOverlayActive
+                                                    active: window.visible
                                                         && animUrl !== ""
                                                         && (cardCell.hovered || cardCell.selected)
                                                     sourceComponent: Item {
@@ -15498,6 +15534,17 @@ Item {
                                                     hoverEnabled: true
                                                     acceptedButtons: Qt.LeftButton | Qt.RightButton
                                                     cursorShape: Qt.PointingHandCursor
+                                                    onEntered: {
+                                                        const it = cardCell.itemData
+                                                        if (it && (it.kind === "static" || it.kind === "we")) {
+                                                            wallpapers.scheduleSubjectPrewarm(
+                                                                wallpapers.subjectPreviewPathForItem(it),
+                                                                it.kind === "we",
+                                                                it.title || "",
+                                                                Array.isArray(it.tags) ? it.tags.join(",") : ""
+                                                            )
+                                                        }
+                                                    }
                                                     // Close any open menu on PRESS: while the Popup window is up, Qt delivers
                                                     // mouse coords to this window skewed by (mainWinPos - menuPos), which would
                                                     // teleport a newly opened menu. Closing at press makes release coords correct.
@@ -17087,8 +17134,8 @@ Item {
                                                         active: wallpapers.activeTransition === "auto"
                                                         onTapped: {
                                                             wallpapers.activeTransition = "auto"
-                                                            if (wallpapers.activeTransitionDuration < 900)
-                                                                wallpapers.activeTransitionDuration = 1200
+                                                            if (wallpapers.activeTransitionDuration < 500)
+                                                                wallpapers.activeTransitionDuration = 900
                                                             wallpapers.saveFolders()
                                                             wallpapers.showToast(qsTr("Transition: Smart Auto (Content-Aware)"))
                                                         }
@@ -17098,8 +17145,8 @@ Item {
                                                         active: wallpapers.activeTransition === "random"
                                                         onTapped: {
                                                             wallpapers.activeTransition = "random"
-                                                            if (wallpapers.activeTransitionDuration < 900)
-                                                                wallpapers.activeTransitionDuration = 1200
+                                                            if (wallpapers.activeTransitionDuration < 500)
+                                                                wallpapers.activeTransitionDuration = 900
                                                             wallpapers.saveFolders()
                                                             wallpapers.showToast(qsTr("Transition: Random"))
                                                         }
@@ -17189,8 +17236,8 @@ Item {
                                                                     cursorShape: Qt.PointingHandCursor
                                                                     onClicked: {
                                                                         wallpapers.activeTransition = trOpt.modelData.id
-                                                                        if (wallpapers.isFancyTransition(trOpt.modelData.id) && wallpapers.activeTransitionDuration < 900)
-                                                                            wallpapers.activeTransitionDuration = 1200
+                                                                        if (wallpapers.isFancyTransition(trOpt.modelData.id) && wallpapers.activeTransitionDuration < 500)
+                                                                            wallpapers.activeTransitionDuration = 900
                                                                         wallpapers.saveFolders()
                                                                         wallpapers.showToast(qsTr("Transition: %1").arg(trOpt.modelData.label))
                                                                     }

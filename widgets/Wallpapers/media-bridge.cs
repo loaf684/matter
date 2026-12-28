@@ -61,6 +61,85 @@ namespace MediaBridge
         private static string DbAuthFile { get { return Path.Combine(DataDir, "danbooru_auth.json"); } }
         private static string DohCacheFile { get { return Path.Combine(DataDir, "doh_cache.json"); } }
         private static string RelayStateFile { get { return Path.Combine(DataDir, "relay.json"); } }
+
+        private static string UniqueTmpPath(string targetPath)
+        {
+            return targetPath + "." + Process.GetCurrentProcess().Id + "." + Thread.CurrentThread.ManagedThreadId + ".tmp";
+        }
+
+        private static void AtomicReplaceFile(string tmpPath, string targetPath)
+        {
+            if (File.Exists(targetPath))
+            {
+                try
+                {
+                    File.Replace(tmpPath, targetPath, null, true);
+                    return;
+                }
+                catch { }
+                try { File.Delete(targetPath); } catch { }
+            }
+            File.Move(tmpPath, targetPath);
+        }
+
+        private static void AtomicWriteAllText(string targetPath, string content, Encoding enc)
+        {
+            string tmp = UniqueTmpPath(targetPath);
+            try
+            {
+                File.WriteAllText(tmp, content, enc);
+                AtomicReplaceFile(tmp, targetPath);
+            }
+            finally
+            {
+                if (File.Exists(tmp)) try { File.Delete(tmp); } catch { }
+            }
+        }
+
+        private static void AtomicWriteAllLines(string targetPath, string[] lines, Encoding enc)
+        {
+            string tmp = UniqueTmpPath(targetPath);
+            try
+            {
+                File.WriteAllLines(tmp, lines, enc);
+                AtomicReplaceFile(tmp, targetPath);
+            }
+            finally
+            {
+                if (File.Exists(tmp)) try { File.Delete(tmp); } catch { }
+            }
+        }
+
+        private static void AtomicWriteAllBytes(string targetPath, byte[] bytes)
+        {
+            string tmp = UniqueTmpPath(targetPath);
+            try
+            {
+                File.WriteAllBytes(tmp, bytes);
+                AtomicReplaceFile(tmp, targetPath);
+            }
+            finally
+            {
+                if (File.Exists(tmp)) try { File.Delete(tmp); } catch { }
+            }
+        }
+
+        private static string _selfFingerprint;
+        private static string GetSelfFingerprint()
+        {
+            if (!string.IsNullOrEmpty(_selfFingerprint)) return _selfFingerprint;
+            try
+            {
+                string fn = Process.GetCurrentProcess().MainModule.FileName;
+                var fi = new FileInfo(fn);
+                _selfFingerprint = fi.Length.ToString(CultureInfo.InvariantCulture) + ":" + fi.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture);
+            }
+            catch
+            {
+                _selfFingerprint = typeof(Program).Module.ModuleVersionId.ToString("N");
+            }
+            return _selfFingerprint;
+        }
         private static string VidCacheDir
         {
             get
@@ -481,10 +560,7 @@ namespace MediaBridge
                         };
                     }
                 }
-                string tmp = DohCacheFile + "." + Process.GetCurrentProcess().Id + "." + Thread.CurrentThread.ManagedThreadId + ".tmp";
-                File.WriteAllText(tmp, Json.Serialize(outDict), new UTF8Encoding(false));
-                if (File.Exists(DohCacheFile)) File.Delete(DohCacheFile);
-                File.Move(tmp, DohCacheFile);
+                AtomicWriteAllText(DohCacheFile, Json.Serialize(outDict), new UTF8Encoding(false));
             }
             catch { }
         }
@@ -535,6 +611,10 @@ namespace MediaBridge
                             return ip.ToString();
                     }
                 }
+            }
+            catch (WebException wex)
+            {
+                try { if (wex.Response != null) wex.Response.Close(); } catch { }
             }
             catch { }
             return "";
@@ -765,14 +845,21 @@ namespace MediaBridge
                     using (var tcp = new TcpClient())
                     {
                         var ar = tcp.BeginConnect(ip, port, null, null);
-                        if (!ar.AsyncWaitHandle.WaitOne(Math.Min(timeoutMs, 10000)))
+                        try
                         {
-                            try { tcp.Close(); } catch { }
-                            res.StatusCode = 0;
-                            res.Error = "Connection timed out to " + uri.Host + " (" + ip + ")";
-                            return res;
+                            if (!ar.AsyncWaitHandle.WaitOne(Math.Min(timeoutMs, 10000)))
+                            {
+                                try { tcp.Close(); } catch { }
+                                res.StatusCode = 0;
+                                res.Error = "Connection timed out to " + uri.Host + " (" + ip + ")";
+                                return res;
+                            }
+                            tcp.EndConnect(ar);
                         }
-                        tcp.EndConnect(ar);
+                        finally
+                        {
+                            try { ar.AsyncWaitHandle.Close(); } catch { }
+                        }
                         tcp.ReceiveTimeout = timeoutMs;
                         tcp.SendTimeout = timeoutMs;
 
@@ -912,7 +999,15 @@ namespace MediaBridge
                     if (allowRedirect && (res.StatusCode == 301 || res.StatusCode == 302 || res.StatusCode == 303 || res.StatusCode == 307 || res.StatusCode == 308)
                         && !string.IsNullOrEmpty(res.Location))
                     {
-                        var nextUri = new Uri(new Uri(curUrl), res.Location);
+                        var prevUri = new Uri(curUrl);
+                        var nextUri = new Uri(prevUri, res.Location);
+                        if (!string.Equals(nextUri.Host, prevUri.Host, StringComparison.OrdinalIgnoreCase))
+                        {
+                            // Never leak Cookie or Basic Auth credentials across cross-host redirects
+                            cookieHeader = "";
+                            basicAuthUser = "";
+                            basicAuthPass = "";
+                        }
                         curUrl = nextUri.AbsoluteUri;
                         if (res.StatusCode == 301 || res.StatusCode == 302 || res.StatusCode == 303)
                         {
@@ -1035,34 +1130,38 @@ namespace MediaBridge
                 var errResp = wex.Response as HttpWebResponse;
                 if (errResp != null)
                 {
-                    res.StatusCode = (int)errResp.StatusCode;
-                    res.ContentType = errResp.ContentType ?? "";
-                    res.Location = errResp.Headers["Location"] ?? "";
-                    string[] rawCookies = errResp.Headers.GetValues("Set-Cookie");
-                    if (rawCookies != null)
+                    using (errResp)
                     {
-                        foreach (string sc in rawCookies)
+                        res.StatusCode = (int)errResp.StatusCode;
+                        res.ContentType = errResp.ContentType ?? "";
+                        res.Location = errResp.Headers["Location"] ?? "";
+                        string[] rawCookies = errResp.Headers.GetValues("Set-Cookie");
+                        if (rawCookies != null)
                         {
-                            string pair = ExtractCookiePair(sc);
-                            if (!string.IsNullOrEmpty(pair)) res.SetCookies.Add(pair);
+                            foreach (string sc in rawCookies)
+                            {
+                                string pair = ExtractCookiePair(sc);
+                                if (!string.IsNullOrEmpty(pair)) res.SetCookies.Add(pair);
+                            }
                         }
-                    }
-                    try
-                    {
-                        using (var st = errResp.GetResponseStream())
-                        using (var ms = new MemoryStream())
+                        try
                         {
-                            if (st != null) st.CopyTo(ms);
-                            res.BodyBytes = ms.ToArray();
-                            if (!binary)
-                                res.Body = Encoding.UTF8.GetString(res.BodyBytes);
+                            using (var st = errResp.GetResponseStream())
+                            using (var ms = new MemoryStream())
+                            {
+                                if (st != null) st.CopyTo(ms);
+                                res.BodyBytes = ms.ToArray();
+                                if (!binary)
+                                    res.Body = Encoding.UTF8.GetString(res.BodyBytes);
+                            }
                         }
+                        catch { res.Body = ""; res.BodyBytes = new byte[0]; }
+                        res.Error = "HTTP " + res.StatusCode + " " + errResp.StatusDescription;
                     }
-                    catch { res.Body = ""; res.BodyBytes = new byte[0]; }
-                    res.Error = "HTTP " + res.StatusCode + " " + errResp.StatusDescription;
                 }
                 else
                 {
+                    try { if (wex.Response != null) wex.Response.Close(); } catch { }
                     res.StatusCode = 0;
                     res.Error = wex.Message;
                 }
@@ -1118,7 +1217,7 @@ namespace MediaBridge
                 { "cookie", cookie ?? "" },
                 { "savedAt", DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture) }
             };
-            File.WriteAllText(PawSessionFile, Json.Serialize(d), new UTF8Encoding(false));
+            AtomicWriteAllText(PawSessionFile, Json.Serialize(d), new UTF8Encoding(false));
         }
 
         private sealed class DbAuth
@@ -1166,7 +1265,7 @@ namespace MediaBridge
                 { "autoDns", a.AutoDns },
                 { "userId", a.UserId }
             };
-            File.WriteAllText(DbAuthFile, Json.Serialize(d), new UTF8Encoding(false));
+            AtomicWriteAllText(DbAuthFile, Json.Serialize(d), new UTF8Encoding(false));
         }
 
         // ── Pawchive Creators Cache & Lookup ──
@@ -1213,10 +1312,7 @@ namespace MediaBridge
                 {
                     try
                     {
-                        string tmp = PawCreatorsCacheFile + "." + Process.GetCurrentProcess().Id + ".tmp";
-                        File.WriteAllText(tmp, r.Body, new UTF8Encoding(false));
-                        if (File.Exists(PawCreatorsCacheFile)) File.Delete(PawCreatorsCacheFile);
-                        File.Move(tmp, PawCreatorsCacheFile);
+                        AtomicWriteAllText(PawCreatorsCacheFile, r.Body, new UTF8Encoding(false));
                         hasTsv = false; // rebuild TSV from freshly fetched JSON
                     }
                     catch { }
@@ -1291,10 +1387,9 @@ namespace MediaBridge
                     }
                     try
                     {
-                        string tmpTsv = PawCreatorsTsvFile + "." + Process.GetCurrentProcess().Id + ".tmp";
-                        File.WriteAllLines(tmpTsv, tsvLines.ToArray(), new UTF8Encoding(false));
-                        if (File.Exists(PawCreatorsTsvFile)) File.Delete(PawCreatorsTsvFile);
-                        File.Move(tmpTsv, PawCreatorsTsvFile);
+                        AtomicWriteAllLines(PawCreatorsTsvFile, tsvLines.ToArray(), new UTF8Encoding(false));
+                        // Compact TSV supersedes the raw 15+ MB JSON cache; reclaim disk immediately.
+                        if (File.Exists(PawCreatorsCacheFile)) try { File.Delete(PawCreatorsCacheFile); } catch { }
                     }
                     catch { }
                 }
@@ -1947,7 +2042,7 @@ namespace MediaBridge
                     }
                     if (parsed.Count > 0)
                     {
-                        try { File.WriteAllText(PawTagsCacheFile, Json.Serialize(parsed), new UTF8Encoding(false)); } catch { }
+                        try { AtomicWriteAllText(PawTagsCacheFile, Json.Serialize(parsed), new UTF8Encoding(false)); } catch { }
                     }
                 }
             }
@@ -3137,15 +3232,11 @@ namespace MediaBridge
                     return;
                 }
 
-                string tmp = destPath + ".part";
-                File.WriteAllBytes(tmp, r.BodyBytes);
-                if (File.Exists(destPath)) File.Delete(destPath);
-                File.Move(tmp, destPath);
+                AtomicWriteAllBytes(destPath, r.BodyBytes);
                 Emit(new Dictionary<string, object> { { "ok", true }, { "path", destPath }, { "bytes", r.BodyBytes.LongLength } });
             }
             catch (Exception ex)
             {
-                try { if (File.Exists(destPath + ".part")) File.Delete(destPath + ".part"); } catch { }
                 EmitError("Download failed: " + ex.Message);
             }
         }
@@ -3195,16 +3286,24 @@ namespace MediaBridge
             catch { return ""; }
         }
 
-        private static bool ProbeRelayHealth(int port, string token)
+        private static bool ProbeRelayHealth(int port, string token, out string version)
         {
+            version = "";
             if (port <= 0 || string.IsNullOrEmpty(token)) return false;
             try
             {
                 using (var tcp = new TcpClient())
                 {
                     var ar = tcp.BeginConnect(IPAddress.Loopback, port, null, null);
-                    if (!ar.AsyncWaitHandle.WaitOne(400)) return false;
-                    tcp.EndConnect(ar);
+                    try
+                    {
+                        if (!ar.AsyncWaitHandle.WaitOne(400)) return false;
+                        tcp.EndConnect(ar);
+                    }
+                    finally
+                    {
+                        try { ar.AsyncWaitHandle.Close(); } catch { }
+                    }
                     tcp.ReceiveTimeout = 600;
                     tcp.SendTimeout = 600;
                     var st = tcp.GetStream();
@@ -3213,11 +3312,22 @@ namespace MediaBridge
                     using (var sr = new StreamReader(st, Encoding.ASCII))
                     {
                         string first = sr.ReadLine() ?? "";
-                        return first.Contains(" 200 ");
+                        if (!first.Contains(" 200 ")) return false;
+                        string raw = sr.ReadToEnd();
+                        int sep = raw.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                        string body = (sep >= 0 ? raw.Substring(sep + 4) : "").Trim();
+                        if (body.StartsWith("ok:")) version = body.Substring(3).Trim();
+                        return true;
                     }
                 }
             }
             catch { return false; }
+        }
+
+        private static bool ProbeRelayHealth(int port, string token)
+        {
+            string unused;
+            return ProbeRelayHealth(port, token, out unused);
         }
 
         private static void WriteRelayResponse(Stream st, int statusCode, string reason, string contentType, byte[] body, bool cacheable)
@@ -3331,12 +3441,19 @@ namespace MediaBridge
                         using (var tcp = new TcpClient())
                         {
                             var ar = tcp.BeginConnect(ip, port, null, null);
-                            if (!ar.AsyncWaitHandle.WaitOne(10000))
+                            try
                             {
-                                WriteRelayResponse(clientStream, 504, "Gateway Timeout", "text/plain", Encoding.ASCII.GetBytes("Upstream timeout"), false);
-                                return;
+                                if (!ar.AsyncWaitHandle.WaitOne(10000))
+                                {
+                                    WriteRelayResponse(clientStream, 504, "Gateway Timeout", "text/plain", Encoding.ASCII.GetBytes("Upstream timeout"), false);
+                                    return;
+                                }
+                                tcp.EndConnect(ar);
                             }
-                            tcp.EndConnect(ar);
+                            finally
+                            {
+                                try { ar.AsyncWaitHandle.Close(); } catch { }
+                            }
                             tcp.ReceiveTimeout = 20000;
                             tcp.SendTimeout = 10000;
                             Stream upStream = tcp.GetStream();
@@ -3594,7 +3711,7 @@ namespace MediaBridge
 
                     if (path == "/health")
                     {
-                        WriteRelayResponse(stream, 200, "OK", "text/plain", Encoding.ASCII.GetBytes("ok"), false);
+                        WriteRelayResponse(stream, 200, "OK", "text/plain", Encoding.ASCII.GetBytes("ok:" + GetSelfFingerprint()), false);
                         return;
                     }
 
@@ -3813,8 +3930,15 @@ namespace MediaBridge
                         using (var tcp = new TcpClient())
                         {
                             var ar = tcp.BeginConnect(ip, port, null, null);
-                            if (!ar.AsyncWaitHandle.WaitOne(10000)) { errMsg = "Timed out connecting to " + uri.Host; return false; }
-                            tcp.EndConnect(ar);
+                            try
+                            {
+                                if (!ar.AsyncWaitHandle.WaitOne(10000)) { errMsg = "Timed out connecting to " + uri.Host; return false; }
+                                tcp.EndConnect(ar);
+                            }
+                            finally
+                            {
+                                try { ar.AsyncWaitHandle.Close(); } catch { }
+                            }
                             tcp.ReceiveTimeout = 30000;
                             tcp.SendTimeout = 15000;
                             Stream stream = tcp.GetStream();
@@ -3913,8 +4037,7 @@ namespace MediaBridge
                                             }
                                         }
                                     }
-                                    if (File.Exists(destPath)) File.Delete(destPath);
-                                    File.Move(tmpPath, destPath);
+                                    AtomicReplaceFile(tmpPath, destPath);
                                     return true;
                                 }
                             }
@@ -3953,8 +4076,7 @@ namespace MediaBridge
                                 if (onProgress != null) onProgress(written, total);
                             }
                         }
-                        if (File.Exists(destPath)) File.Delete(destPath);
-                        File.Move(tmpPath, destPath);
+                        AtomicReplaceFile(tmpPath, destPath);
                         return true;
                     }
                 }
@@ -4485,15 +4607,17 @@ namespace MediaBridge
                     }
                     if (files.Count <= 8 && total <= 200L * 1024 * 1024) return;
                     files.Sort((a, b) => a.LastWriteTimeUtc.CompareTo(b.LastWriteTimeUtc));
+                    int remaining = files.Count;
                     foreach (var fi in files)
                     {
-                        if (files.Count <= 6 && total <= 140L * 1024 * 1024) break;
+                        if (remaining <= 6 && total <= 140L * 1024 * 1024) break;
                         if (string.Equals(fi.FullName, keepPath, StringComparison.OrdinalIgnoreCase)) continue;
                         try
                         {
                             long sz = fi.Length;
                             fi.Delete();
                             total -= sz;
+                            remaining--;
                         }
                         catch { }
                     }
@@ -4728,11 +4852,29 @@ namespace MediaBridge
         private static void RunMediaRelayServer(int parentPid)
         {
             try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
+            bool createdNew = false;
+            Mutex relayMutex = null;
+            try
+            {
+                relayMutex = new Mutex(true, "Local\\YASB_Matter_MediaRelay_v1", out createdNew);
+            }
+            catch
+            {
+                createdNew = true;
+            }
+            if (!createdNew)
+            {
+                if (relayMutex != null) try { relayMutex.Dispose(); } catch { }
+                return;
+            }
+            try
+            {
             string token = GenerateRelayToken();
             var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start(32);
             int port = ((IPEndPoint)listener.LocalEndpoint).Port;
             int myPid = Process.GetCurrentProcess().Id;
+            string myFp = GetSelfFingerprint();
             RelayServerPort = port;
             RelayServerToken = token;
 
@@ -4744,12 +4886,10 @@ namespace MediaBridge
                     { "port", port },
                     { "token", token },
                     { "pid", myPid },
+                    { "version", myFp },
                     { "startedAt", UnixNow() }
                 };
-                string tmp = RelayStateFile + "." + myPid + ".tmp";
-                File.WriteAllText(tmp, Json.Serialize(state), new UTF8Encoding(false));
-                if (File.Exists(RelayStateFile)) File.Delete(RelayStateFile);
-                File.Move(tmp, RelayStateFile);
+                AtomicWriteAllText(RelayStateFile, Json.Serialize(state), new UTF8Encoding(false));
             }
             catch { }
 
@@ -4811,11 +4951,21 @@ namespace MediaBridge
                 }
                 catch { }
             }
+            }
+            finally
+            {
+                if (relayMutex != null)
+                {
+                    try { relayMutex.ReleaseMutex(); } catch { }
+                    try { relayMutex.Dispose(); } catch { }
+                }
+            }
         }
 
         private static void RunRelayStart(int parentPid)
         {
-            // Reuse existing healthy relay if already running
+            string wantFp = GetSelfFingerprint();
+            // Reuse existing healthy relay ONLY if it matches the current media-bridge.exe fingerprint
             try
             {
                 if (File.Exists(RelayStateFile))
@@ -4826,17 +4976,58 @@ namespace MediaBridge
                         int port = (int)Lng(d, "port", 0);
                         string token = Str(d, "token");
                         int pid = (int)Lng(d, "pid", 0);
-                        if (port > 0 && !string.IsNullOrEmpty(token) && ProbeRelayHealth(port, token))
+                        string liveFp;
+                        if (port > 0 && !string.IsNullOrEmpty(token) && ProbeRelayHealth(port, token, out liveFp))
                         {
-                            Emit(new Dictionary<string, object>
+                            string recordedFp = Str(d, "version");
+                            string effFp = !string.IsNullOrEmpty(liveFp) ? liveFp : recordedFp;
+                            if (string.Equals(effFp, wantFp, StringComparison.Ordinal))
                             {
-                                { "ok", true },
-                                { "port", port },
-                                { "token", token },
-                                { "pid", pid },
-                                { "reused", true }
-                            });
-                            return;
+                                Emit(new Dictionary<string, object>
+                                {
+                                    { "ok", true },
+                                    { "port", port },
+                                    { "token", token },
+                                    { "pid", pid },
+                                    { "reused", true }
+                                });
+                                return;
+                            }
+                            // Binary updated on disk: gracefully stop stale relay so the new build takes over
+                            try
+                            {
+                                using (var tcp = new TcpClient())
+                                {
+                                    var ar = tcp.BeginConnect(IPAddress.Loopback, port, null, null);
+                                    try
+                                    {
+                                        if (ar.AsyncWaitHandle.WaitOne(400))
+                                        {
+                                            tcp.EndConnect(ar);
+                                            var st = tcp.GetStream();
+                                            byte[] req = Encoding.ASCII.GetBytes("GET /shutdown?t=" + token + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+                                            st.Write(req, 0, req.Length);
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        try { ar.AsyncWaitHandle.Close(); } catch { }
+                                    }
+                                }
+                            }
+                            catch { }
+                            if (pid > 0)
+                            {
+                                try
+                                {
+                                    using (var p = Process.GetProcessById(pid))
+                                    {
+                                        if (!p.HasExited && p.ProcessName.IndexOf("media-bridge", StringComparison.OrdinalIgnoreCase) >= 0)
+                                            if (!p.WaitForExit(1000)) try { p.Kill(); } catch { }
+                                    }
+                                }
+                                catch { }
+                            }
                         }
                     }
                 }
@@ -4874,21 +5065,26 @@ namespace MediaBridge
                     if (File.Exists(RelayStateFile))
                     {
                         var d = AsDict(Json.DeserializeObject(File.ReadAllText(RelayStateFile, Encoding.UTF8)));
-                        if (d != null && (int)Lng(d, "pid", 0) == spawnedPid)
+                        if (d != null)
                         {
+                            int recPid = (int)Lng(d, "pid", 0);
                             int port = (int)Lng(d, "port", 0);
                             string token = Str(d, "token");
-                            if (port > 0 && !string.IsNullOrEmpty(token) && ProbeRelayHealth(port, token))
+                            string liveFp;
+                            if (port > 0 && !string.IsNullOrEmpty(token) && ProbeRelayHealth(port, token, out liveFp))
                             {
-                                Emit(new Dictionary<string, object>
+                                if (recPid == spawnedPid || string.Equals(liveFp, wantFp, StringComparison.Ordinal))
                                 {
-                                    { "ok", true },
-                                    { "port", port },
-                                    { "token", token },
-                                    { "pid", spawnedPid },
-                                    { "reused", false }
-                                });
-                                return;
+                                    Emit(new Dictionary<string, object>
+                                    {
+                                        { "ok", true },
+                                        { "port", port },
+                                        { "token", token },
+                                        { "pid", recPid },
+                                        { "reused", recPid != spawnedPid }
+                                    });
+                                    return;
+                                }
                             }
                         }
                     }
@@ -4917,12 +5113,19 @@ namespace MediaBridge
                                 using (var tcp = new TcpClient())
                                 {
                                     var ar = tcp.BeginConnect(IPAddress.Loopback, port, null, null);
-                                    if (ar.AsyncWaitHandle.WaitOne(400))
+                                    try
                                     {
-                                        tcp.EndConnect(ar);
-                                        var st = tcp.GetStream();
-                                        byte[] req = Encoding.ASCII.GetBytes("GET /shutdown?t=" + token + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-                                        st.Write(req, 0, req.Length);
+                                        if (ar.AsyncWaitHandle.WaitOne(400))
+                                        {
+                                            tcp.EndConnect(ar);
+                                            var st = tcp.GetStream();
+                                            byte[] req = Encoding.ASCII.GetBytes("GET /shutdown?t=" + token + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+                                            st.Write(req, 0, req.Length);
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        try { ar.AsyncWaitHandle.Close(); } catch { }
                                     }
                                 }
                             }

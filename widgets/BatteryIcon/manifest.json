@@ -1,0 +1,7 @@
+{
+  "id": "BatteryIcon",
+  "title": "Battery",
+  "description": "Battery level, charging status, and power mode controls",
+  "version": 1,
+  "released": "2026-12-28"
+}

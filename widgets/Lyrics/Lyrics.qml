@@ -81,7 +81,8 @@ Item {
 
     readonly property string edge: bar.edge
     readonly property bool isPlaying: player.playing
-    readonly property bool shown: (theme.isBarWidgetVisible ? theme.isBarWidgetVisible("Lyrics") : true)
+    readonly property bool widgetEnabled: theme.isBarWidgetVisible ? theme.isBarWidgetVisible("Lyrics") : true
+    readonly property bool shown: widgetEnabled
         && player.available && (player.playing || popup.visible) && player.title !== ""
     property bool pinned: false
 
@@ -1357,7 +1358,8 @@ Item {
         pinned = savedPin === "1" || savedPin === "true"
         syncOffset = settings.syncOffset
         hydrated = true
-        load()
+        if (widgetEnabled)
+            load()
     }
     Component.onDestruction: {
         popup.hide()
@@ -1368,7 +1370,12 @@ Item {
         syncOffset = settings.syncOffset
         manualScroll = false
         resumeFollowTimer.stop()
-        load()
+        if (widgetEnabled)
+            load()
+    }
+    onWidgetEnabledChanged: {
+        if (widgetEnabled && player.title !== "" && trackKey !== requestedKey)
+            load()
     }
     onIsPlayingChanged: {
         if (isPlaying) {
@@ -1381,9 +1388,12 @@ Item {
             anchorMs = 0
         }
     }
-    onShownChanged: if (!shown) {
-        popup.hide()
-        pinnedOverlay.hide()
+    onShownChanged: {
+        if (!shown) {
+            popup.hide()
+        } else if (player.title !== "" && trackKey !== requestedKey) {
+            load()
+        }
     }
     onActiveIndexChanged: {
         if (popup.visible && !manualScroll)
@@ -1432,9 +1442,11 @@ Item {
     }
 
     Timer {
-        interval: (popup.visible || pinnedOverlay.visible) ? 16 : 100
+        interval: (popup.visible || pinnedOverlay.visible) ? 33 : 100
         repeat: true
-        running: player.playing && player.available && (lyrics.synced.length > 0 || lyrics.plain.length > 0 || popup.visible)
+        running: player.playing && player.available
+            && (lyrics.shown || popup.visible || pinnedOverlay.visible)
+            && (lyrics.synced.length > 0 || lyrics.plain.length > 0 || popup.visible)
         onTriggered: {
             lyrics.advanceClock()
             if (interval >= 100)
@@ -1455,10 +1467,8 @@ Item {
         ignoreUnknownSignals: true
 
         function onVisibleChanged() {
-            if (!lyrics.Window.window?.visible) {
+            if (!lyrics.Window.window?.visible)
                 popup.hide()
-                pinnedOverlay.hide()
-            }
         }
         function onXChanged() { if (popup.visible) lyrics.placePopup() }
         function onYChanged() { if (popup.visible) lyrics.placePopup() }
@@ -2589,7 +2599,7 @@ Item {
         id: pinnedOverlay
 
         readonly property var barWin: lyrics.Window.window
-        readonly property bool shouldShow: lyrics.pinned && lyrics.shown && !popup.visible
+        readonly property bool shouldShow: !!(barWin && barWin.visible) && lyrics.pinned && lyrics.shown && !popup.visible
             && (lyrics.activeList.length > 0 || lyrics.fetchState === "loading")
 
         flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.NoDropShadowWindowHint

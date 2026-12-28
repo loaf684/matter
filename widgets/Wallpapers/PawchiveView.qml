@@ -913,7 +913,7 @@ Item {
             Item {
                 visible: pwView.media.pwProfile === null && !pwView.hashResultsActive && (
                     pwView.media.pwSubTab === "creators"
-                    || (pwView.media.pwSubTab === "favorites" && pwView.media.pwFavSubTab === "creators")
+                    || (pwView.media.pwSubTab === "favorites" && (!pwView.media.pwLoggedIn || pwView.media.pwFavSubTab === "creators"))
                 )
                 anchors.fill: parent
 
@@ -1493,6 +1493,8 @@ Item {
                 media.pwFetchCreatorPosts(media.pwProfileOffset + 50, true)
             return
         }
+        if (hashResultsActive)
+            return
         if (media.pwSubTab === "posts" && media.pwHasMore && !media.pwLoading)
             media.pwFetchPosts(media.pwOffset + 50, true)
         else if (media.pwSubTab === "popular" && media.pwHasMore && !media.pwLoading)

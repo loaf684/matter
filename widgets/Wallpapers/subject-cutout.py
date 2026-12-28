@@ -20,11 +20,18 @@ Modes:
 import argparse
 import concurrent.futures
 import hashlib
+import http.server
 import json
 import math
 import os
+import queue
 import re
+import secrets
+import subprocess
 import sys
+import threading
+import time
+import urllib.parse
 import urllib.request
 
 os.environ.setdefault("OMP_NUM_THREADS", "4")
@@ -57,12 +64,161 @@ def clamp01(v: float) -> float:
     return float(v)
 
 
+def worker_state_path() -> str:
+    return os.path.join(data_root(), "subject_worker.json")
+
+
+def cache_index_path() -> str:
+    return os.path.join(cache_dir(), "index.json")
+
+
+def _unique_tmp(path: str, suffix: str = "tmp") -> str:
+    return f"{path}.{os.getpid()}.{threading.get_ident()}.{suffix}"
+
+
+def _cleanup_tmp(tmp: str) -> None:
+    if tmp and os.path.exists(tmp):
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+
+
+_CACHE_INDEX_LOCK = threading.Lock()
+_KEY_LOCKS_GUARD = threading.Lock()
+_KEY_LOCKS: dict = {}
+
+
+def _get_key_lock(key: str) -> threading.Lock:
+    with _KEY_LOCKS_GUARD:
+        lk = _KEY_LOCKS.get(key)
+        if lk is None:
+            if len(_KEY_LOCKS) > 256:
+                for k in [k for k, v in _KEY_LOCKS.items() if not v.locked()]:
+                    _KEY_LOCKS.pop(k, None)
+            lk = threading.Lock()
+            _KEY_LOCKS[key] = lk
+        return lk
+
+
+_WIN32_LOCK = threading.Lock()
+_WIN32_CACHE = None
+
+
+def _get_win32():
+    global _WIN32_CACHE
+    if _WIN32_CACHE is not None:
+        return _WIN32_CACHE
+    with _WIN32_LOCK:
+        if _WIN32_CACHE is not None:
+            return _WIN32_CACHE
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        MONENUMPROC = ctypes.WINFUNCTYPE(
+            wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM
+        )
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        try:
+            user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+            user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+        except Exception:
+            pass
+        user32.EnumDisplayMonitors.argtypes = [
+            wintypes.HDC,
+            ctypes.POINTER(wintypes.RECT),
+            MONENUMPROC,
+            wintypes.LPARAM,
+        ]
+        user32.EnumDisplayMonitors.restype = wintypes.BOOL
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetClassNameW.restype = ctypes.c_int
+        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.GetWindowRect.restype = wintypes.BOOL
+        user32.EnumChildWindows.argtypes = [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM]
+        user32.EnumChildWindows.restype = wintypes.BOOL
+        user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
+        user32.GetDC.argtypes = [wintypes.HWND]
+        user32.GetDC.restype = wintypes.HDC
+        user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+        user32.ReleaseDC.restype = ctypes.c_int
+        user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+        user32.PrintWindow.restype = wintypes.BOOL
+
+        gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+        gdi32.CreateCompatibleDC.restype = wintypes.HDC
+        gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+        gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+        gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+        gdi32.SelectObject.restype = wintypes.HGDIOBJ
+        gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+        gdi32.DeleteObject.restype = wintypes.BOOL
+        gdi32.DeleteDC.argtypes = [wintypes.HDC]
+        gdi32.DeleteDC.restype = wintypes.BOOL
+        gdi32.GetDIBits.argtypes = [
+            wintypes.HDC,
+            wintypes.HBITMAP,
+            wintypes.UINT,
+            wintypes.UINT,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.UINT,
+        ]
+        gdi32.GetDIBits.restype = ctypes.c_int
+
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+        kernel32.ReleaseMutex.restype = wintypes.BOOL
+
+        _WIN32_CACHE = (user32, gdi32, kernel32, MONENUMPROC, WNDENUMPROC)
+        return _WIN32_CACHE
+
+
+def ensure_rmbg14_fp16() -> str:
+    path = os.path.join(models_dir(), "rmbg14_fp16.onnx")
+    if os.path.isfile(path) and os.path.getsize(path) > 50_000_000:
+        return path
+    url = "https://huggingface.co/briaai/RMBG-1.4/resolve/main/onnx/model_fp16.onnx"
+    tmp = _unique_tmp(path, "part")
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "YASB-Matter/1.0"})
+        with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, "wb") as out:
+            while True:
+                chunk = resp.read(524288)
+                if not chunk:
+                    break
+                out.write(chunk)
+        if os.path.getsize(tmp) > 50_000_000:
+            os.replace(tmp, path)
+            return path
+    except Exception:
+        pass
+    finally:
+        _cleanup_tmp(tmp)
+    return ""
+
+
 def ensure_rmbg14() -> str:
     path = os.path.join(models_dir(), "rmbg14_q8.onnx")
     if os.path.isfile(path) and os.path.getsize(path) > 20_000_000:
         return path
     url = "https://huggingface.co/briaai/RMBG-1.4/resolve/main/onnx/model_quantized.onnx"
-    tmp = path + ".part"
+    tmp = _unique_tmp(path, "part")
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "YASB-Matter/1.0"})
         with urllib.request.urlopen(req, timeout=45) as resp, open(tmp, "wb") as out:
@@ -75,11 +231,9 @@ def ensure_rmbg14() -> str:
             os.replace(tmp, path)
             return path
     except Exception:
-        try:
-            if os.path.exists(tmp):
-                os.remove(tmp)
-        except Exception:
-            pass
+        pass
+    finally:
+        _cleanup_tmp(tmp)
     return ""
 
 
@@ -88,7 +242,7 @@ def ensure_u2netp() -> str:
     if os.path.isfile(path) and os.path.getsize(path) > 1_000_000:
         return path
     url = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx"
-    tmp = path + ".part"
+    tmp = _unique_tmp(path, "part")
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "YASB-Matter/1.0"})
         with urllib.request.urlopen(req, timeout=15) as resp, open(tmp, "wb") as out:
@@ -101,68 +255,149 @@ def ensure_u2netp() -> str:
             os.replace(tmp, path)
             return path
     except Exception:
-        try:
-            if os.path.exists(tmp):
-                os.remove(tmp)
-        except Exception:
-            pass
+        pass
+    finally:
+        _cleanup_tmp(tmp)
     return ""
 
 
-def prune_cache(keep_prefix: str, max_items: int = 40, max_bytes: int = 28 * 1024 * 1024):
+def _rebuild_cache_index_unlocked() -> None:
+    """Write lightweight sourcePath->metaFile index so QML hits disk cache in <0.5ms without Python."""
     d = cache_dir()
+    by_source = {}
+    tmp = ""
     try:
-        metas = []
-        valid_prefixes = set()
+        entries = []
         for fn in os.listdir(d):
-            if fn.endswith(".json"):
-                fp = os.path.join(d, fn)
-                pref = fn[:-5]
-                valid_prefixes.add(pref)
-                metas.append((os.path.getmtime(fp), pref))
-        # Remove orphaned asset files without a matching .json (and legacy bloated PNG assets)
-        for fn in os.listdir(d):
-            if fn.endswith(".json"):
+            if not fn.endswith(".json") or fn == "index.json":
                 continue
-            pref = fn.split("_", 1)[0]
             fp = os.path.join(d, fn)
-            if pref not in valid_prefixes or fn.endswith(("_frame.png", "_sketch.png", "_cutout.png")):
-                try:
-                    os.remove(fp)
-                except Exception:
-                    pass
-        metas.sort()
-        while len(metas) > max_items:
-            _, prefix = metas.pop(0)
-            if prefix == keep_prefix:
+            try:
+                entries.append((os.path.getmtime(fp), fn, fp))
+            except Exception:
                 continue
-            for ext in (".json", "_frame.jpg", "_frame.png", "_cutout.webp", "_cutout.png", "_sketch.jpg", "_sketch.png"):
-                p = os.path.join(d, prefix + ext)
-                if os.path.exists(p):
-                    try:
-                        os.remove(p)
-                    except Exception:
-                        pass
-        def _dir_bytes():
-            tot = 0
-            for fn in os.listdir(d):
-                fp = os.path.join(d, fn)
-                if os.path.isfile(fp):
-                    tot += os.path.getsize(fp)
-            return tot
-        while len(metas) > 1 and _dir_bytes() > max_bytes:
-            _, prefix = metas.pop(0)
-            if prefix == keep_prefix:
+        entries.sort()
+        for _, fn, fp in entries:
+            try:
+                with open(fp, "r", encoding="utf-8") as f:
+                    rec = json.load(f)
+                src = rec.get("sourcePath")
+                cp = rec.get("cutoutPath")
+                if src and cp and os.path.isfile(cp):
+                    by_source[os.path.abspath(src).lower()] = fn
+            except Exception:
                 continue
-            for ext in (".json", "_frame.jpg", "_frame.png", "_cutout.webp", "_cutout.png", "_sketch.jpg", "_sketch.png"):
-                p = os.path.join(d, prefix + ext)
-                if os.path.exists(p):
-                    try:
-                        os.remove(p)
-                    except Exception:
-                        pass
+        idx_path = cache_index_path()
+        tmp = _unique_tmp(idx_path)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"version": 5, "bySource": by_source}, f, ensure_ascii=True)
+        os.replace(tmp, idx_path)
     except Exception:
         pass
+    finally:
+        _cleanup_tmp(tmp)
+
+
+def rebuild_cache_index() -> None:
+    with _CACHE_INDEX_LOCK:
+        _rebuild_cache_index_unlocked()
+
+
+def prune_cache(keep_prefix: str, max_items: int = 48, max_bytes: int = 32 * 1024 * 1024):
+    d = cache_dir()
+    now = time.time()
+    all_exts = (
+        ".json",
+        "_frame.jpg",
+        "_frame.png",
+        "_cutout.webp",
+        "_cutout.png",
+        "_cutout_fast.bmp",
+        "_sketch.jpg",
+        "_sketch.png",
+    )
+    with _CACHE_INDEX_LOCK:
+        try:
+            metas = []
+            valid_prefixes = set()
+            for fn in os.listdir(d):
+                if not fn.endswith(".json") or fn == "index.json":
+                    continue
+                fp = os.path.join(d, fn)
+                pref = fn[:-5]
+                # Drop stale metadata records whose cutout file is missing (e.g. legacy PNG->WebP migration)
+                cut_webp = os.path.join(d, pref + "_cutout.webp")
+                if pref != keep_prefix and not os.path.isfile(cut_webp):
+                    try:
+                        os.remove(fp)
+                    except Exception:
+                        pass
+                    continue
+                valid_prefixes.add(pref)
+                try:
+                    metas.append((os.path.getmtime(fp), pref))
+                except Exception:
+                    pass
+            # Remove orphaned asset files, legacy PNG assets, stale tmp files, and any leftover transient BMP files.
+            # Never touch files <15s old so concurrent in-flight prep threads can never race with prune_cache!
+            for fn in os.listdir(d):
+                if fn.endswith(".json"):
+                    continue
+                pref = fn.split("_", 1)[0]
+                fp = os.path.join(d, fn)
+                if fn.endswith("_cutout_fast.bmp"):
+                    try:
+                        os.remove(fp)
+                    except Exception:
+                        pass
+                    continue
+                try:
+                    if (now - os.path.getmtime(fp)) < 15.0:
+                        continue
+                except Exception:
+                    continue
+                if pref not in valid_prefixes or fn.endswith(("_frame.png", "_sketch.png", "_cutout.png", ".tmp")):
+                    try:
+                        os.remove(fp)
+                    except Exception:
+                        pass
+            metas.sort()
+            while len(metas) > max_items:
+                _, prefix = metas.pop(0)
+                if prefix == keep_prefix:
+                    continue
+                for ext in all_exts:
+                    p = os.path.join(d, prefix + ext)
+                    if os.path.exists(p):
+                        try:
+                            os.remove(p)
+                        except Exception:
+                            pass
+
+            def _dir_bytes():
+                tot = 0
+                for fn in os.listdir(d):
+                    if fn.endswith("_cutout_fast.bmp"):
+                        continue
+                    fp = os.path.join(d, fn)
+                    if os.path.isfile(fp):
+                        tot += os.path.getsize(fp)
+                return tot
+
+            while len(metas) > 1 and _dir_bytes() > max_bytes:
+                _, prefix = metas.pop(0)
+                if prefix == keep_prefix:
+                    continue
+                for ext in all_exts:
+                    p = os.path.join(d, prefix + ext)
+                    if os.path.exists(p):
+                        try:
+                            os.remove(p)
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+        _rebuild_cache_index_unlocked()
 
 
 # ── Pure-Python Stdlib Multi-Modal Smart Auto Scorer (<0.2ms, zero CV imports) ──
@@ -583,26 +818,32 @@ def score_transitions(
 
 # ── Heavy CV / Segmentation Helpers (lazy-imported ONLY on cache miss) ──
 
-def save_png_fast(path: str, bgr_or_bgra) -> None:
-    import cv2
+def save_webp_alpha_fast(path: str, bgra, quality: int = 88, fast_method: bool = True) -> None:
+    if fast_method:
+        tmp = _unique_tmp(path)
+        try:
+            import cv2
+            from PIL import Image
 
-    ok, buf = cv2.imencode(".png", bgr_or_bgra, [cv2.IMWRITE_PNG_COMPRESSION, 1])
-    if ok:
-        tmp = path + ".tmp"
-        with open(tmp, "wb") as f:
-            f.write(buf.tobytes())
-        os.replace(tmp, path)
-
-
-def save_webp_alpha_fast(path: str, bgra, quality: int = 92) -> None:
+            rgba = cv2.cvtColor(bgra, cv2.COLOR_BGRA2RGBA)
+            Image.fromarray(rgba, "RGBA").save(tmp, format="WEBP", quality=quality, method=0)
+            os.replace(tmp, path)
+            return
+        except Exception:
+            pass
+        finally:
+            _cleanup_tmp(tmp)
     import cv2
 
     ok, buf = cv2.imencode(".webp", bgra, [cv2.IMWRITE_WEBP_QUALITY, quality])
     if ok:
-        tmp = path + ".tmp"
-        with open(tmp, "wb") as f:
-            f.write(buf.tobytes())
-        os.replace(tmp, path)
+        tmp = _unique_tmp(path)
+        try:
+            with open(tmp, "wb") as f:
+                f.write(buf.tobytes())
+            os.replace(tmp, path)
+        finally:
+            _cleanup_tmp(tmp)
 
 
 def save_jpg_fast(path: str, bgr, quality: int = 88) -> None:
@@ -610,10 +851,13 @@ def save_jpg_fast(path: str, bgr, quality: int = 88) -> None:
 
     ok, buf = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, quality])
     if ok:
-        tmp = path + ".tmp"
-        with open(tmp, "wb") as f:
-            f.write(buf.tobytes())
-        os.replace(tmp, path)
+        tmp = _unique_tmp(path)
+        try:
+            with open(tmp, "wb") as f:
+                f.write(buf.tobytes())
+            os.replace(tmp, path)
+        finally:
+            _cleanup_tmp(tmp)
 
 
 def load_source_bgr(image_path: str):
@@ -645,7 +889,7 @@ def load_source_bgr(image_path: str):
             pass
 
     if bgr is None:
-        from PIL import Image
+        from PIL import Image, ImageOps
 
         with Image.open(image_path) as im:
             if getattr(im, "is_animated", False):
@@ -654,7 +898,9 @@ def load_source_bgr(image_path: str):
                     arr0 = np.array(im.convert("RGB"))
                     if float(arr0.mean()) < 10.0:
                         im.seek(im.n_frames // 3)
-            rgb = np.array(im.convert("RGB"))
+                rgb = np.array(im.convert("RGB"))
+            else:
+                rgb = np.array(ImageOps.exif_transpose(im).convert("RGB"))
             bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
 
     h, w = bgr.shape[:2]
@@ -704,25 +950,137 @@ def prepare_working_bgr(orig_bgr, is_gif: bool, pixel_art_score: float):
         blur = cv2.GaussianBlur(up, (0, 0), 1.15)
         w_sharp = 1.18 if (is_gif or max_dim <= 400) else 1.12
         return cv2.addWeighted(up, w_sharp, blur, 1.0 - w_sharp, 0)
-    if max_dim > 1600:
-        scale = 1600.0 / float(max_dim)
+    if max_dim > 1280:
+        scale = 1280.0 / float(max_dim)
         tw, th = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
         return cv2.resize(orig_bgr, (tw, th), interpolation=cv2.INTER_AREA)
     return orig_bgr
 
 
-def build_color_grid_rgb(rgb, cols: int = 24, rows: int = 14, target_aspect: float = 16.0 / 9.0) -> dict:
+def read_desktop_fit_mode() -> str:
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\Desktop") as k:
+            try:
+                tile = str(winreg.QueryValueEx(k, "TileWallpaper")[0]).strip()
+            except Exception:
+                tile = "0"
+            try:
+                style = str(winreg.QueryValueEx(k, "WallpaperStyle")[0]).strip()
+            except Exception:
+                style = "10"
+        if tile == "1":
+            return "tile"
+        if style == "0":
+            return "center"
+        if style == "2":
+            return "stretch"
+        if style == "6":
+            return "fit"
+        if style == "22":
+            return "span"
+        return "fill"
+    except Exception:
+        return "fill"
+
+
+def get_desktop_layout() -> dict:
+    fit_mode = read_desktop_fit_mode()
+    max_vd = 0
+    max_mon = 0
+    pano = 2.22
+    bg_hex = "#000000"
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\Desktop") as k:
+            for name, target in (
+                ("MaxVirtualDesktopDimension", "vd"),
+                ("MaxMonitorDimension", "mon"),
+                ("PanoramaThreshold", "pano"),
+            ):
+                try:
+                    val = int(winreg.QueryValueEx(k, name)[0])
+                    if target == "vd" and val > 0:
+                        max_vd = val
+                    elif target == "mon" and val > 0:
+                        max_mon = val
+                    elif target == "pano" and val > 0:
+                        pano = round(val / 1000.0, 4)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\Colors") as k:
+            bg_raw = str(winreg.QueryValueEx(k, "Background")[0]).strip()
+            parts = bg_raw.split()
+            if len(parts) >= 3:
+                r = max(0, min(255, int(parts[0])))
+                g = max(0, min(255, int(parts[1])))
+                b = max(0, min(255, int(parts[2])))
+                bg_hex = f"#{r:02X}{g:02X}{b:02X}"
+    except Exception:
+        pass
+
+    monitors = []
+    vrect = None
+    try:
+        import ctypes
+
+        user32, _, _, MONCB, _ = _get_win32()
+        try:
+            user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        except Exception:
+            pass
+
+        def _cb(_hm, _hdc, lprect, _lp):
+            rc = lprect.contents
+            w = int(rc.right - rc.left)
+            h = int(rc.bottom - rc.top)
+            if w > 0 and h > 0:
+                monitors.append({"x": int(rc.left), "y": int(rc.top), "w": w, "h": h})
+            return True
+
+        user32.EnumDisplayMonitors(None, None, MONCB(_cb), 0)
+        if monitors:
+            min_x = min(m["x"] for m in monitors)
+            min_y = min(m["y"] for m in monitors)
+            max_x = max(m["x"] + m["w"] for m in monitors)
+            max_y = max(m["y"] + m["h"] for m in monitors)
+            vrect = {"x": min_x, "y": min_y, "w": max_x - min_x, "h": max_y - min_y}
+    except Exception:
+        pass
+
+    return {
+        "fitMode": fit_mode,
+        "bgColor": bg_hex,
+        "maxVirtualDesktop": max_vd,
+        "maxMonitor": max_mon,
+        "panoramaThreshold": pano,
+        "monitors": monitors,
+        "virtualRect": vrect,
+    }
+
+
+def build_color_grid_rgb(rgb, cols: int = 24, rows: int = 14, target_aspect: float = 16.0 / 9.0, fit_mode: str = "") -> dict:
     import cv2
 
     h, w = rgb.shape[:2]
     cur_aspect = w / float(max(1, h))
+    eff_mode = fit_mode or read_desktop_fit_mode()
     if cur_aspect > target_aspect * 1.02:
         nw = max(1, int(round(h * target_aspect)))
         x0 = (w - nw) // 2
         cropped = rgb[:, x0 : x0 + nw]
     elif cur_aspect < target_aspect * 0.98:
         nh = max(1, int(round(w / target_aspect)))
-        y0 = (h - nh) // 2
+        # Match Windows Fill/Span vertical 1/3 overflow anchor so Sand & color-distance match desktop pixels
+        y0 = int(round((h - nh) / 3.0)) if eff_mode in ("fill", "span") else ((h - nh) // 2)
+        y0 = max(0, min(h - nh, y0))
         cropped = rgb[y0 : y0 + nh, :]
     else:
         cropped = rgb
@@ -742,156 +1100,437 @@ def build_color_grid_from_path(image_path: str, target_aspect: float = 16.0 / 9.
     return build_color_grid_rgb(rgb, 24, 14, target_aspect)
 
 
-def _fast_guided_filter(guide_f32, src_f32, radius: int = 4, eps: float = 1e-4):
-    import cv2
+_ALPHA_LUT = None
 
-    k = (2 * radius + 1, 2 * radius + 1)
-    mean_I = cv2.boxFilter(guide_f32, cv2.CV_32F, k)
-    mean_p = cv2.boxFilter(src_f32, cv2.CV_32F, k)
-    mean_Ip = cv2.boxFilter(guide_f32 * src_f32, cv2.CV_32F, k)
-    cov_Ip = mean_Ip - mean_I * mean_p
-    mean_II = cv2.boxFilter(guide_f32 * guide_f32, cv2.CV_32F, k)
-    var_I = mean_II - mean_I * mean_I
-    a = cov_Ip / (var_I + eps)
-    b = mean_p - a * mean_I
-    mean_a = cv2.boxFilter(a, cv2.CV_32F, k)
-    mean_b = cv2.boxFilter(b, cv2.CV_32F, k)
-    return mean_a * guide_f32 + mean_b
+
+def _get_alpha_lut():
+    global _ALPHA_LUT
+    if _ALPHA_LUT is None:
+        import numpy as np
+
+        lut = np.zeros(256, dtype=np.uint8)
+        for i in range(256):
+            x = clamp01((i / 255.0 - 0.07) / 0.85)
+            x = 0.5 * ((2.0 * x) ** 1.12) if x < 0.5 else 1.0 - 0.5 * ((2.0 * (1.0 - x)) ** 1.12)
+            lut[i] = int(round(clamp01(x) * 255.0))
+        _ALPHA_LUT = lut
+    return _ALPHA_LUT
 
 
 def refine_alpha_and_decontaminate(work_bgr, raw_alpha_f32):
     """
-    Studio-grade post-processing on the neural segmentation matte:
-      1. Clean faint detached background smudges while preserving intentional props (ice shards, pets).
-      2. Snap semi-transparent hair/clothing fringes tightly onto real image edges via guided filter.
-      3. Crush imperceptible <0.07 haze to 0 (zero drop-shadow / sticker-outline artifacts!) and
-         boost >0.91 core cleanly to 1.0.
-      4. Color-decontaminate semi-transparent edge pixels using nearest solid foreground RGB
-         so cutouts floating over any background have ZERO dark/colored fringe halos!
+    Zero-bloat studio matting (~18ms at 1280x720, 10x faster than full-res):
+      1. Clean faint detached background smudges at 256x144 while preserving intentional props.
+      2. Snap semi-transparent hair/clothing fringes onto real image edges via half-res guided filter.
+      3. Instant LUT S-curve matte tightening directly into preallocated BGRA buffer.
+      4. Zero-allocation sparse fringe RGB decontamination (samples half-res bleed directly by index!).
     """
     import numpy as np
     import cv2
 
     h, w = work_bgr.shape[:2]
-    a = np.clip(raw_alpha_f32.astype(np.float32), 0.0, 1.0)
+    p = np.clip(raw_alpha_f32.astype(np.float32, copy=False), 0.0, 1.0)
 
-    # 1) Remove tiny/faint detached smudge blobs while retaining strong subject + nearby props
-    bin_soft = (a > 0.16).astype(np.uint8)
-    num_l, labels, stats, _ = cv2.connectedComponentsWithStats(bin_soft, connectivity=8)
+    # 1) Connected-component smudge cleanup on 256x144 (~2ms)
+    a_q = cv2.resize(p, (256, 144), interpolation=cv2.INTER_AREA)
+    bin_q = (a_q > 0.16).astype(np.uint8)
+    num_l, labels, stats, _ = cv2.connectedComponentsWithStats(bin_q, connectivity=8)
+    keep_q = None
     if num_l > 2:
         areas = stats[1:, cv2.CC_STAT_AREA]
         max_area = int(areas.max()) if areas.size else 0
-        min_keep_area = max(64, int(w * h * 0.0018))
-        keep_mask = np.zeros((h, w), dtype=np.float32)
+        min_keep = max(6, int(256 * 144 * 0.0018))
+        kq = np.zeros((144, 256), dtype=np.float32)
         for idx in range(1, num_l):
             area = int(stats[idx, cv2.CC_STAT_AREA])
             if area >= max_area * 0.12:
-                keep_mask[labels == idx] = 1.0
+                kq[labels == idx] = 1.0
                 continue
-            if area < min_keep_area:
+            if area < min_keep:
                 continue
             comp = labels == idx
-            peak = float(a[comp].max())
-            mean_c = float(a[comp].mean())
-            # Keep solid intentional floating elements (e.g. ice shards, roses, pets), drop wispy haze
-            if peak >= 0.78 and mean_c >= 0.42:
-                keep_mask[comp] = 1.0
-        if keep_mask.max() > 0.5:
-            # Smoothly feather the keep mask so kept components never get hard-clipped
-            keep_mask = cv2.dilate(keep_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
-            keep_mask = cv2.GaussianBlur(keep_mask, (7, 7), 0)
-            a = a * keep_mask
+            if float(a_q[comp].max()) >= 0.78 and float(a_q[comp].mean()) >= 0.42:
+                kq[comp] = 1.0
+        if kq.max() > 0.5:
+            kq = cv2.dilate(kq, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+            keep_q = cv2.GaussianBlur(kq, (5, 5), 0)
 
-    # 2) Edge-guided matting ONLY inside the narrow silhouette fringe band (preserves solid core!)
-    edge_band = ((a > 0.04) & (a < 0.96)).astype(np.uint8)
-    if int(edge_band.sum()) > 100:
-        edge_dil = cv2.dilate(edge_band, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
-        edge_w = cv2.GaussianBlur(edge_dil.astype(np.float32), (5, 5), 0)
-        guide = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
-        guided = np.clip(_fast_guided_filter(guide, a, radius=4, eps=1.2e-4), 0.0, 1.0)
-        a = a * (1.0 - 0.65 * edge_w) + guided * (0.65 * edge_w)
+    # 2) Half-res edge-guided matting strictly inside silhouette fringe band (~10ms)
+    hw, hh = max(1, w // 2), max(1, h // 2)
+    a_h = cv2.resize(p, (hw, hh), interpolation=cv2.INTER_LINEAR)
+    if keep_q is not None:
+        a_h *= cv2.resize(keep_q, (hw, hh), interpolation=cv2.INTER_LINEAR)
+    bgr_h = cv2.resize(work_bgr, (hw, hh), interpolation=cv2.INTER_AREA)
+    eb_h = ((a_h > 0.04) & (a_h < 0.96)).astype(np.uint8)
+    if int(eb_h.sum()) > 25:
+        gray_h = cv2.cvtColor(bgr_h, cv2.COLOR_BGR2GRAY).astype(np.float32) * (1.0 / 255.0)
+        k = (5, 5)
+        mI = cv2.boxFilter(gray_h, cv2.CV_32F, k)
+        mp = cv2.boxFilter(a_h, cv2.CV_32F, k)
+        mIp = cv2.boxFilter(gray_h * a_h, cv2.CV_32F, k)
+        mII = cv2.boxFilter(gray_h * gray_h, cv2.CV_32F, k)
+        ga = (mIp - mI * mp) / (mII - mI * mI + 1.2e-4)
+        gb = mp - ga * mI
+        ma = cv2.boxFilter(ga, cv2.CV_32F, k)
+        mb = cv2.boxFilter(gb, cv2.CV_32F, k)
+        ew_h = cv2.GaussianBlur(
+            cv2.dilate(eb_h, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))).astype(np.float32),
+            (3, 3),
+            0,
+        )
+        guided_h = np.clip(ma * gray_h + mb, 0.0, 1.0)
+        a_h = a_h + (guided_h - a_h) * (0.65 * ew_h)
 
-    # 3) Clean S-curve matte tightening: zero invisible background haze, crisp solid core
-    a = np.clip((a - 0.07) / 0.85, 0.0, 1.0)
-    # Slight smooth contrast in mid-tones while preserving fine antialiased hair strands
-    a = np.where(a < 0.5, 0.5 * np.power(2.0 * a, 1.12), 1.0 - 0.5 * np.power(2.0 * (1.0 - a), 1.12))
-    a = np.clip(a, 0.0, 1.0)
+    # 3) Single-pass LUT S-curve into preallocated BGRA buffer (avoids separate copy + np.dstack!)
+    a_full = cv2.resize(a_h, (w, h), interpolation=cv2.INTER_LINEAR)
+    alpha_u8 = _get_alpha_lut()[np.clip(a_full * 255.0 + 0.5, 0, 255).astype(np.uint8)]
+    bgra = np.empty((h, w, 4), dtype=np.uint8)
+    bgra[..., :3] = work_bgr
+    bgra[..., 3] = alpha_u8
 
-    # 4) Foreground RGB decontamination on semi-transparent fringe pixels (half-res bleed -> 4x faster, zero halo!)
-    out_bgr = work_bgr.copy()
-    solid = a > 0.82
-    fringe = (a > 0.02) & (a <= 0.82)
-    if int(solid.sum()) > 200 and int(fringe.sum()) > 40:
-        hw, hh = max(1, w // 2), max(1, h // 2)
-        fg_only = np.where(solid[..., None], work_bgr, 0)
-        fg_s = cv2.resize(fg_only, (hw, hh), interpolation=cv2.INTER_AREA).astype(np.float32)
-        ws = cv2.resize(solid.astype(np.float32), (hw, hh), interpolation=cv2.INTER_AREA)
+    # 4) Zero-full-res-alloc sparse fringe decontamination (~2ms)
+    solid_h = a_h > 0.82
+    fringe_ys, fringe_xs = np.nonzero((alpha_u8 > 5) & (alpha_u8 <= 209))
+    if int(solid_h.sum()) > 80 and fringe_ys.size > 40:
+        ws = solid_h.astype(np.float32)
+        fg_s = bgr_h.astype(np.float32) * ws[..., None]
         num_s = cv2.GaussianBlur(fg_s, (7, 7), 0)
-        den_s = cv2.GaussianBlur(ws, (7, 7), 0)[..., None]
-        est_s = np.where(den_s > 0.05, num_s / np.maximum(den_s, 1e-4), fg_s)
-        est_fg = cv2.resize(est_s, (w, h), interpolation=cv2.INTER_LINEAR)
-        valid = cv2.resize((den_s[..., 0] > 0.05).astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR) > 0.25
-        blend = np.clip((0.82 - a) / 0.72, 0.0, 0.78)[..., None]
-        mix = np.where((fringe & valid)[..., None], work_bgr.astype(np.float32) * (1.0 - blend) + est_fg * blend, work_bgr.astype(np.float32))
-        out_bgr = np.clip(mix, 0, 255).astype(np.uint8)
+        den_s = cv2.GaussianBlur(ws, (7, 7), 0)
+        ok_s = den_s > 0.05
+        hy = np.minimum(hh - 1, fringe_ys >> 1)
+        hx = np.minimum(hw - 1, fringe_xs >> 1)
+        v = ok_s[hy, hx]
+        if np.any(v):
+            vy, vx, vhy, vhx = fringe_ys[v], fringe_xs[v], hy[v], hx[v]
+            est = num_s[vhy, vhx] / np.maximum(den_s[vhy, vhx][..., None], 1e-4)
+            blend = np.clip((209.0 - alpha_u8[vy, vx].astype(np.float32)) * (1.0 / 183.6), 0.0, 0.78)[..., None]
+            orig_f = work_bgr[vy, vx].astype(np.float32)
+            bgra[vy, vx, :3] = np.clip(orig_f * (1.0 - blend) + est * blend, 0, 255).astype(np.uint8)
 
-    alpha_u8 = np.clip(np.round(a * 255.0), 0, 255).astype(np.uint8)
-    return out_bgr, alpha_u8
+    # Zero RGB under alpha==0 so Qt bilinear scaling & MultiEffect shadow blur never bleed background pixels!
+    bgra[alpha_u8 == 0, :3] = 0
+    return bgra, alpha_u8
 
 
-def segment_rmbg14_fast(rgb, model_path: str):
-    import numpy as np
-    import cv2
+def _best_dml_device_id() -> int:
+    """Pick the highest-VRAM hardware DXGI GPU adapter (e.g. discrete RTX over integrated UHD)."""
+    try:
+        import ctypes
+
+        dxgi = ctypes.WinDLL("dxgi")
+        dxgi.CreateDXGIFactory1.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        dxgi.CreateDXGIFactory1.restype = ctypes.c_long
+
+        class GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", ctypes.c_uint32),
+                ("Data2", ctypes.c_uint16),
+                ("Data3", ctypes.c_uint16),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        class LUID(ctypes.Structure):
+            _fields_ = [("LowPart", ctypes.c_uint32), ("HighPart", ctypes.c_int32)]
+
+        class DXGI_ADAPTER_DESC1(ctypes.Structure):
+            _fields_ = [
+                ("Description", ctypes.c_wchar * 128),
+                ("VendorId", ctypes.c_uint),
+                ("DeviceId", ctypes.c_uint),
+                ("SubSysId", ctypes.c_uint),
+                ("Revision", ctypes.c_uint),
+                ("DedicatedVideoMemory", ctypes.c_size_t),
+                ("DedicatedSystemMemory", ctypes.c_size_t),
+                ("SharedSystemMemory", ctypes.c_size_t),
+                ("AdapterLuid", LUID),
+                ("Flags", ctypes.c_uint),
+            ]
+
+        iid = GUID(
+            0x770AAE78,
+            0xF26F,
+            0x4DBA,
+            (ctypes.c_ubyte * 8)(0xA8, 0x29, 0x25, 0x3C, 0x83, 0xD1, 0xB3, 0x87),
+        )
+        factory = ctypes.c_void_p()
+        if dxgi.CreateDXGIFactory1(ctypes.byref(iid), ctypes.byref(factory)) != 0:
+            return 0
+        vt = ctypes.cast(ctypes.cast(factory, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+        enum_fn = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p))(vt[12])
+        rel_factory = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vt[2])
+        best_idx = 0
+        best_vram = -1
+        idx = 0
+        while True:
+            adp = ctypes.c_void_p()
+            if enum_fn(factory, idx, ctypes.byref(adp)) != 0:
+                break
+            avt = ctypes.cast(ctypes.cast(adp, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+            desc_fn = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(DXGI_ADAPTER_DESC1))(avt[10])
+            rel_adp = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(avt[2])
+            desc = DXGI_ADAPTER_DESC1()
+            if desc_fn(adp, ctypes.byref(desc)) == 0:
+                if (desc.Flags & 2) == 0 and int(desc.DedicatedVideoMemory) > best_vram:
+                    best_vram = int(desc.DedicatedVideoMemory)
+                    best_idx = idx
+            rel_adp(adp)
+            idx += 1
+        rel_factory(factory)
+        return best_idx
+    except Exception:
+        return 0
+
+
+# Singleton warm segmentation session (reused across calls inside the persistent HTTP worker!)
+_SEG_LOCK = threading.Lock()
+_SEG_INFER_LOCK = threading.Lock()
+_MODEL_DL_LOCK = threading.Lock()
+_SEG_STATE = {"loaded": False, "sess": None, "method": "", "input_name": "", "size": 1024, "kind": "", "provider": ""}
+
+
+def _reset_seg_session() -> None:
+    with _SEG_LOCK:
+        _SEG_STATE.update(loaded=False, sess=None, method="", input_name="", size=1024, kind="", provider="")
+
+
+def _get_seg_session(allow_download: bool = True, force_cpu: bool = False):
+    with _SEG_LOCK:
+        if _SEG_STATE["loaded"] and _SEG_STATE["sess"] is not None:
+            if not force_cpu or _SEG_STATE.get("provider") == "CPUExecutionProvider":
+                return dict(_SEG_STATE)
+
     import onnxruntime as ort
 
-    h, w = rgb.shape[:2]
-    # RMBG-1.4 (IS-Net 1024x1024) normalization: mean=0.5, std=1.0
-    inp = cv2.resize(rgb, (1024, 1024), interpolation=cv2.INTER_LINEAR).astype(np.float32) / 255.0 - 0.5
-    inp = np.transpose(inp, (2, 0, 1))[None, ...]
+    avail = ort.get_available_providers()
+    has_cuda = (not force_cpu) and ("CUDAExecutionProvider" in avail)
+    has_dml = (not force_cpu) and ("DmlExecutionProvider" in avail)
 
-    opts = ort.SessionOptions()
-    opts.intra_op_num_threads = max(4, min(6, (os.cpu_count() or 4) // 2 or 4))
-    opts.inter_op_num_threads = 1
-    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    opts.log_severity_level = 3
-    sess = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
-    pred = sess.run(None, {sess.get_inputs()[0].name: inp})[0][0, 0]
+    # 1) GPU path (CUDA or DirectML on RTX/Radeon/Arc): use FP16 RMBG-1.4 (~47-68ms vs 2682ms CPU!)
+    # Perform any HTTP downloads OUTSIDE _SEG_LOCK so background warmup never blocks active clicks!
+    if has_cuda or has_dml:
+        fp16_path = os.path.join(models_dir(), "rmbg14_fp16.onnx")
+        if not (os.path.isfile(fp16_path) and os.path.getsize(fp16_path) > 50_000_000):
+            if allow_download:
+                with _MODEL_DL_LOCK:
+                    fp16_path = ensure_rmbg14_fp16()
+            else:
+                fp16_path = ""
+        if fp16_path:
+            with _SEG_LOCK:
+                if _SEG_STATE["loaded"] and _SEG_STATE["sess"] is not None:
+                    return dict(_SEG_STATE)
+                try:
+                    opts = ort.SessionOptions()
+                    opts.log_severity_level = 3
+                    opts.enable_mem_pattern = False
+                    opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+                    if has_cuda:
+                        provs = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+                        dev_id = 0
+                    else:
+                        dev_id = _best_dml_device_id()
+                        provs = [("DmlExecutionProvider", {"device_id": dev_id}), "CPUExecutionProvider"]
+                    sess = ort.InferenceSession(fp16_path, sess_options=opts, providers=provs)
+                    active_providers = sess.get_providers()
+                    if "CUDAExecutionProvider" in active_providers or "DmlExecutionProvider" in active_providers:
+                        if "CUDAExecutionProvider" in active_providers:
+                            method, pname = "rmbg14-fp16-cuda", "CUDAExecutionProvider"
+                        else:
+                            method, pname = f"rmbg14-fp16-dml{dev_id}", "DmlExecutionProvider"
+                        _SEG_STATE.update(
+                            loaded=True,
+                            sess=sess,
+                            method=method,
+                            input_name=sess.get_inputs()[0].name,
+                            size=1024,
+                            kind="rmbg14",
+                            provider=pname,
+                        )
+                        # Prune obsolete CPU/legacy models ONLY once GPU FP16 is genuinely active (~47 MB reclaimed)
+                        for old_m in ("rmbg14_q8.onnx", "u2netp.onnx"):
+                            op = os.path.join(models_dir(), old_m)
+                            if os.path.isfile(op):
+                                try:
+                                    os.remove(op)
+                                except Exception:
+                                    pass
+                        return dict(_SEG_STATE)
+                    # DirectML/CUDA silently fell back to CPU-only: discard slow FP16-on-CPU session
+                    # and fall through to the much faster INT8 rmbg14_q8.onnx CPU path!
+                    del sess
+                except Exception:
+                    pass
 
-    pmin, pmax = float(pred.min()), float(pred.max())
-    pred = (pred - pmin) / (pmax - pmin) if (pmax - pmin) > 1e-6 else np.zeros_like(pred)
-    mask = cv2.resize(pred, (w, h), interpolation=cv2.INTER_LINEAR)
-    return mask, "rmbg14-q8"
+    # 2) CPU path: INT8 quantized RMBG-1.4 (never feed INT8 QOperator graph to DirectML!)
+    q8_path = os.path.join(models_dir(), "rmbg14_q8.onnx")
+    if not (os.path.isfile(q8_path) and os.path.getsize(q8_path) > 20_000_000):
+        if allow_download:
+            with _MODEL_DL_LOCK:
+                q8_path = ensure_rmbg14()
+        else:
+            q8_path = ""
+    if q8_path:
+        with _SEG_LOCK:
+            if _SEG_STATE["loaded"] and _SEG_STATE["sess"] is not None:
+                if not force_cpu or _SEG_STATE.get("provider") == "CPUExecutionProvider":
+                    return dict(_SEG_STATE)
+            try:
+                opts = ort.SessionOptions()
+                opts.intra_op_num_threads = max(4, min(6, (os.cpu_count() or 4) // 2 or 4))
+                opts.inter_op_num_threads = 1
+                opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                opts.log_severity_level = 3
+                sess = ort.InferenceSession(q8_path, sess_options=opts, providers=["CPUExecutionProvider"])
+                _SEG_STATE.update(
+                    loaded=True,
+                    sess=sess,
+                    method="rmbg14-q8-cpu",
+                    input_name=sess.get_inputs()[0].name,
+                    size=1024,
+                    kind="rmbg14",
+                    provider="CPUExecutionProvider",
+                )
+                return dict(_SEG_STATE)
+            except Exception:
+                pass
+
+    # 3) Lightweight fallback: u2netp (GPU DML if available & not force_cpu, else CPU)
+    u2_path = os.path.join(models_dir(), "u2netp.onnx")
+    if not (os.path.isfile(u2_path) and os.path.getsize(u2_path) > 1_000_000):
+        if allow_download:
+            with _MODEL_DL_LOCK:
+                u2_path = ensure_u2netp()
+        else:
+            u2_path = ""
+    if u2_path:
+        with _SEG_LOCK:
+            if _SEG_STATE["loaded"] and _SEG_STATE["sess"] is not None:
+                if not force_cpu or _SEG_STATE.get("provider") == "CPUExecutionProvider":
+                    return dict(_SEG_STATE)
+            try:
+                opts = ort.SessionOptions()
+                opts.log_severity_level = 3
+                if has_dml:
+                    opts.enable_mem_pattern = False
+                    opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+                    dev_id = _best_dml_device_id()
+                    provs = [("DmlExecutionProvider", {"device_id": dev_id}), "CPUExecutionProvider"]
+                else:
+                    opts.intra_op_num_threads = max(4, min(8, os.cpu_count() or 4))
+                    dev_id = 0
+                    provs = ["CPUExecutionProvider"]
+                sess = ort.InferenceSession(u2_path, sess_options=opts, providers=provs)
+                active_providers = sess.get_providers()
+                if "DmlExecutionProvider" in active_providers:
+                    method, pname = f"u2netp-dml{dev_id}", "DmlExecutionProvider"
+                else:
+                    method, pname = "u2netp-ort", "CPUExecutionProvider"
+                _SEG_STATE.update(
+                    loaded=True,
+                    sess=sess,
+                    method=method,
+                    input_name=sess.get_inputs()[0].name,
+                    size=320,
+                    kind="u2netp",
+                    provider=pname,
+                )
+                return dict(_SEG_STATE)
+            except Exception:
+                pass
+
+    # 4) Emergency CPU recovery when GPU failed after legacy CPU models were pruned and download is disabled
+    if force_cpu:
+        fp16_path = os.path.join(models_dir(), "rmbg14_fp16.onnx")
+        if os.path.isfile(fp16_path) and os.path.getsize(fp16_path) > 50_000_000:
+            with _SEG_LOCK:
+                if _SEG_STATE["loaded"] and _SEG_STATE["sess"] is not None and _SEG_STATE.get("provider") == "CPUExecutionProvider":
+                    return dict(_SEG_STATE)
+                try:
+                    opts = ort.SessionOptions()
+                    opts.intra_op_num_threads = max(4, min(6, (os.cpu_count() or 4) // 2 or 4))
+                    opts.inter_op_num_threads = 1
+                    opts.log_severity_level = 3
+                    sess = ort.InferenceSession(fp16_path, sess_options=opts, providers=["CPUExecutionProvider"])
+                    _SEG_STATE.update(
+                        loaded=True,
+                        sess=sess,
+                        method="rmbg14-fp16-cpu",
+                        input_name=sess.get_inputs()[0].name,
+                        size=1024,
+                        kind="rmbg14",
+                        provider="CPUExecutionProvider",
+                    )
+                    return dict(_SEG_STATE)
+                except Exception:
+                    pass
+
+    with _SEG_LOCK:
+        return dict(_SEG_STATE)
 
 
-def segment_u2netp_fast(rgb, model_path: str):
+def warmup_seg_session() -> None:
+    """Preload model & run 2 dummy passes so DirectML hits peak steady-state speed before user clicks."""
+    try:
+        import numpy as np
+
+        st = _get_seg_session(allow_download=True)
+        sess = st.get("sess")
+        if sess is None:
+            return
+        sz = int(st.get("size", 1024))
+        dummy = np.zeros((1, 3, sz, sz), dtype=np.float32)
+        with _SEG_INFER_LOCK:
+            sess.run(None, {st["input_name"]: dummy})
+            if st.get("provider") in ("DmlExecutionProvider", "CUDAExecutionProvider"):
+                sess.run(None, {st["input_name"]: dummy})
+    except Exception:
+        _reset_seg_session()
+
+
+def _prepare_seg_input(bgr, sz: int, kind: str):
     import numpy as np
     import cv2
 
-    cv2.setNumThreads(max(4, min(8, os.cpu_count() or 4)))
-    h, w = rgb.shape[:2]
-    inp = cv2.resize(rgb, (320, 320), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
-    inp = (inp - np.array([0.485, 0.456, 0.406], np.float32)) / np.array([0.229, 0.224, 0.225], np.float32)
-    inp = np.transpose(inp, (2, 0, 1))[None, ...]
+    if kind == "rmbg14":
+        # Single fused AVX2 C++ pass: BGR->RGB + resize(1024) + (x-127.5)/255 + HWC->NCHW (~3ms vs ~20ms!)
+        return cv2.dnn.blobFromImage(bgr, 1.0 / 255.0, (sz, sz), (127.5, 127.5, 127.5), swapRB=True, crop=False)
+    rgb = cv2.cvtColor(cv2.resize(bgr, (sz, sz), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB).astype(np.float32) * (1.0 / 255.0)
+    rgb = (rgb - np.array([0.485, 0.456, 0.406], np.float32)) / np.array([0.229, 0.224, 0.225], np.float32)
+    return np.ascontiguousarray(np.transpose(rgb, (2, 0, 1))[None, ...])
 
-    method = "u2netp-dnn"
+
+def segment_neural_fast(bgr, allow_download: bool = True):
+    import numpy as np
+
+    st = _get_seg_session(allow_download=allow_download)
+    sess = st.get("sess")
+    if sess is None:
+        return None, "opencv"
+
+    inp = _prepare_seg_input(bgr, int(st["size"]), st["kind"])
+    used_method = st["method"]
     try:
-        net = cv2.dnn.readNetFromONNX(model_path)
-        net.setInput(inp)
-        pred = net.forward()[0, 0]
+        with _SEG_INFER_LOCK:
+            pred = sess.run(None, {st["input_name"]: inp})[0][0, 0]
     except Exception:
-        import onnxruntime as ort
-
-        opts = ort.SessionOptions()
-        opts.intra_op_num_threads = max(4, min(8, os.cpu_count() or 4))
-        opts.log_severity_level = 3
-        sess = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
-        pred = sess.run(None, {sess.get_inputs()[0].name: inp})[0][0, 0]
-        method = "u2netp-ort"
+        # Clear poisoned session (e.g., DirectML TDR after sleep/wake) and attempt one clean CPU fallback
+        _reset_seg_session()
+        st_fb = _get_seg_session(allow_download=allow_download, force_cpu=True)
+        sess_fb = st_fb.get("sess")
+        if sess_fb is None:
+            return None, "opencv"
+        try:
+            inp_fb = _prepare_seg_input(bgr, int(st_fb["size"]), st_fb["kind"])
+            with _SEG_INFER_LOCK:
+                pred = sess_fb.run(None, {st_fb["input_name"]: inp_fb})[0][0, 0]
+            used_method = st_fb["method"]
+        except Exception:
+            _reset_seg_session()
+            return None, "opencv"
 
     pmin, pmax = float(pred.min()), float(pred.max())
-    pred = (pred - pmin) / (pmax - pmin) if (pmax - pmin) > 1e-6 else np.zeros_like(pred)
-    mask = cv2.resize(pred, (w, h), interpolation=cv2.INTER_LINEAR)
-    return mask, method
+    pred = (pred - pmin) * (1.0 / (pmax - pmin)) if (pmax - pmin) > 1e-6 else np.zeros_like(pred)
+    return pred, used_method
 
 
 def segment_opencv_fallback(rgb):
@@ -927,25 +1566,42 @@ def make_sketch_base(work_bgr):
 
     h, w = work_bgr.shape[:2]
     gray = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2GRAY)
-    smooth = cv2.bilateralFilter(gray, 7, 45, 45)
-    inv = 255 - smooth
-    k = max(11, int(round(w * 0.016)) | 1)
-    blur = cv2.GaussianBlur(inv, (k, k), 0)
-    dodge = cv2.divide(smooth, np.maximum(1, 255 - blur), scale=256.0)
+    # Half-res bilateral tone smoothing (~5x faster than full-res 7x7 bilateralFilter, crisp full-res linework!)
+    hw, hh = max(1, w // 2), max(1, h // 2)
+    gray_h = cv2.resize(gray, (hw, hh), interpolation=cv2.INTER_AREA)
+    smooth_h = cv2.bilateralFilter(gray_h, 5, 42, 42)
+    inv_h = 255 - smooth_h
+    k = max(7, int(round(hw * 0.018)) | 1)
+    blur_h = cv2.GaussianBlur(inv_h, (k, k), 0)
+    dodge_h = cv2.divide(smooth_h, np.maximum(1, 255 - blur_h), scale=256.0)
+    dodge = cv2.resize(dodge_h, (w, h), interpolation=cv2.INTER_LINEAR)
 
-    # Multi-scale fine ink linework (DoG + Canny contour)
-    g1 = cv2.GaussianBlur(smooth.astype(np.float32), (0, 0), 0.9)
-    g2 = cv2.GaussianBlur(smooth.astype(np.float32), (0, 0), 2.1)
+    # Crisp full-res DoG + Canny ink linework
+    g1 = cv2.GaussianBlur(gray, (3, 3), 0.9).astype(np.float32)
+    g2 = cv2.GaussianBlur(gray, (7, 7), 2.1).astype(np.float32)
     dog = np.clip((g1 - g2) * 4.2, -40.0, 40.0)
-    dog_ink = np.clip(255.0 - np.maximum(0.0, -dog) * 5.5, 0.0, 255.0).astype(np.uint8)
-    edges = cv2.Canny(smooth, 48, 132)
-    edges_inv = 255 - edges
+    dog_ink = np.clip(255.0 - np.maximum(0.0, -dog) * 5.5, 0.0, 255.0)
+    edges_inv = 255.0 - cv2.Canny(gray, 52, 138).astype(np.float32)
 
-    return (
-        dodge.astype(np.float32) * 0.58
-        + dog_ink.astype(np.float32) * 0.24
-        + edges_inv.astype(np.float32) * 0.18
-    )
+    return dodge.astype(np.float32) * 0.58 + dog_ink * 0.24 + edges_inv * 0.18
+
+
+_PAPER_LUT = None
+
+
+def _get_paper_lut():
+    global _PAPER_LUT
+    if _PAPER_LUT is None:
+        import numpy as np
+
+        t = np.linspace(0.0, 1.0, 256, dtype=np.float32)
+        lut = np.empty((256, 3), dtype=np.uint8)
+        # Warm fine-art paper in BGR order (R=245, G=242, B=235; graphite ink R=24, G=26, B=34)
+        lut[:, 0] = np.clip(np.round(34.0 + t * (235.0 - 34.0)), 0, 255).astype(np.uint8)
+        lut[:, 1] = np.clip(np.round(26.0 + t * (242.0 - 26.0)), 0, 255).astype(np.uint8)
+        lut[:, 2] = np.clip(np.round(24.0 + t * (245.0 - 24.0)), 0, 255).astype(np.uint8)
+        _PAPER_LUT = lut
+    return _PAPER_LUT
 
 
 def make_sketch_bgr(work_bgr, alpha_mask=None, precomputed_base=None):
@@ -955,26 +1611,79 @@ def make_sketch_bgr(work_bgr, alpha_mask=None, precomputed_base=None):
     h, w = work_bgr.shape[:2]
     combined = precomputed_base if precomputed_base is not None else make_sketch_base(work_bgr)
 
-    # Subject-aware sketch emphasis: crisp high-contrast artist ink on foreground subject,
-    # softer airy pencil paper tone on the background!
+    # Subject-aware sketch emphasis via fast uint8 paper LUT (~6x faster than float32 RGB compose!)
     if alpha_mask is not None and alpha_mask.shape[:2] == (h, w):
-        af = alpha_mask.astype(np.float32) / 255.0
-        sil = cv2.Canny((af * 255.0).astype(np.uint8), 80, 180)
-        sil = cv2.dilate(sil, np.ones((2, 2), np.uint8), iterations=1).astype(np.float32) / 255.0
-        fg_t = np.clip(combined / 255.0, 0.0, 1.0)
-        fg_crisp = np.power(fg_t, 1.18)
+        af = alpha_mask.astype(np.float32) * (1.0 / 255.0)
+        sil = cv2.dilate(cv2.Canny(alpha_mask, 80, 180), np.ones((2, 2), np.uint8), iterations=1)
+        fg_t = np.clip(combined * (1.0 / 255.0), 0.0, 1.0)
+        fg_crisp = fg_t * fg_t * 0.22 + fg_t * 0.78  # fast approx of t^1.18 without pow()!
         bg_soft = 0.20 + 0.80 * fg_t
         t = bg_soft * (1.0 - af) + fg_crisp * af
-        t = np.clip(t - sil * 0.45, 0.0, 1.0)
+        if sil.any():
+            t = np.clip(t - (sil > 0).astype(np.float32) * 0.45, 0.0, 1.0)
+        t_u8 = np.clip(t * 255.0 + 0.5, 0, 255).astype(np.uint8)
     else:
-        t = np.clip(combined / 255.0, 0.0, 1.0)
+        t_u8 = np.clip(combined + 0.5, 0, 255).astype(np.uint8)
 
-    paper = np.zeros_like(work_bgr, dtype=np.float32)
-    # Warm fine-art paper in BGR order (R=245, G=242, B=235; graphite ink R=24, G=26, B=34)
-    paper[..., 0] = 34 + t * (235 - 34)
-    paper[..., 1] = 26 + t * (242 - 26)
-    paper[..., 2] = 24 + t * (245 - 24)
-    return np.clip(paper, 0, 255).astype(np.uint8)
+    return _get_paper_lut()[t_u8]
+
+
+def extract_accent_hex_fast(bgr, alpha_mask) -> str:
+    import numpy as np
+    import cv2
+
+    small_b = cv2.resize(bgr, (256, 144), interpolation=cv2.INTER_AREA)
+    small_a = cv2.resize(alpha_mask, (256, 144), interpolation=cv2.INTER_AREA)
+    small_rgb = cv2.cvtColor(small_b, cv2.COLOR_BGR2RGB)
+    return extract_accent_hex(small_rgb, small_a)
+
+
+def quick_subject_score(bgr, alpha_mask, bbox: dict) -> float:
+    """~1.5ms fast subject-confidence score for subject-scan/photo-cutout (skips full 27-feature CV!)."""
+    import numpy as np
+    import cv2
+
+    small = cv2.resize(bgr, (256, 144), interpolation=cv2.INTER_AREA)
+    mask_s = cv2.resize(alpha_mask, (256, 144), interpolation=cv2.INTER_AREA)
+    cov = float((mask_s > 110).mean())
+    if cov <= 0.035 or cov >= 0.86:
+        cov_score = 0.0
+    elif cov < 0.11:
+        cov_score = (cov - 0.035) / 0.075
+    elif cov <= 0.58:
+        cov_score = 1.0
+    else:
+        cov_score = (0.86 - cov) / 0.28
+
+    bin_fg = (mask_s > 128).astype(np.uint8)
+    total_fg = int(bin_fg.sum())
+    if total_fg > 30:
+        num_labels, _, stats, _ = cv2.connectedComponentsWithStats(bin_fg, connectivity=8)
+        largest_cc_ratio = clamp01(int(stats[1:, cv2.CC_STAT_AREA].max()) / float(total_fg)) if num_labels > 1 else 0.0
+    else:
+        largest_cc_ratio = 0.0
+
+    mask_clarity_n = clamp01((float(((mask_s > 190) | (mask_s < 30)).mean()) - 0.62) / 0.30)
+    fg_px = mask_s > 170
+    bg_px = mask_s < 40
+    if int(fg_px.sum()) > 120 and int(bg_px.sum()) > 120:
+        fg_sep = float(np.linalg.norm(small[fg_px].astype(np.float32).mean(axis=0) - small[bg_px].astype(np.float32).mean(axis=0)) / 255.0)
+    else:
+        fg_sep = 0.0
+    fg_sep_n = clamp01((fg_sep - 0.08) / 0.22)
+    border_fg = (float(bin_fg[0, :].mean()) + float(bin_fg[:, 0].mean()) + float(bin_fg[:, -1].mean())) / 3.0
+    edge_clean = clamp01(1.0 - border_fg * 2.2)
+    bw = float(bbox.get("w", 0.5))
+    bh = float(bbox.get("h", 0.5))
+    bcx = float(bbox.get("x", 0.25)) + bw * 0.5
+    compactness_n = clamp01((cov / max(0.01, bw * bh) - 0.22) / 0.45)
+    center_bias = 1.0 - min(1.0, abs(bcx - 0.5) * 1.8)
+    return round(
+        cov_score
+        * (0.30 * largest_cc_ratio + 0.25 * mask_clarity_n + 0.20 * fg_sep_n + 0.15 * edge_clean + 0.10 * compactness_n)
+        * (0.65 + 0.35 * center_bias),
+        4,
+    )
 
 
 def extract_accent_hex(rgb, alpha_mask) -> str:
@@ -1007,13 +1716,15 @@ def compute_bbox(alpha_mask):
     import numpy as np
     import cv2
 
-    h, w = alpha_mask.shape[:2]
-    bin_m = (alpha_mask > 135).astype(np.uint8)
+    # Run on 256x144 mask (~0.4ms vs 15ms at 1600x900) for identical normalized [0..1] bounds
+    sh, sw = 144, 256
+    am = cv2.resize(alpha_mask, (sw, sh), interpolation=cv2.INTER_AREA) if alpha_mask.shape[1] > sw else alpha_mask
+    h, w = am.shape[:2]
+    bin_m = (am > 135).astype(np.uint8)
     total_px = int(bin_m.sum())
-    if total_px < 100:
+    if total_px < 16:
         return {"x": 0.22, "y": 0.12, "w": 0.56, "h": 0.76, "cx": 0.50, "cy": 0.48, "coverage": 0.0}
 
-    # Filter out tiny isolated corner specks when computing the visual bounding box & focal center
     use_m = bin_m
     num_l, labels, stats, _ = cv2.connectedComponentsWithStats(bin_m, connectivity=8)
     if num_l > 2:
@@ -1021,28 +1732,26 @@ def compute_bbox(alpha_mask):
         max_a = int(areas.max())
         kept = np.zeros_like(bin_m)
         for idx in range(1, num_l):
-            if int(stats[idx, cv2.CC_STAT_AREA]) >= max(120, int(max_a * 0.08)):
+            if int(stats[idx, cv2.CC_STAT_AREA]) >= max(10, int(max_a * 0.08)):
                 kept[labels == idx] = 1
-        if int(kept.sum()) >= 100:
+        if int(kept.sum()) >= 16:
             use_m = kept
 
     ys, xs = np.where(use_m > 0)
-    # Use tight 1st/99th percentile bounds so thin stray hairs never inflate the HUD reticle
-    x0 = int(np.percentile(xs, 1.0))
-    x1 = int(np.percentile(xs, 99.0))
-    y0 = int(np.percentile(ys, 1.0))
-    y1 = int(np.percentile(ys, 99.0))
-    # True weighted center-of-mass with subtle upper-body bias for tall portraits (locks onto face/torso!)
+    x0 = float(np.percentile(xs, 1.0))
+    x1 = float(np.percentile(xs, 99.0))
+    y0 = float(np.percentile(ys, 1.0))
+    y1 = float(np.percentile(ys, 99.0))
     cx = float(xs.mean()) / float(w)
     cy = float(ys.mean()) / float(h)
-    bh_norm = max(0.08, (y1 - y0 + 1) / float(h))
+    bh_norm = max(0.08, (y1 - y0 + 1.0) / float(h))
     if bh_norm >= 0.52 and (y1 / float(h)) >= 0.82:
         cy = clamp01(y0 / float(h) + bh_norm * 0.36)
     cov = float(total_px) / float(max(1, w * h))
     return {
         "x": round(x0 / float(w), 4),
         "y": round(y0 / float(h), 4),
-        "w": round(max(0.08, (x1 - x0 + 1) / float(w)), 4),
+        "w": round(max(0.08, (x1 - x0 + 1.0) / float(w)), 4),
         "h": round(bh_norm, 4),
         "cx": round(cx, 4),
         "cy": round(cy, 4),
@@ -1269,6 +1978,123 @@ def extract_cv_metrics(rgb, alpha_mask, bbox: dict, pixel_art_score: float) -> d
     }
 
 
+# Async archival queue used in persistent HTTP worker mode:
+# Returns 5ms BMP32-V4 immediately to Qt while compressing compact WebP + sketch + index off-thread!
+_ARCHIVE_Q: "queue.Queue" = queue.Queue()
+_ARCHIVE_STARTED = False
+_ARCHIVE_LOCK = threading.Lock()
+
+
+def _archive_loop():
+    while True:
+        item = _ARCHIVE_Q.get()
+        if item is None:
+            _ARCHIVE_Q.task_done()
+            break
+        try:
+            (
+                key,
+                work_bgr,
+                alpha,
+                meta_path,
+                cutout_webp_path,
+                sketch_path,
+                need_write_sketch,
+                need_full_metrics,
+                pixel_art_score,
+                target_aspect,
+                title,
+                tags,
+                is_animated,
+                recent,
+                image_path,
+                cache_record,
+            ) = item
+            if need_write_sketch and not os.path.isfile(sketch_path):
+                sketch_bgr = make_sketch_bgr(work_bgr, alpha)
+                save_jpg_fast(sketch_path, sketch_bgr, 88)
+            rec = dict(cache_record)
+            if need_full_metrics:
+                import cv2
+
+                w_rgb = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2RGB)
+                cvm = extract_cv_metrics(w_rgb, alpha, rec["bbox"], pixel_art_score)
+                ranked = score_transitions(
+                    cvm,
+                    title=title,
+                    tags=tags,
+                    is_animated=is_animated,
+                    recent=recent,
+                    source_path=image_path,
+                )
+                rec["cvMetrics"] = cvm
+                rec["subjectScore"] = cvm.get("subject_score", rec.get("subjectScore", 0.75))
+                rec["colorGrid"] = build_color_grid_rgb(w_rgb, 24, 14, target_aspect)
+                rec["recommendedTransition"] = ranked["recommendedTransition"]
+                rec["recommendedReason"] = ranked["recommendedReason"]
+                rec["recommendations"] = ranked["recommendations"]
+            with _get_key_lock(key):
+                if not need_full_metrics and os.path.isfile(meta_path):
+                    try:
+                        with open(meta_path, "r", encoding="utf-8") as f:
+                            existing = json.load(f)
+                        if isinstance(existing.get("cvMetrics"), dict) and len(existing["cvMetrics"]) > 4:
+                            for fk in ("cvMetrics", "subjectScore", "colorGrid", "recommendedTransition", "recommendedReason", "recommendations"):
+                                if fk in existing and existing[fk] is not None:
+                                    rec[fk] = existing[fk]
+                    except Exception:
+                        pass
+                rec["cutoutPath"] = cutout_webp_path
+                rec["sketchPath"] = sketch_path if os.path.isfile(sketch_path) else ""
+                tmp_m = _unique_tmp(meta_path)
+                try:
+                    with open(tmp_m, "w", encoding="utf-8") as f:
+                        json.dump(rec, f, ensure_ascii=True)
+                    os.replace(tmp_m, meta_path)
+                finally:
+                    _cleanup_tmp(tmp_m)
+            prune_cache(key)
+        except Exception:
+            pass
+        finally:
+            _ARCHIVE_Q.task_done()
+
+
+def _ensure_archiver():
+    global _ARCHIVE_STARTED
+    with _ARCHIVE_LOCK:
+        if not _ARCHIVE_STARTED:
+            t = threading.Thread(target=_archive_loop, name="subject-archiver", daemon=True)
+            t.start()
+            _ARCHIVE_STARTED = True
+
+
+def _flush_archiver(timeout: float = 4.0):
+    if not _ARCHIVE_STARTED:
+        return
+    done = threading.Event()
+
+    def _join():
+        try:
+            _ARCHIVE_Q.join()
+        finally:
+            done.set()
+
+    t = threading.Thread(target=_join, daemon=True)
+    t.start()
+    done.wait(timeout=timeout)
+
+
+def _mode_needs_sketch(mode: str) -> bool:
+    m = (mode or "").strip().lower()
+    return m in ("", "auto", "random", "drawing", "sketch", "edge-transition")
+
+
+def _mode_needs_full(mode: str) -> bool:
+    m = (mode or "").strip().lower()
+    return m in ("", "auto", "random") or m.startswith("sand")
+
+
 def cmd_prepare(
     image_path: str,
     allow_download: bool,
@@ -1279,44 +2105,57 @@ def cmd_prepare(
     old_path: str = "",
     target_aspect: float = 16.0 / 9.0,
     grid_only: bool = False,
+    mode: str = "",
+    async_archive: bool = False,
 ) -> dict:
     # ZERO heavy imports before cache lookup!
     if not image_path or not os.path.isfile(image_path):
         return {"ok": False, "error": "Image not found"}
 
     st = os.stat(image_path)
+    src_mtime = int(st.st_mtime)
+    src_size = int(st.st_size)
     aspect_tag = f"{target_aspect:.2f}"
-    key_raw = f"{os.path.abspath(image_path).lower()}|{st.st_size}|{int(st.st_mtime)}|{aspect_tag}|v5"
+    key_raw = f"{os.path.abspath(image_path).lower()}|{src_size}|{src_mtime}|{aspect_tag}|v5"
     key = hashlib.sha1(key_raw.encode("utf-8")).hexdigest()[:16]
 
     cdir = cache_dir()
     meta_path = os.path.join(cdir, key + ".json")
     frame_path = os.path.join(cdir, key + "_frame.jpg")
-    cutout_path = os.path.join(cdir, key + "_cutout.webp")
+    cutout_webp_path = os.path.join(cdir, key + "_cutout.webp")
     sketch_path = os.path.join(cdir, key + "_sketch.jpg")
+    need_sketch_now = _mode_needs_sketch(mode)
+    is_gif_ext = image_path.lower().endswith(".gif")
 
-    if (
-        os.path.isfile(meta_path)
-        and os.path.isfile(frame_path)
-        and os.path.isfile(cutout_path)
-        and os.path.isfile(sketch_path)
-    ):
+    if os.path.isfile(meta_path):
         try:
             with open(meta_path, "r", encoding="utf-8") as f:
                 cached = json.load(f)
-            if cached.get("cvMetrics") and cached.get("colorGrid"):
-                ranked = score_transitions(
-                    cached["cvMetrics"],
-                    title=title,
-                    tags=tags,
-                    is_animated=is_animated,
-                    recent=recent,
-                    source_path=image_path,
-                )
+            c_cut = cutout_webp_path if os.path.isfile(cutout_webp_path) else ""
+            need_full_c = _mode_needs_full(mode)
+            sketch_ok = (not need_sketch_now) or os.path.isfile(sketch_path)
+            frame_ok = (not is_gif_ext) or os.path.isfile(frame_path)
+            metrics_ok = (not need_full_c) or (bool(cached.get("colorGrid")) and isinstance(cached.get("cvMetrics"), dict) and len(cached["cvMetrics"]) > 4)
+            if c_cut and sketch_ok and frame_ok and metrics_ok:
                 out = dict(cached)
-                out.update(ranked)
+                out["cutoutPath"] = c_cut
+                out["sketchPath"] = sketch_path if os.path.isfile(sketch_path) else ""
+                out["framePath"] = frame_path if os.path.isfile(frame_path) else ""
+                out["srcMtime"] = src_mtime
+                out["srcSize"] = src_size
+                if isinstance(cached.get("cvMetrics"), dict) and len(cached["cvMetrics"]) > 4:
+                    ranked = score_transitions(
+                        cached["cvMetrics"],
+                        title=title,
+                        tags=tags,
+                        is_animated=is_animated,
+                        recent=recent,
+                        source_path=image_path,
+                    )
+                    out.update(ranked)
                 out["ok"] = True
                 out["cached"] = True
+                out["desktopLayout"] = get_desktop_layout()
                 if old_path and os.path.isfile(old_path):
                     old_grid = build_color_grid_from_path(old_path, target_aspect)
                     if old_grid:
@@ -1325,7 +2164,7 @@ def cmd_prepare(
         except Exception:
             pass
 
-    # Ultra-fast grid-only path for Sand transitions (~25ms, skips neural segmentation!)
+    # Ultra-fast grid-only path for Sand transitions (~15ms, skips neural segmentation!)
     if grid_only:
         import cv2
 
@@ -1337,9 +2176,12 @@ def cmd_prepare(
             "cached": False,
             "gridOnly": True,
             "sourcePath": os.path.abspath(image_path),
+            "srcMtime": src_mtime,
+            "srcSize": src_size,
             "width": orig_w,
             "height": orig_h,
             "colorGrid": cgrid,
+            "desktopLayout": get_desktop_layout(),
         }
         if old_path and os.path.isfile(old_path):
             old_grid = build_color_grid_from_path(old_path, target_aspect)
@@ -1347,90 +2189,101 @@ def cmd_prepare(
                 out["oldColorGrid"] = old_grid
         return out
 
-    # Cache miss: now import OpenCV + NumPy (no PIL needed on fast path!)
+    # Cache miss: load image + run GPU-accelerated RMBG-1.4 FP16 (or CPU fallback)
     import numpy as np
     import cv2
 
     orig_bgr, orig_w, orig_h, is_gif = load_source_bgr(image_path)
-    orig_rgb = cv2.cvtColor(orig_bgr, cv2.COLOR_BGR2RGB)
-    pixel_art_score = detect_pixel_art(orig_rgb, is_gif)
+    # detect_pixel_art is channel-order invariant (runs on 256x256 crop -> skips full-res BGR->RGB!)
+    pixel_art_score = detect_pixel_art(orig_bgr, is_gif)
 
     work_bgr = prepare_working_bgr(orig_bgr, is_gif, pixel_art_score)
-    work_rgb = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2RGB)
     fh, fw = work_bgr.shape[:2]
+    need_frame_file = is_gif or max(orig_w, orig_h) < 720
+    m_low = (mode or "").strip().lower()
+    need_full_metrics_now = (not async_archive) or _mode_needs_full(mode)
 
-    # Prefer RMBG-1.4 (1024x1024 studio segmentation for anime & photo), fallback to u2netp -> GrabCut
-    rmbg_path = os.path.join(models_dir(), "rmbg14_q8.onnx")
-    if not (os.path.isfile(rmbg_path) and os.path.getsize(rmbg_path) > 20_000_000):
-        rmbg_path = ensure_rmbg14() if allow_download else ""
-
-    u2_path = os.path.join(models_dir(), "u2netp.onnx")
-    if not rmbg_path and not (os.path.isfile(u2_path) and os.path.getsize(u2_path) > 1_000_000):
-        u2_path = ensure_u2netp() if allow_download else ""
-
-    method = "opencv"
-    raw_alpha_f = None
-    # Overlap sketch linework + colorGrid + frame JPEG encode IN PARALLEL with RMBG-1.4 inference!
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as bg_ex:
-        fut_sketch = bg_ex.submit(make_sketch_base, work_bgr)
-        fut_grid = bg_ex.submit(build_color_grid_rgb, work_rgb, 24, 14, target_aspect)
-        fut_frame = bg_ex.submit(save_jpg_fast, frame_path, work_bgr, 90)
-        if rmbg_path:
-            try:
-                raw_alpha_f, method = segment_rmbg14_fast(work_rgb, rmbg_path)
-            except Exception:
-                raw_alpha_f = None
-        if raw_alpha_f is None and u2_path:
-            try:
-                raw_alpha_f, method = segment_u2netp_fast(work_rgb, u2_path)
-            except Exception:
-                raw_alpha_f = None
-        sketch_base = fut_sketch.result()
-        color_grid = fut_grid.result()
-        fut_frame.result()
+    # Overlap sketch/frame ONLY when required now with GPU inference (zero wasted CPU thread overhead!)
+    sketch_base = None
+    color_grid = None
+    if need_sketch_now or need_frame_file:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as bg_ex:
+            fut_sketch = bg_ex.submit(make_sketch_base, work_bgr) if need_sketch_now else None
+            fut_frame = bg_ex.submit(save_jpg_fast, frame_path, work_bgr, 90) if need_frame_file else None
+            raw_alpha_f, method = segment_neural_fast(work_bgr, allow_download=allow_download)
+            if fut_sketch is not None:
+                sketch_base = fut_sketch.result()
+            if fut_frame is not None:
+                fut_frame.result()
+    else:
+        raw_alpha_f, method = segment_neural_fast(work_bgr, allow_download=allow_download)
 
     if raw_alpha_f is not None:
-        clean_bgr, alpha = refine_alpha_and_decontaminate(work_bgr, raw_alpha_f)
+        bgra, alpha = refine_alpha_and_decontaminate(work_bgr, raw_alpha_f)
     else:
-        alpha = segment_opencv_fallback(work_rgb)
-        clean_bgr = work_bgr
+        work_rgb_fb = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2RGB)
+        alpha = segment_opencv_fallback(work_rgb_fb)
+        bgra = np.empty((fh, fw, 4), dtype=np.uint8)
+        bgra[..., :3] = work_bgr
+        bgra[..., 3] = alpha
+        bgra[alpha == 0, :3] = 0
 
-    bgra = np.dstack([clean_bgr, alpha])
-    sketch_bgr = make_sketch_bgr(work_bgr, alpha, precomputed_base=sketch_base)
+    # Write permanent compact RGBA WebP (method=0, ~68-150ms, 100% native Qt 6 alpha) in parallel with bbox/accent!
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+        fut_bbox = ex.submit(compute_bbox, alpha)
+        fut_accent = ex.submit(extract_accent_hex_fast, work_bgr, alpha)
+        fut_cut = ex.submit(save_webp_alpha_fast, cutout_webp_path, bgra, 88, True)
+        active_cutout_path = cutout_webp_path
 
-    # Encode 1600px cutout as compact 14x-smaller RGBA WebP (exact lossless alpha!) + sketch JPEG in parallel
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-        f2 = ex.submit(save_webp_alpha_fast, cutout_path, bgra, 92)
-        f3 = ex.submit(save_jpg_fast, sketch_path, sketch_bgr, 88)
-        f2.result()
-        f3.result()
+        fut_sk_save = None
+        if need_sketch_now or not async_archive:
+            sketch_bgr = make_sketch_bgr(work_bgr, alpha, precomputed_base=sketch_base)
+            fut_sk_save = ex.submit(save_jpg_fast, sketch_path, sketch_bgr, 88)
 
-    bbox = compute_bbox(alpha)
-    accent = extract_accent_hex(work_rgb, alpha)
-    cv_metrics = extract_cv_metrics(work_rgb, alpha, bbox, pixel_art_score)
-    ranked = score_transitions(
-        cv_metrics,
-        title=title,
-        tags=tags,
-        is_animated=is_animated,
-        recent=recent,
-        source_path=image_path,
-    )
+        bbox = fut_bbox.result()
+        accent = fut_accent.result()
+        if need_full_metrics_now:
+            work_rgb = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2RGB)
+            color_grid = build_color_grid_rgb(work_rgb, 24, 14, target_aspect)
+            cv_metrics = extract_cv_metrics(work_rgb, alpha, bbox, pixel_art_score)
+            ranked = score_transitions(
+                cv_metrics,
+                title=title,
+                tags=tags,
+                is_animated=is_animated,
+                recent=recent,
+                source_path=image_path,
+            )
+            sub_score = cv_metrics.get("subject_score", 0.0)
+        else:
+            sub_score = quick_subject_score(work_bgr, alpha, bbox)
+            cv_metrics = {"subject_score": sub_score}
+            ranked = {
+                "recommendedTransition": m_low or "subject-scan",
+                "recommendedReason": "Focused hero subject",
+                "recommendations": [{"mode": m_low or "subject-scan", "score": sub_score, "reason": "Focused hero subject"}],
+            }
+
+        fut_cut.result()
+        if fut_sk_save is not None:
+            fut_sk_save.result()
 
     cache_record = {
         "ok": True,
         "cached": False,
         "method": method,
         "sourcePath": os.path.abspath(image_path),
-        "framePath": frame_path,
-        "cutoutPath": cutout_path,
-        "sketchPath": sketch_path,
+        "srcMtime": src_mtime,
+        "srcSize": src_size,
+        "framePath": frame_path if need_frame_file else "",
+        "cutoutPath": active_cutout_path,
+        "sketchPath": sketch_path if os.path.isfile(sketch_path) else "",
         "width": orig_w,
         "height": orig_h,
         "frameWidth": int(fw),
         "frameHeight": int(fh),
         "bbox": bbox,
-        "subjectScore": cv_metrics.get("subject_score", 0.0),
+        "subjectScore": sub_score,
         "accent": accent,
         "colorGrid": color_grid,
         "cvMetrics": cv_metrics,
@@ -1438,14 +2291,62 @@ def cmd_prepare(
         "recommendedReason": ranked["recommendedReason"],
         "recommendations": ranked["recommendations"],
     }
-    try:
-        with open(meta_path, "w", encoding="utf-8") as f:
-            json.dump(cache_record, f)
-    except Exception:
-        pass
-    prune_cache(key)
+
+    def _write_meta_locked():
+        with _get_key_lock(key):
+            rec_to_write = dict(cache_record)
+            if not need_full_metrics_now and os.path.isfile(meta_path):
+                try:
+                    with open(meta_path, "r", encoding="utf-8") as f:
+                        existing = json.load(f)
+                    if isinstance(existing.get("cvMetrics"), dict) and len(existing["cvMetrics"]) > 4:
+                        for fk in ("cvMetrics", "subjectScore", "colorGrid", "recommendedTransition", "recommendedReason", "recommendations"):
+                            if fk in existing and existing[fk] is not None:
+                                rec_to_write[fk] = existing[fk]
+                except Exception:
+                    pass
+            rec_to_write["sketchPath"] = sketch_path if os.path.isfile(sketch_path) else ""
+            tmp_m = _unique_tmp(meta_path)
+            try:
+                with open(tmp_m, "w", encoding="utf-8") as f:
+                    json.dump(rec_to_write, f, ensure_ascii=True)
+                os.replace(tmp_m, meta_path)
+            except Exception:
+                pass
+            finally:
+                _cleanup_tmp(tmp_m)
+
+    if async_archive:
+        # Write immediate meta pointing to permanent WebP, then generate off-critical-path
+        # sketch + full CV metrics + cache index + prune completely off-thread!
+        _write_meta_locked()
+        _ensure_archiver()
+        _ARCHIVE_Q.put(
+            (
+                key,
+                work_bgr,
+                alpha,
+                meta_path,
+                cutout_webp_path,
+                sketch_path,
+                not need_sketch_now,
+                not need_full_metrics_now,
+                pixel_art_score,
+                target_aspect,
+                title,
+                tags,
+                is_animated,
+                recent,
+                image_path,
+                cache_record,
+            )
+        )
+    else:
+        _write_meta_locked()
+        prune_cache(key)
 
     result = dict(cache_record)
+    result["desktopLayout"] = get_desktop_layout()
     if old_path and os.path.isfile(old_path):
         old_grid = build_color_grid_from_path(old_path, target_aspect)
         if old_grid:
@@ -1460,14 +2361,12 @@ def _try_printwindow_wpe():
         import ctypes.wintypes as wintypes
         from PIL import Image
 
-        user32 = ctypes.windll.user32
-        gdi32 = ctypes.windll.gdi32
+        user32, gdi32, _, _, WNDENUMPROC = _get_win32()
         try:
             user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
         except Exception:
             pass
         found = []
-        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
         def check_child(hwnd, _lp):
             if not user32.IsWindowVisible(hwnd):
@@ -1502,45 +2401,63 @@ def _try_printwindow_wpe():
         _, hwnd, w, h = found[0]
 
         hwnd_dc = user32.GetDC(hwnd)
-        mem_dc = gdi32.CreateCompatibleDC(hwnd_dc)
-        bmp = gdi32.CreateCompatibleBitmap(hwnd_dc, w, h)
-        old_bmp = gdi32.SelectObject(mem_dc, bmp)
-        ok = user32.PrintWindow(hwnd, mem_dc, 2)  # PW_RENDERFULLCONTENT
-        if not ok:
-            ok = user32.PrintWindow(hwnd, mem_dc, 0)
+        if not hwnd_dc:
+            return None
+        mem_dc = None
+        bmp = None
+        old_bmp = None
+        ok = 0
+        lines = 0
+        buf = None
+        try:
+            mem_dc = gdi32.CreateCompatibleDC(hwnd_dc)
+            if not mem_dc:
+                return None
+            bmp = gdi32.CreateCompatibleBitmap(hwnd_dc, w, h)
+            if not bmp:
+                return None
+            old_bmp = gdi32.SelectObject(mem_dc, bmp)
+            ok = user32.PrintWindow(hwnd, mem_dc, 2)  # PW_RENDERFULLCONTENT
+            if not ok:
+                ok = user32.PrintWindow(hwnd, mem_dc, 0)
+            if not ok:
+                return None
 
-        class BITMAPINFOHEADER(ctypes.Structure):
-            _fields_ = [
-                ("biSize", wintypes.DWORD),
-                ("biWidth", wintypes.LONG),
-                ("biHeight", wintypes.LONG),
-                ("biPlanes", wintypes.WORD),
-                ("biBitCount", wintypes.WORD),
-                ("biCompression", wintypes.DWORD),
-                ("biSizeImage", wintypes.DWORD),
-                ("biXPelsPerMeter", wintypes.LONG),
-                ("biYPelsPerMeter", wintypes.LONG),
-                ("biClrUsed", wintypes.DWORD),
-                ("biClrImportant", wintypes.DWORD),
-            ]
+            class BITMAPINFOHEADER(ctypes.Structure):
+                _fields_ = [
+                    ("biSize", wintypes.DWORD),
+                    ("biWidth", wintypes.LONG),
+                    ("biHeight", wintypes.LONG),
+                    ("biPlanes", wintypes.WORD),
+                    ("biBitCount", wintypes.WORD),
+                    ("biCompression", wintypes.DWORD),
+                    ("biSizeImage", wintypes.DWORD),
+                    ("biXPelsPerMeter", wintypes.LONG),
+                    ("biYPelsPerMeter", wintypes.LONG),
+                    ("biClrUsed", wintypes.DWORD),
+                    ("biClrImportant", wintypes.DWORD),
+                ]
 
-        bmi = BITMAPINFOHEADER()
-        bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        bmi.biWidth = w
-        bmi.biHeight = -h
-        bmi.biPlanes = 1
-        bmi.biBitCount = 32
-        bmi.biCompression = 0
+            bmi = BITMAPINFOHEADER()
+            bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            bmi.biWidth = w
+            bmi.biHeight = -h
+            bmi.biPlanes = 1
+            bmi.biBitCount = 32
+            bmi.biCompression = 0
 
-        buf = (ctypes.c_ubyte * (w * h * 4))()
-        lines = gdi32.GetDIBits(mem_dc, bmp, 0, h, buf, ctypes.byref(bmi), 0)
+            buf = (ctypes.c_ubyte * (w * h * 4))()
+            lines = gdi32.GetDIBits(mem_dc, bmp, 0, h, buf, ctypes.byref(bmi), 0)
+        finally:
+            if mem_dc and old_bmp:
+                gdi32.SelectObject(mem_dc, old_bmp)
+            if bmp:
+                gdi32.DeleteObject(bmp)
+            if mem_dc:
+                gdi32.DeleteDC(mem_dc)
+            user32.ReleaseDC(hwnd, hwnd_dc)
 
-        gdi32.SelectObject(mem_dc, old_bmp)
-        gdi32.DeleteObject(bmp)
-        gdi32.DeleteDC(mem_dc)
-        user32.ReleaseDC(hwnd, hwnd_dc)
-
-        if not ok or lines == 0:
+        if not ok or lines == 0 or buf is None:
             return None
         im = Image.frombuffer("RGBA", (w, h), bytes(buf), "raw", "BGRA", 0, 1).convert("RGB")
         # Quick non-black check on tiny thumbnail
@@ -1557,7 +2474,7 @@ def _try_windows_static_wallpaper():
     """Read Windows' actual static wallpaper file (Registry or TranscodedWallpaper) — ZERO top bar, ZERO open apps!"""
     try:
         import winreg
-        from PIL import Image
+        from PIL import Image, ImageOps
 
         candidates = []
         try:
@@ -1575,7 +2492,7 @@ def _try_windows_static_wallpaper():
         for p in candidates:
             try:
                 with Image.open(p) as im:
-                    return im.convert("RGB")
+                    return ImageOps.exif_transpose(im).convert("RGB")
             except Exception:
                 continue
     except Exception:
@@ -1583,40 +2500,138 @@ def _try_windows_static_wallpaper():
     return None
 
 
+def _parse_hex_rgb(hex_str: str):
+    s = str(hex_str or "").strip().lstrip("#")
+    if len(s) == 6:
+        try:
+            return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+        except Exception:
+            pass
+    return (0, 0, 0)
+
+
+def _build_color_grid_pil(
+    img,
+    cols: int = 24,
+    rows: int = 14,
+    target_aspect: float = 16.0 / 9.0,
+    fit_mode: str = "fill",
+    bg_color: str = "#000000",
+) -> dict:
+    from PIL import Image
+
+    rgb_im = img.convert("RGB")
+    w, h = rgb_im.size
+    eff_mode = (fit_mode or "fill").strip().lower()
+    cur_aspect = w / float(max(1, h))
+
+    if eff_mode == "stretch":
+        framed = rgb_im
+    elif eff_mode == "fit":
+        ch = 140
+        cw = max(24, int(round(ch * target_aspect)))
+        scale = min(cw / float(max(1, w)), ch / float(max(1, h)))
+        nw = max(1, int(round(w * scale)))
+        nh = max(1, int(round(h * scale)))
+        canvas = Image.new("RGB", (cw, ch), _parse_hex_rgb(bg_color))
+        resized = rgb_im.resize((nw, nh), Image.Resampling.BOX)
+        canvas.paste(resized, ((cw - nw) // 2, (ch - nh) // 2))
+        framed = canvas
+    elif cur_aspect > target_aspect * 1.02:
+        nw = max(1, int(round(h * target_aspect)))
+        x0 = (w - nw) // 2
+        framed = rgb_im.crop((x0, 0, x0 + nw, h))
+    elif cur_aspect < target_aspect * 0.98:
+        nh = max(1, int(round(w / target_aspect)))
+        y0 = int(round((h - nh) / 3.0)) if eff_mode in ("fill", "span") else ((h - nh) // 2)
+        y0 = max(0, min(h - nh, y0))
+        framed = rgb_im.crop((0, y0, w, y0 + nh))
+    else:
+        framed = rgb_im
+
+    small = framed.resize((cols, rows), Image.Resampling.BOX)
+    raw = small.tobytes()
+    colors = [f"#{raw[i]:02X}{raw[i + 1]:02X}{raw[i + 2]:02X}" for i in range(0, len(raw), 3)]
+    return {"cols": cols, "rows": rows, "colors": colors}
+
+
 def cmd_capture(out_path: str, bbox_str: str = "") -> dict:
     from PIL import Image, ImageGrab
 
     try:
         os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+        bbox = None
+        if bbox_str:
+            parts = [int(round(float(x))) for x in bbox_str.split(",") if x.strip()]
+            if len(parts) == 4 and parts[2] > 0 and parts[3] > 0:
+                bbox = (parts[0], parts[1], parts[0] + parts[2], parts[1] + parts[3])
+
         # 1) Prefer direct WPELiveWallpaper capture when WE is active (zero YASB bar, zero open apps!)
         # 2) Otherwise read Windows' real static wallpaper directly from Registry / TranscodedWallpaper!
         #    Only fall back to ImageGrab if neither exists (eliminates YASB top bar & open-window ghosts!).
+        source_kind = ""
         img = _try_printwindow_wpe()
-        if img is None:
+        if img is not None:
+            source_kind = "wpe"
+        else:
             img = _try_windows_static_wallpaper()
+            if img is not None:
+                source_kind = "static"
         if img is None:
-            bbox = None
-            if bbox_str:
-                parts = [int(round(float(x))) for x in bbox_str.split(",") if x.strip()]
-                if len(parts) == 4 and parts[2] > 0 and parts[3] > 0:
-                    bbox = (parts[0], parts[1], parts[0] + parts[2], parts[1] + parts[3])
+            source_kind = "screen"
             if bbox is not None:
                 img = ImageGrab.grab(bbox=bbox, all_screens=True)
             else:
                 img = ImageGrab.grab()
-        tmp_path = out_path + ".tmp"
-        img.save(tmp_path, format="JPEG", quality=88)
-        os.replace(tmp_path, out_path)
-        # Sample 24x14 true pixel RGB grid directly in memory (+1ms, zero cv2/numpy import, zero deprecation warnings!)
-        small = img.convert("RGB").resize((24, 14), Image.Resampling.BOX)
-        raw = small.tobytes()
-        colors = [f"#{raw[i]:02X}{raw[i + 1]:02X}{raw[i + 2]:02X}" for i in range(0, len(raw), 3)]
+
+        tmp_path = _unique_tmp(out_path)
+        try:
+            img.save(tmp_path, format="JPEG", quality=88)
+            os.replace(tmp_path, out_path)
+        finally:
+            _cleanup_tmp(tmp_path)
+
+        desktop_layout = get_desktop_layout()
+        if source_kind == "static":
+            fit_mode = str(desktop_layout.get("fitMode") or "fill")
+            bg_color = str(desktop_layout.get("bgColor") or "#000000")
+            target_aspect = 16.0 / 9.0
+            if bbox is not None:
+                bw = max(1, bbox[2] - bbox[0])
+                bh = max(1, bbox[3] - bbox[1])
+                target_aspect = bw / float(bh)
+            elif fit_mode == "span" and isinstance(desktop_layout.get("virtualRect"), dict):
+                vr = desktop_layout["virtualRect"]
+                if vr.get("w", 0) > 0 and vr.get("h", 0) > 0:
+                    target_aspect = vr["w"] / float(vr["h"])
+            elif desktop_layout.get("monitors"):
+                mons = desktop_layout["monitors"]
+                prim = next((m for m in mons if m.get("x") == 0 and m.get("y") == 0), mons[0])
+                if prim.get("w", 0) > 0 and prim.get("h", 0) > 0:
+                    target_aspect = prim["w"] / float(prim["h"])
+            color_grid = _build_color_grid_pil(
+                img,
+                cols=24,
+                rows=14,
+                target_aspect=target_aspect,
+                fit_mode=fit_mode,
+                bg_color=bg_color,
+            )
+        else:
+            # Sample 24x14 true pixel RGB grid directly in memory (+1ms, zero cv2/numpy import, zero deprecation warnings!)
+            small = img.convert("RGB").resize((24, 14), Image.Resampling.BOX)
+            raw = small.tobytes()
+            colors = [f"#{raw[i]:02X}{raw[i + 1]:02X}{raw[i + 2]:02X}" for i in range(0, len(raw), 3)]
+            color_grid = {"cols": 24, "rows": 14, "colors": colors}
+
         return {
             "ok": True,
             "path": os.path.abspath(out_path),
             "width": img.width,
             "height": img.height,
-            "colorGrid": {"cols": 24, "rows": 14, "colors": colors},
+            "isStatic": source_kind == "static",
+            "desktopLayout": desktop_layout,
+            "colorGrid": color_grid,
         }
     except Exception as ex:
         return {"ok": False, "error": str(ex)}
@@ -1631,9 +2646,413 @@ def cmd_grid(image_path: str, target_aspect: float = 16.0 / 9.0) -> dict:
     return {"ok": True, "colorGrid": grid}
 
 
+# ── Persistent Warm GPU HTTP Worker (zero Python/ORT/GPU startup latency!) ──
+
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        _, _, k32, _, _ = _get_win32()
+        h = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        try:
+            code = wintypes.DWORD(0)
+            ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
+            return bool(ok and code.value == 259)  # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return False
+
+
+def _probe_worker(port: int, token: str, timeout: float = 1.5):
+    try:
+        url = f"http://127.0.0.1:{int(port)}/health?t={urllib.parse.quote(str(token))}"
+        with _LOCAL_OPENER.open(url, timeout=timeout) as r:
+            if r.status == 200:
+                return json.loads(r.read().decode("utf-8"))
+    except Exception:
+        pass
+    return None
+
+
+def cmd_worker_start(idle_sec: int = 90) -> dict:
+    st_path = worker_state_path()
+    # 1) Reuse already-running warm worker in ~2ms (check PID first to skip 1s loopback dead-port retry!)
+    if os.path.isfile(st_path):
+        try:
+            with open(st_path, "r", encoding="utf-8") as f:
+                st = json.load(f)
+            pid = int(st.get("pid") or 0)
+            port = int(st.get("port") or 0)
+            tok = str(st.get("token") or "")
+            if port > 0 and tok and _pid_alive(pid):
+                h = _probe_worker(port, tok, timeout=1.5)
+                if h and h.get("ok"):
+                    return {
+                        "ok": True,
+                        "reused": True,
+                        "port": port,
+                        "token": tok,
+                        "pid": pid,
+                        "ready": bool(h.get("ready")),
+                        "provider": h.get("provider", ""),
+                    }
+        except Exception:
+            pass
+
+    # 2) Spawn detached hidden pythonw worker (zero console flash)
+    tok = secrets.token_hex(12)
+    py_exe = sys.executable
+    pyw = os.path.join(os.path.dirname(py_exe), "pythonw.exe")
+    launcher = pyw if os.path.isfile(pyw) else py_exe
+    cmd = [launcher, "-B", os.path.abspath(__file__), "--serve", "--token", tok, "--idle", str(max(60, int(idle_sec)))]
+    flags = 0x08000000 | 0x00000008  # CREATE_NO_WINDOW | DETACHED_PROCESS
+    try:
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+            close_fds=True,
+        )
+    except Exception as ex:
+        return {"ok": False, "error": f"Failed to spawn worker: {ex}"}
+
+    # 3) Wait up to 4.5s for HTTP listener to bind (binds BEFORE GPU warmup finishes -> ~150ms!)
+    deadline = time.monotonic() + 4.5
+    while time.monotonic() < deadline:
+        time.sleep(0.03)
+        if not os.path.isfile(st_path):
+            continue
+        try:
+            with open(st_path, "r", encoding="utf-8") as f:
+                st = json.load(f)
+            tok2 = str(st.get("token") or "")
+            port = int(st.get("port") or 0)
+            pid2 = int(st.get("pid") or 0)
+            if port <= 0 or not tok2:
+                continue
+            if tok2 == tok:
+                h = _probe_worker(port, tok2, timeout=0.35)
+                if h and h.get("ok"):
+                    return {
+                        "ok": True,
+                        "reused": False,
+                        "port": port,
+                        "token": tok2,
+                        "pid": pid2,
+                        "ready": bool(h.get("ready")),
+                        "provider": h.get("provider", ""),
+                    }
+            elif _pid_alive(pid2):
+                h = _probe_worker(port, tok2, timeout=0.35)
+                if h and h.get("ok"):
+                    return {
+                        "ok": True,
+                        "reused": True,
+                        "port": port,
+                        "token": tok2,
+                        "pid": pid2,
+                        "ready": bool(h.get("ready")),
+                        "provider": h.get("provider", ""),
+                    }
+        except Exception:
+            continue
+    return {"ok": False, "error": "Worker startup timeout"}
+
+
+def cmd_worker_stop() -> dict:
+    st_path = worker_state_path()
+    if os.path.isfile(st_path):
+        try:
+            with open(st_path, "r", encoding="utf-8") as f:
+                st = json.load(f)
+            port = int(st.get("port") or 0)
+            tok = str(st.get("token") or "")
+            if port > 0 and tok:
+                url = f"http://127.0.0.1:{port}/shutdown?t={urllib.parse.quote(tok)}"
+                try:
+                    _LOCAL_OPENER.open(url, timeout=1.5).read()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    return {"ok": True}
+
+
+def cmd_serve(token: str, idle_sec: int = 90) -> None:
+    # Enforce strict single-instance GPU worker via Win32 named mutex (prevents duplicate VRAM use!)
+    _mutex_handle = None
+    _k32 = None
+    try:
+        import ctypes
+
+        _, _, _k32, _, _ = _get_win32()
+        _mutex_handle = _k32.CreateMutexW(None, True, "Local\\YASB_Matter_SubjectWorker_v1")
+        if not _mutex_handle or ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            if _mutex_handle:
+                _k32.CloseHandle(_mutex_handle)
+            return
+    except Exception:
+        pass
+
+    tok = token or secrets.token_hex(12)
+    idle_limit = max(45, int(idle_sec))
+    last_activity = [time.monotonic()]
+    active_reqs = [0]
+    act_lock = threading.Lock()
+    inflight_lock = threading.Lock()
+    inflight = {}  # (abs_lower, grid_only, need_sketch) -> Future
+    warm_ready = [False]
+    stop_event = threading.Event()
+    st_path = worker_state_path()
+    my_pid = os.getpid()
+
+    def touch():
+        with act_lock:
+            last_activity[0] = time.monotonic()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send_json(self, code: int, obj: dict):
+            raw = json.dumps(obj, ensure_ascii=True).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _auth_ok(self, qs: dict) -> bool:
+            t_list = qs.get("t") or []
+            return bool(t_list) and secrets.compare_digest(t_list[0], tok)
+
+        def do_GET(self):
+            parsed = urllib.parse.urlsplit(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if not self._auth_ok(qs):
+                self._send_json(403, {"ok": False, "error": "forbidden"})
+                return
+            if parsed.path == "/health":
+                touch()
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "pid": my_pid,
+                        "ready": warm_ready[0],
+                        "provider": _SEG_STATE.get("provider", ""),
+                        "method": _SEG_STATE.get("method", ""),
+                        "idle": round(time.monotonic() - last_activity[0], 1),
+                    },
+                )
+                return
+            if parsed.path == "/shutdown":
+                self._send_json(200, {"ok": True})
+                stop_event.set()
+                threading.Thread(target=httpd.shutdown, daemon=True).start()
+                return
+            self._send_json(404, {"ok": False, "error": "not found"})
+
+        def do_POST(self):
+            parsed = urllib.parse.urlsplit(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if not self._auth_ok(qs):
+                self._send_json(403, {"ok": False, "error": "forbidden"})
+                return
+            touch()
+            with act_lock:
+                active_reqs[0] += 1
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+
+                if parsed.path == "/prepare":
+                    img_path = str(body.get("path") or "")
+                    grid_only = bool(body.get("gridOnly"))
+                    mode = str(body.get("mode") or "")
+                    title = str(body.get("title") or "")
+                    tags = str(body.get("tags") or "")
+                    is_anim = bool(body.get("animated"))
+                    recent = body.get("recent") if isinstance(body.get("recent"), list) else []
+                    old_path = str(body.get("oldPath") or "")
+                    aspect = max(0.5, min(4.0, float(body.get("aspect") or (16.0 / 9.0))))
+                    allow_dl = bool(body.get("allowDownload", True))
+                    need_sk = _mode_needs_sketch(mode)
+                    need_full = _mode_needs_full(mode)
+
+                    # Deduplicate concurrent identical image prep (e.g. click joins in-flight hover prewarm!)
+                    dedup_key = (os.path.abspath(img_path).lower(), grid_only, need_sk, need_full) if img_path else None
+                    entry = None
+                    is_owner = False
+                    owner_old_norm = os.path.abspath(old_path).lower() if old_path else ""
+                    if dedup_key is not None:
+                        with inflight_lock:
+                            entry = inflight.get(dedup_key)
+                            if entry is None:
+                                fut = concurrent.futures.Future()
+                                entry = (fut, owner_old_norm, aspect)
+                                inflight[dedup_key] = entry
+                                is_owner = True
+
+                    if is_owner:
+                        fut = entry[0]
+                        try:
+                            res = cmd_prepare(
+                                img_path,
+                                allow_download=allow_dl,
+                                is_animated=is_anim,
+                                title=title,
+                                tags=tags,
+                                recent=recent,
+                                old_path=old_path,
+                                target_aspect=aspect,
+                                grid_only=grid_only,
+                                mode=mode,
+                                async_archive=True,
+                            )
+                            fut.set_result(res)
+                        except Exception as ex:
+                            fut.set_exception(ex)
+                        finally:
+                            with inflight_lock:
+                                inflight.pop(dedup_key, None)
+                        out = fut.result()
+                    elif entry is not None:
+                        fut, owner_old, owner_aspect = entry
+                        base = dict(fut.result())
+                        # Re-rank ONLY when full cvMetrics are present (>4 keys)
+                        if base.get("ok") and isinstance(base.get("cvMetrics"), dict) and len(base["cvMetrics"]) > 4:
+                            ranked = score_transitions(
+                                base["cvMetrics"],
+                                title=title,
+                                tags=tags,
+                                is_animated=is_anim,
+                                recent=recent,
+                                source_path=img_path,
+                            )
+                            base.update(ranked)
+                        if base.get("ok") and (need_full or grid_only) and not base.get("colorGrid"):
+                            cg = build_color_grid_from_path(img_path, aspect)
+                            if cg:
+                                base["colorGrid"] = cg
+                        if old_path and os.path.isfile(old_path):
+                            if owner_old_norm != owner_old or abs(aspect - owner_aspect) > 0.01 or not base.get("oldColorGrid"):
+                                og = build_color_grid_from_path(old_path, aspect)
+                                if og:
+                                    base["oldColorGrid"] = og
+                                else:
+                                    base.pop("oldColorGrid", None)
+                        else:
+                            base.pop("oldColorGrid", None)
+                        base["desktopLayout"] = get_desktop_layout()
+                        out = base
+                    else:
+                        out = {"ok": False, "error": "Missing path"}
+                    self._send_json(200, out)
+                    return
+
+                if parsed.path == "/capture":
+                    out_path = str(body.get("outPath") or "")
+                    bbox_str = str(body.get("bbox") or "")
+                    out = cmd_capture(out_path, bbox_str=bbox_str)
+                    if isinstance(out, dict) and "desktopLayout" not in out:
+                        out["desktopLayout"] = get_desktop_layout()
+                    self._send_json(200, out)
+                    return
+
+                self._send_json(404, {"ok": False, "error": "not found"})
+            except Exception as ex:
+                self._send_json(500, {"ok": False, "error": str(ex)})
+            finally:
+                touch()
+                with act_lock:
+                    active_reqs[0] = max(0, active_reqs[0] - 1)
+
+    class _Server(http.server.ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    httpd = _Server(("127.0.0.1", 0), Handler)
+    port = int(httpd.server_address[1])
+
+    # Publish worker state atomically BEFORE GPU warmup so client connects in <150ms!
+    tmp = _unique_tmp(st_path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"pid": my_pid, "port": port, "token": tok, "startedAt": time.time()}, f)
+        os.replace(tmp, st_path)
+    except Exception:
+        pass
+    finally:
+        _cleanup_tmp(tmp)
+
+    # Background GPU session load + 1 warmup pass + initial cache index cleanup
+    def _bg_warm():
+        try:
+            rebuild_cache_index()
+            warmup_seg_session()
+        finally:
+            warm_ready[0] = True
+
+    threading.Thread(target=_bg_warm, name="subject-gpu-warm", daemon=True).start()
+
+    # Idle watchdog so 0 MB RAM/VRAM is kept when user isn't switching wallpapers
+    def _watchdog():
+        while not stop_event.wait(15.0):
+            with act_lock:
+                busy = active_reqs[0] > 0
+                idle_for = time.monotonic() - last_activity[0]
+            if not busy and idle_for >= idle_limit:
+                stop_event.set()
+                try:
+                    httpd.shutdown()
+                except Exception:
+                    pass
+                break
+
+    threading.Thread(target=_watchdog, name="subject-idle-watch", daemon=True).start()
+
+    try:
+        httpd.serve_forever(poll_interval=0.25)
+    finally:
+        httpd.server_close()
+        _flush_archiver(timeout=4.0)
+        try:
+            if os.path.isfile(st_path):
+                with open(st_path, "r", encoding="utf-8") as f:
+                    cur = json.load(f)
+                if int(cur.get("pid") or 0) == my_pid:
+                    os.remove(st_path)
+        except Exception:
+            pass
+        if _mutex_handle and _k32 is not None:
+            try:
+                _k32.ReleaseMutex(_mutex_handle)
+                _k32.CloseHandle(_mutex_handle)
+            except Exception:
+                pass
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--prepare", default="", help="Path to wallpaper image/gif to segment & analyze")
+    parser.add_argument("--mode", default="", help="Optional active transition mode hint (skips sketch if unused)")
     parser.add_argument("--old", default="", help="Optional old wallpaper path for oldColorGrid extraction")
     parser.add_argument("--title", default="", help="Optional wallpaper title metadata")
     parser.add_argument("--tags", default="", help="Optional comma/space tags metadata")
@@ -1645,11 +3064,24 @@ def main():
     parser.add_argument("--capture", default="", help="Capture current screen to JPEG path + colorGrid")
     parser.add_argument("--bbox", default="", help="Optional x,y,w,h physical screen bbox for --capture")
     parser.add_argument("--grid", default="", help="Standalone 24x14 colorGrid extraction for an image")
+    parser.add_argument("--worker-start", action="store_true", help="Ensure persistent warm GPU worker is running")
+    parser.add_argument("--worker-stop", action="store_true", help="Shut down persistent warm GPU worker")
+    parser.add_argument("--serve", action="store_true", help="Run persistent warm localhost HTTP GPU worker")
+    parser.add_argument("--token", default="", help="Auth token for --serve")
+    parser.add_argument("--idle", type=int, default=90, help="Idle auto-exit seconds for --serve")
     args = parser.parse_args()
+
+    if args.serve:
+        cmd_serve(token=args.token, idle_sec=args.idle)
+        return
 
     try:
         recent_list = [s.strip() for s in args.recent.split(",") if s.strip()] if args.recent else []
-        if args.prepare:
+        if args.worker_start:
+            res = cmd_worker_start(idle_sec=args.idle)
+        elif args.worker_stop:
+            res = cmd_worker_stop()
+        elif args.prepare:
             res = cmd_prepare(
                 args.prepare,
                 allow_download=not args.no_download,
@@ -1660,13 +3092,15 @@ def main():
                 old_path=args.old,
                 target_aspect=max(0.5, min(4.0, args.aspect)),
                 grid_only=args.grid_only,
+                mode=args.mode,
+                async_archive=False,
             )
         elif args.capture:
             res = cmd_capture(args.capture, bbox_str=args.bbox)
         elif args.grid:
             res = cmd_grid(args.grid, target_aspect=max(0.5, min(4.0, args.aspect)))
         else:
-            res = {"ok": False, "error": "Specify --prepare, --capture, or --grid"}
+            res = {"ok": False, "error": "Specify --prepare, --capture, --grid, --worker-start, or --serve"}
     except Exception as ex:
         res = {"ok": False, "error": str(ex)}
 

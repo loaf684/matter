@@ -185,7 +185,8 @@ ColumnLayout {
                             echoMode: revealed ? TextInput.Normal : TextInput.Password
                             selectByMouse: true
                             clip: true
-                            Keys.onReturnPressed: root.media.dbLogin(dbUserIn.text, dbKeyIn.text, root.media.dbBaseUrl, root.media.dbProxy)
+                            Keys.onReturnPressed: if (!root.media.dbAuthBusy) root.media.dbLogin(dbUserIn.text, dbKeyIn.text, root.media.dbBaseUrl, root.media.dbProxy)
+                            Keys.onEnterPressed: if (!root.media.dbAuthBusy) root.media.dbLogin(dbUserIn.text, dbKeyIn.text, root.media.dbBaseUrl, root.media.dbProxy)
                             Text {
                                 anchors.verticalCenter: parent.verticalCenter
                                 visible: parent.text === ""
@@ -487,7 +488,8 @@ ColumnLayout {
                             echoMode: TextInput.Password
                             selectByMouse: true
                             clip: true
-                            Keys.onReturnPressed: root.media.pwLogin(pwUserIn.text, pwPassIn.text, "")
+                            Keys.onReturnPressed: if (!root.media.pwAuthBusy) root.media.pwLogin(pwUserIn.text, pwPassIn.text, "")
+                            Keys.onEnterPressed: if (!root.media.pwAuthBusy) root.media.pwLogin(pwUserIn.text, pwPassIn.text, "")
                             Text {
                                 anchors.verticalCenter: parent.verticalCenter
                                 visible: parent.text === ""
@@ -519,7 +521,8 @@ ColumnLayout {
                         echoMode: TextInput.Password
                         selectByMouse: true
                         clip: true
-                        Keys.onReturnPressed: root.media.pwLogin("", "", pwCookieIn.text)
+                        Keys.onReturnPressed: if (!root.media.pwAuthBusy) root.media.pwLogin("", "", pwCookieIn.text)
+                        Keys.onEnterPressed: if (!root.media.pwAuthBusy) root.media.pwLogin("", "", pwCookieIn.text)
                         Text {
                             anchors.verticalCenter: parent.verticalCenter
                             visible: parent.text === ""

@@ -98,14 +98,16 @@ Item {
     Connections {
         target: weather.theme
         function onWeatherUnitsChanged() {
-            if (weather.theme.weatherUnits && weather.unit !== weather.theme.weatherUnits) {
-                weather.unit = weather.theme.weatherUnits
+            if (weather.theme.weatherUnits) {
+                if (weather.unit !== weather.theme.weatherUnits)
+                    weather.unit = weather.theme.weatherUnits
                 weather.saveState()
             }
         }
         function onWeatherBarModeChanged() {
-            if (weather.theme.weatherBarMode && weather.barDisplayMode !== weather.theme.weatherBarMode) {
-                weather.barDisplayMode = weather.theme.weatherBarMode
+            if (weather.theme.weatherBarMode) {
+                if (weather.barDisplayMode !== weather.theme.weatherBarMode)
+                    weather.barDisplayMode = weather.theme.weatherBarMode
                 weather.saveState()
             }
         }
@@ -114,6 +116,9 @@ Item {
     property string locationSource: "Auto"
     property int locationRequestId: 0
     property int activeGeoRequestId: 0
+    property bool geoWinProbeFailed: false
+    property int weatherReqId: 0
+    property int aqiReqId: 0
 
     // Active resolved location
     property double latitude: NaN
@@ -343,8 +348,13 @@ Item {
     }
 
     function loadState() {
-        unit = settings.units === "F" ? "F" : "C"
-        barDisplayMode = (settings.barMode === "icon" || settings.barMode === "compact") ? settings.barMode : "full"
+        const hasUniversalUnits = theme.weatherUnits !== undefined
+        const hasUniversalBarMode = theme.weatherBarMode !== undefined
+        const hasSavedUniversal = !!(theme.universalSettingsPath && FileStore.read(theme.universalSettingsPath))
+        if (!hasUniversalUnits)
+            unit = settings.units === "F" ? "F" : "C"
+        if (!hasUniversalBarMode)
+            barDisplayMode = (settings.barMode === "icon" || settings.barMode === "compact") ? settings.barMode : "full"
         if (statePath === "")
             return
         try {
@@ -352,10 +362,18 @@ Item {
             if (!raw)
                 return
             const saved = JSON.parse(raw)
-            if (saved.unit === "C" || saved.unit === "F")
-                unit = saved.unit
-            if (saved.barDisplayMode === "full" || saved.barDisplayMode === "compact" || saved.barDisplayMode === "icon")
-                barDisplayMode = saved.barDisplayMode
+            if (saved.unit === "C" || saved.unit === "F") {
+                if (!hasUniversalUnits)
+                    unit = saved.unit
+                else if (!hasSavedUniversal && theme.setUniversal)
+                    theme.setUniversal("weatherUnits", saved.unit)
+            }
+            if (saved.barDisplayMode === "full" || saved.barDisplayMode === "compact" || saved.barDisplayMode === "icon") {
+                if (!hasUniversalBarMode)
+                    barDisplayMode = saved.barDisplayMode
+                else if (!hasSavedUniversal && theme.setUniversal)
+                    theme.setUniversal("weatherBarMode", saved.barDisplayMode)
+            }
             if (typeof saved.latitude === "number" && typeof saved.longitude === "number") {
                 latitude = saved.latitude
                 longitude = saved.longitude
@@ -380,6 +398,7 @@ Item {
         errorMessage = ""
 
         if (forceAuto) {
+            geoWinProbeFailed = false
             locationRequestId++
             isManualLocation = false
             saveState()
@@ -407,6 +426,10 @@ Item {
             fetchWeatherForCoords(latitude, longitude)
 
         const reqId = ++locationRequestId
+        if (geoWinProbeFailed) {
+            handleWindowsLocationMiss(reqId)
+            return
+        }
         detectWindowsLocation(reqId)
     }
 
@@ -433,7 +456,7 @@ Item {
         const ps = "Add-Type -AssemblyName System.Device; "
             + "$w = New-Object System.Device.Location.GeoCoordinateWatcher('High'); "
             + "$w.Start(); "
-            + "for ($i=0; $i -lt 25; $i++) { "
+            + "for ($i=0; $i -lt 18; $i++) { "
             + "  if ($w.Permission -eq 'Denied') { break }; "
             + "  if ($w.Status -eq 'Ready' -and -not $w.Position.Location.IsUnknown -and $w.Position.Location.HorizontalAccuracy -le 5000) { break }; "
             + "  Start-Sleep -Milliseconds 100 "
@@ -672,6 +695,9 @@ Item {
         longitude = item.lon
         locationName = item.needsReverseGeocode ? `${item.lat.toFixed(4)}, ${item.lon.toFixed(4)}` : item.name
         locationSubtitle = item.needsReverseGeocode ? "Resolving address..." : item.subtitle
+        usAqi = -1
+        pm25 = -1
+        pm10 = -1
         searchOpen = false
         searchResults = []
         searchField.text = ""
@@ -684,6 +710,7 @@ Item {
     function fetchWeatherForCoords(lat: real, lon: real) {
         if (isNaN(lat) || isNaN(lon))
             return
+        const reqId = ++weatherReqId
         loading = true
         errorMessage = ""
 
@@ -697,7 +724,7 @@ Item {
         const xhr = new XMLHttpRequest()
         xhr.open("GET", url)
         xhr.onreadystatechange = () => {
-            if (xhr.readyState !== XMLHttpRequest.DONE || !weather)
+            if (xhr.readyState !== XMLHttpRequest.DONE || !weather || reqId !== weather.weatherReqId)
                 return
             weather.loading = false
             if (xhr.status !== 200) {
@@ -829,10 +856,11 @@ Item {
     }
 
     function fetchAqiForCoords(lat: real, lon: real) {
+        const reqId = ++aqiReqId
         const xhr = new XMLHttpRequest()
         xhr.open("GET", `https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${lat.toFixed(4)}&longitude=${lon.toFixed(4)}&current=us_aqi,pm2_5,pm10&timezone=auto`)
         xhr.onreadystatechange = () => {
-            if (xhr.readyState !== XMLHttpRequest.DONE || !weather)
+            if (xhr.readyState !== XMLHttpRequest.DONE || !weather || reqId !== weather.aqiReqId)
                 return
             if (xhr.status !== 200)
                 return
@@ -867,13 +895,21 @@ Item {
     }
 
     function toggleUnit() {
-        unit = unit === "C" ? "F" : "C"
+        const next = unit === "C" ? "F" : "C"
+        if (theme.setUniversal)
+            theme.setUniversal("weatherUnits", next)
+        else
+            unit = next
         saveState()
     }
 
     function cycleBarDisplayMode() {
-        barDisplayMode = barDisplayMode === "full" ? "compact"
+        const next = barDisplayMode === "full" ? "compact"
             : barDisplayMode === "compact" ? "icon" : "full"
+        if (theme.setUniversal)
+            theme.setUniversal("weatherBarMode", next)
+        else
+            barDisplayMode = next
         saveState()
     }
 
@@ -900,7 +936,7 @@ Item {
         id: geoProc
 
         format: "text"
-        timeout: 6000
+        timeout: 9000
         onFinished: {
             const reqId = weather.activeGeoRequestId
             if (weather.isManualLocation || reqId !== weather.locationRequestId)
@@ -914,6 +950,7 @@ Item {
                 // Only trust Windows Location when it has a real GPS/Wi-Fi/cell fix (<= 5 km);
                 // desktop Ethernet fallback reports ~50 km Microsoft IP guess which is often inaccurate
                 if (!isNaN(lat) && !isNaN(lon) && acc <= 5000) {
+                    weather.geoWinProbeFailed = false
                     weather.latitude = lat
                     weather.longitude = lon
                     weather.locationSource = acc <= 500 ? "Auto · GPS/Wi-Fi" : "Auto · Location"
@@ -923,9 +960,13 @@ Item {
                     return
                 }
             }
+            weather.geoWinProbeFailed = true
             weather.handleWindowsLocationMiss(reqId)
         }
-        onFailed: weather.handleWindowsLocationMiss(weather.activeGeoRequestId)
+        onFailed: {
+            weather.geoWinProbeFailed = true
+            weather.handleWindowsLocationMiss(weather.activeGeoRequestId)
+        }
     }
 
     Timer {
@@ -1014,8 +1055,10 @@ Item {
                 weather.togglePopup()
             else if (mouse.button === Qt.MiddleButton)
                 weather.cycleBarDisplayMode()
-            else if (mouse.button === Qt.RightButton)
+            else if (mouse.button === Qt.RightButton) {
+                weather.geoWinProbeFailed = false
                 weather.startLocationAndFetch(false)
+            }
         }
     }
 
@@ -1324,7 +1367,10 @@ Item {
                                 anchors.fill: parent
                                 hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
-                                onClicked: weather.startLocationAndFetch(false)
+                                onClicked: {
+                                    weather.geoWinProbeFailed = false
+                                    weather.startLocationAndFetch(false)
+                                }
                             }
                         }
                     }
@@ -1544,7 +1590,10 @@ Item {
                                 MouseArea {
                                     anchors.fill: parent
                                     cursorShape: Qt.PointingHandCursor
-                                    onClicked: weather.startLocationAndFetch(false)
+                                    onClicked: {
+                                        weather.geoWinProbeFailed = false
+                                        weather.startLocationAndFetch(false)
+                                    }
                                 }
                             }
                         }

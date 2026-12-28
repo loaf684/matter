@@ -13,6 +13,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using Microsoft.Win32;
 
 namespace WeSteamBridge
 {
@@ -66,7 +67,37 @@ namespace WeSteamBridge
         private static extern IntPtr FindWindowW(string lpClassName, string lpWindowName);
 
         [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
         private static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+        private static extern int GetWindowLongW(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromWindow(IntPtr hWnd, uint dwFlags);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+        [DllImport("shell32.dll")]
+        private static extern int SHQueryUserNotificationState(out int pquns);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MONITORINFO
+        {
+            public int cbSize;
+            public RECT rcMonitor;
+            public RECT rcWork;
+            public uint dwFlags;
+        }
 
         [DllImport("user32.dll")]
         private static extern bool IsWindowVisible(IntPtr hWnd);
@@ -84,9 +115,13 @@ namespace WeSteamBridge
         private static extern IntPtr SetProcessDpiAwarenessContext(IntPtr dpiContext);
 
         private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+        private delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, ref RECT lprcMonitor, IntPtr dwData);
 
         [DllImport("user32.dll")]
         private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr dwData);
 
         [DllImport("user32.dll")]
         private static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
@@ -122,20 +157,40 @@ namespace WeSteamBridge
                 || c.StartsWith("WPEApp", StringComparison.OrdinalIgnoreCase);
         }
 
-        private static bool IsWpeDesktopActive()
+        private static void AtomicReplaceFile(string tmpPath, string targetPath)
+        {
+            if (File.Exists(targetPath))
+            {
+                try
+                {
+                    File.Replace(tmpPath, targetPath, null, true);
+                    return;
+                }
+                catch { }
+                try { File.Delete(targetPath); } catch { }
+            }
+            File.Move(tmpPath, targetPath);
+        }
+
+        private static string UniqueTmpPath(string targetPath)
+        {
+            return targetPath + "." + Process.GetCurrentProcess().Id + "." + Thread.CurrentThread.ManagedThreadId + ".tmp";
+        }
+
+        private static IntPtr GetActiveWpeHwnd()
         {
             bool running = Process.GetProcessesByName("wallpaper64").Length > 0
                 || Process.GetProcessesByName("wallpaper32").Length > 0;
-            if (!running) return false;
-            bool found = false;
+            if (!running) return IntPtr.Zero;
+            IntPtr found = IntPtr.Zero;
             EnumWindowsProc childCb = (ch, lp) =>
             {
-                if (IsWpeLiveChild(ch)) { found = true; return false; }
+                if (IsWpeLiveChild(ch)) { found = ch; return false; }
                 return true;
             };
             IntPtr progman = FindWindowW("Progman", null);
             if (progman != IntPtr.Zero) EnumChildWindows(progman, childCb, IntPtr.Zero);
-            if (!found)
+            if (found == IntPtr.Zero)
             {
                 EnumWindows((hwnd, lp) =>
                 {
@@ -144,12 +199,107 @@ namespace WeSteamBridge
                     if (cls.ToString() == "WorkerW")
                     {
                         EnumChildWindows(hwnd, childCb, IntPtr.Zero);
-                        if (found) return false;
+                        if (found != IntPtr.Zero) return false;
                     }
                     return true;
                 }, IntPtr.Zero);
             }
             return found;
+        }
+
+        private static bool IsWpeDesktopActive()
+        {
+            return GetActiveWpeHwnd() != IntPtr.Zero;
+        }
+
+        private static bool IsWpeFadeWindowVisible()
+        {
+            bool found = false;
+            EnumWindowsProc clsCb = (h, lp) =>
+            {
+                if (!IsWindowVisible(h)) return true;
+                var cls = new StringBuilder(64);
+                GetClassNameW(h, cls, cls.Capacity);
+                if (cls.ToString() == "WPEUIFadeWindow")
+                {
+                    found = true;
+                    return false;
+                }
+                return true;
+            };
+            EnumWindows((hwnd, lp) =>
+            {
+                if (IsWindowVisible(hwnd))
+                {
+                    var cls = new StringBuilder(64);
+                    GetClassNameW(hwnd, cls, cls.Capacity);
+                    string cs = cls.ToString();
+                    if (cs == "WPEUIFadeWindow") { found = true; return false; }
+                    if (cs == "Progman" || cs == "WorkerW")
+                    {
+                        EnumChildWindows(hwnd, clsCb, IntPtr.Zero);
+                        if (found) return false;
+                    }
+                }
+                return true;
+            }, IntPtr.Zero);
+            return found;
+        }
+
+        private static void RunWaitWeSettle(int fadeMs, bool wasActive, long beforeHwnd, int extraMs)
+        {
+            try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
+            int clampedFade = Math.Max(0, Math.Min(3000, fadeMs));
+            int clampedExtra = Math.Max(0, Math.Min(2000, extraMs));
+            int minWaitMs = wasActive
+                ? ((clampedFade > 0 ? (clampedFade + 750) : 680) + clampedExtra)
+                : (Math.Max(520, clampedFade + 280) + clampedExtra);
+            int maxWaitMs = Math.Max(minWaitMs + 1600, 4800);
+
+            bool sawFade = false;
+            long fadeGoneAtMs = -1;
+            long hwndSwappedAtMs = -1;
+            IntPtr lastHwnd = IntPtr.Zero;
+            var sw = Stopwatch.StartNew();
+
+            while (sw.ElapsedMilliseconds < maxWaitMs)
+            {
+                long elapsed = sw.ElapsedMilliseconds;
+                bool fadeVis = IsWpeFadeWindowVisible();
+                IntPtr curHwnd = GetActiveWpeHwnd();
+                lastHwnd = curHwnd;
+
+                if (fadeVis)
+                {
+                    sawFade = true;
+                    fadeGoneAtMs = -1;
+                }
+                else if (sawFade && fadeGoneAtMs < 0)
+                {
+                    fadeGoneAtMs = elapsed;
+                }
+
+                if (beforeHwnd != 0 && curHwnd != IntPtr.Zero && curHwnd.ToInt64() != beforeHwnd && hwndSwappedAtMs < 0)
+                    hwndSwappedAtMs = elapsed;
+
+                if (sawFade && !fadeVis && curHwnd != IntPtr.Zero && fadeGoneAtMs >= 0 && (elapsed - fadeGoneAtMs) >= 180)
+                    break;
+
+                bool swapReady = (hwndSwappedAtMs < 0) || ((elapsed - hwndSwappedAtMs) >= Math.Max(420, clampedFade + 240));
+                if (!fadeVis && curHwnd != IntPtr.Zero && elapsed >= minWaitMs && swapReady)
+                    break;
+
+                Thread.Sleep(30);
+            }
+
+            try { DwmFlush(); DwmFlush(); } catch { }
+            var sb = new StringBuilder(160);
+            sb.Append("{\"ok\":true,\"waitedMs\":").Append(sw.ElapsedMilliseconds)
+              .Append(",\"sawFade\":").Append(sawFade ? "true" : "false")
+              .Append(",\"hwndSwapped\":").Append(hwndSwappedAtMs >= 0 ? "true" : "false")
+              .Append(",\"hwnd\":").Append(lastHwnd.ToInt64())
+              .Append('}');
+            Console.WriteLine(sb.ToString());
         }
 
         private static string ResolveRunningWeExe(string hintWeExe)
@@ -176,15 +326,268 @@ namespace WeSteamBridge
             return "";
         }
 
+        private static void AppendDesktopLayoutJson(StringBuilder sb)
+        {
+            try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { } // PER_MONITOR_AWARE_V2
+
+            string fitMode = "fill";
+            int maxVirtualDesktop = 0;
+            int maxMonitor = 0;
+            double panoramaThreshold = 2.22;
+            string bgColor = "#000000";
+
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Desktop"))
+                {
+                    if (key != null)
+                    {
+                        string tile = Convert.ToString(key.GetValue("TileWallpaper", "0"), CultureInfo.InvariantCulture) ?? "0";
+                        string style = Convert.ToString(key.GetValue("WallpaperStyle", "10"), CultureInfo.InvariantCulture) ?? "10";
+                        tile = tile.Trim();
+                        style = style.Trim();
+                        if (tile == "1") fitMode = "tile";
+                        else if (style == "0") fitMode = "center";
+                        else if (style == "2") fitMode = "stretch";
+                        else if (style == "6") fitMode = "fit";
+                        else if (style == "22") fitMode = "span";
+                        else fitMode = "fill";
+
+                        object mvd = key.GetValue("MaxVirtualDesktopDimension", null);
+                        if (mvd != null) int.TryParse(Convert.ToString(mvd, CultureInfo.InvariantCulture), out maxVirtualDesktop);
+                        object mm = key.GetValue("MaxMonitorDimension", null);
+                        if (mm != null) int.TryParse(Convert.ToString(mm, CultureInfo.InvariantCulture), out maxMonitor);
+                        object pt = key.GetValue("PanoramaThreshold", null);
+                        int ptVal;
+                        if (pt != null && int.TryParse(Convert.ToString(pt, CultureInfo.InvariantCulture), out ptVal) && ptVal > 0)
+                            panoramaThreshold = ptVal / 1000.0;
+                    }
+                }
+            }
+            catch { }
+
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Colors"))
+                {
+                    if (key != null)
+                    {
+                        string bg = Convert.ToString(key.GetValue("Background", ""), CultureInfo.InvariantCulture) ?? "";
+                        string[] parts = bg.Trim().Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                        int r, g, b;
+                        if (parts.Length >= 3
+                            && int.TryParse(parts[0], out r)
+                            && int.TryParse(parts[1], out g)
+                            && int.TryParse(parts[2], out b))
+                        {
+                            r = Math.Max(0, Math.Min(255, r));
+                            g = Math.Max(0, Math.Min(255, g));
+                            b = Math.Max(0, Math.Min(255, b));
+                            bgColor = string.Format(CultureInfo.InvariantCulture, "#{0:X2}{1:X2}{2:X2}", r, g, b);
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            var mons = new List<RECT>();
+            try
+            {
+                EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate(IntPtr hMon, IntPtr hdcMon, ref RECT rc, IntPtr data)
+                {
+                    if (rc.Right > rc.Left && rc.Bottom > rc.Top)
+                        mons.Add(rc);
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+
+            sb.Append("{\"fitMode\":"); AppendJsonString(sb, fitMode);
+            sb.Append(",\"bgColor\":"); AppendJsonString(sb, bgColor);
+            sb.Append(",\"maxVirtualDesktop\":").Append(maxVirtualDesktop);
+            sb.Append(",\"maxMonitor\":").Append(maxMonitor);
+            sb.Append(",\"panoramaThreshold\":").Append(panoramaThreshold.ToString("0.###", CultureInfo.InvariantCulture));
+            sb.Append(",\"monitors\":[");
+            int minX = int.MaxValue, minY = int.MaxValue, maxX = int.MinValue, maxY = int.MinValue;
+            for (int i = 0; i < mons.Count; i++)
+            {
+                RECT rc = mons[i];
+                if (rc.Left < minX) minX = rc.Left;
+                if (rc.Top < minY) minY = rc.Top;
+                if (rc.Right > maxX) maxX = rc.Right;
+                if (rc.Bottom > maxY) maxY = rc.Bottom;
+                if (i > 0) sb.Append(',');
+                sb.Append("{\"x\":").Append(rc.Left)
+                  .Append(",\"y\":").Append(rc.Top)
+                  .Append(",\"w\":").Append(rc.Right - rc.Left)
+                  .Append(",\"h\":").Append(rc.Bottom - rc.Top)
+                  .Append('}');
+            }
+            sb.Append("],\"virtualRect\":");
+            if (mons.Count > 0)
+            {
+                sb.Append("{\"x\":").Append(minX)
+                  .Append(",\"y\":").Append(minY)
+                  .Append(",\"w\":").Append(maxX - minX)
+                  .Append(",\"h\":").Append(maxY - minY)
+                  .Append('}');
+            }
+            else
+            {
+                sb.Append("null");
+            }
+            sb.Append('}');
+        }
+
+        private static void RunDesktopLayout()
+        {
+            var sb = new StringBuilder(512);
+            sb.Append("{\"ok\":true,\"desktopLayout\":");
+            AppendDesktopLayoutJson(sb);
+            sb.Append('}');
+            Console.WriteLine(sb.ToString());
+        }
+
+        private static void RunIsFullscreen(int reqX, int reqY, int reqW, int reqH)
+        {
+            try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
+            bool isFs = false;
+            string reason = "";
+            string fgClass = "";
+            try
+            {
+                int quns = 0;
+                if (SHQueryUserNotificationState(out quns) == 0)
+                {
+                    // QUNS_RUNNING_D3D_FULL_SCREEN (3) or QUNS_PRESENTATION_MODE (4)
+                    if (quns == 3 || quns == 4)
+                    {
+                        isFs = true;
+                        reason = quns == 3 ? "d3d_fullscreen" : "presentation";
+                    }
+                }
+            }
+            catch { }
+
+            if (!isFs)
+            {
+                try
+                {
+                    IntPtr fg = GetForegroundWindow();
+                    if (fg != IntPtr.Zero && IsWindow(fg) && IsWindowVisible(fg) && !IsIconic(fg))
+                    {
+                        var cls = new StringBuilder(128);
+                        GetClassNameW(fg, cls, cls.Capacity);
+                        fgClass = cls.ToString();
+
+                        // Ignore Windows desktop, taskbar, shell flyouts, and Wallpaper Engine layers
+                        bool isShell = fgClass == "Progman"
+                            || fgClass == "WorkerW"
+                            || fgClass == "Shell_TrayWnd"
+                            || fgClass == "Shell_SecondaryTrayWnd"
+                            || fgClass == "Windows.UI.Core.CoreWindow"
+                            || fgClass == "TopLevelWindowForOverflowXamlIsland"
+                            || fgClass == "Xaml_WindowedPopupClass"
+                            || fgClass == "NotifyIconOverflowWindow"
+                            || fgClass.StartsWith("WPE", StringComparison.OrdinalIgnoreCase);
+
+                        if (!isShell)
+                        {
+                            uint fgPid = 0;
+                            GetWindowThreadProcessId(fg, out fgPid);
+                            bool isOwn = false;
+                            if (fgPid > 0)
+                            {
+                                try
+                                {
+                                    using (var proc = Process.GetProcessById((int)fgPid))
+                                    {
+                                        string pn = proc.ProcessName ?? "";
+                                        if (pn.Equals("yasb", StringComparison.OrdinalIgnoreCase)
+                                            || pn.Equals("yasb_themes", StringComparison.OrdinalIgnoreCase)
+                                            || pn.Equals("wallpaper64", StringComparison.OrdinalIgnoreCase)
+                                            || pn.Equals("wallpaper32", StringComparison.OrdinalIgnoreCase))
+                                            isOwn = true;
+                                    }
+                                }
+                                catch { }
+                            }
+
+                            if (!isOwn)
+                            {
+                                RECT rc;
+                                if (GetWindowRect(fg, out rc))
+                                {
+                                    IntPtr hMon = MonitorFromWindow(fg, 2); // MONITOR_DEFAULTTONEAREST
+                                    var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+                                    if (hMon != IntPtr.Zero && GetMonitorInfoW(hMon, ref mi))
+                                    {
+                                        RECT mr = mi.rcMonitor;
+                                        bool sameScreen = true;
+                                        if (reqW > 0 && reqH > 0)
+                                        {
+                                            // Check that fg's monitor intersects the requested trigger screen
+                                            int ix0 = Math.Max(mr.Left, reqX);
+                                            int iy0 = Math.Max(mr.Top, reqY);
+                                            int ix1 = Math.Min(mr.Right, reqX + reqW);
+                                            int iy1 = Math.Min(mr.Bottom, reqY + reqH);
+                                            sameScreen = (ix1 > ix0 && iy1 > iy0);
+                                        }
+                                        if (sameScreen)
+                                        {
+                                            bool coversMon = rc.Left <= mr.Left + 2
+                                                && rc.Top <= mr.Top + 2
+                                                && rc.Right >= mr.Right - 2
+                                                && rc.Bottom >= mr.Bottom - 2;
+                                            if (coversMon)
+                                            {
+                                                const int GWL_STYLE = -16;
+                                                const int WS_CAPTION = 0x00C00000;
+                                                int style = GetWindowLongW(fg, GWL_STYLE);
+                                                bool hasCaption = (style & WS_CAPTION) == WS_CAPTION;
+                                                bool coversWithoutTaskbar = mr.Bottom == mi.rcWork.Bottom && mr.Right == mi.rcWork.Right && mr.Top == mi.rcWork.Top && mr.Left == mi.rcWork.Left;
+                                                // Fullscreen / borderless covers full rcMonitor without standard titlebar,
+                                                // OR covers full rcMonitor even when taskbar is visible (rcWork smaller than rcMonitor).
+                                                if (!hasCaption || !coversWithoutTaskbar)
+                                                {
+                                                    isFs = true;
+                                                    reason = hasCaption ? "fullscreen_cover" : "borderless_fullscreen";
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            var sb = new StringBuilder(160);
+            sb.Append("{\"ok\":true,\"fullscreen\":").Append(isFs ? "true" : "false")
+              .Append(",\"reason\":"); AppendJsonString(sb, reason);
+            sb.Append(",\"className\":"); AppendJsonString(sb, fgClass);
+            sb.Append('}');
+            Console.WriteLine(sb.ToString());
+        }
+
         private static void RunProbeActive()
         {
             bool running = Process.GetProcessesByName("wallpaper64").Length > 0
                 || Process.GetProcessesByName("wallpaper32").Length > 0;
             bool hasTray = FindWindowW("WPETrayWindow", null) != IntPtr.Zero;
-            bool found = running && IsWpeDesktopActive();
-            Console.WriteLine("{\"ok\":true,\"running\":" + (running ? "true" : "false")
-                + ",\"active\":" + (found ? "true" : "false")
-                + ",\"hasTray\":" + (hasTray ? "true" : "false") + "}");
+            IntPtr activeHwnd = running ? GetActiveWpeHwnd() : IntPtr.Zero;
+            bool found = activeHwnd != IntPtr.Zero;
+            var sb = new StringBuilder(512);
+            sb.Append("{\"ok\":true,\"running\":").Append(running ? "true" : "false")
+              .Append(",\"active\":").Append(found ? "true" : "false")
+              .Append(",\"hwnd\":").Append(activeHwnd.ToInt64())
+              .Append(",\"hasTray\":").Append(hasTray ? "true" : "false")
+              .Append(",\"desktopLayout\":");
+            AppendDesktopLayoutJson(sb);
+            sb.Append('}');
+            Console.WriteLine(sb.ToString());
         }
 
         private static void RunScanMtimes(string pipeDirs)
@@ -267,6 +670,13 @@ namespace WeSteamBridge
 
         private static void RunApplyProps(string weExe, string rawPayload, int monitor)
         {
+            bool running = Process.GetProcessesByName("wallpaper64").Length > 0
+                || Process.GetProcessesByName("wallpaper32").Length > 0;
+            if (!running)
+            {
+                WriteError("Wallpaper Engine is not running");
+                return;
+            }
             string json = DecodeB64OrRaw(rawPayload);
             if (string.IsNullOrEmpty(json) || !json.StartsWith("{"))
             {
@@ -387,40 +797,74 @@ namespace WeSteamBridge
                     else
                         target = File.GetLastWriteTimeUtc(slot0) <= File.GetLastWriteTimeUtc(slot1) ? slot0 : slot1;
                 }
-                string tmp = target + ".tmp";
-                using (var img = Image.FromFile(srcPath))
-                using (var bmp = new Bitmap(img.Width, img.Height, PixelFormat.Format24bppRgb))
+                string altTarget = string.Equals(target, slot0, StringComparison.OrdinalIgnoreCase) ? slot1 : slot0;
+                string tmp = UniqueTmpPath(target);
+                try
                 {
-                    bmp.SetResolution(img.HorizontalResolution > 0 ? img.HorizontalResolution : 96f,
-                                      img.VerticalResolution > 0 ? img.VerticalResolution : 96f);
-                    using (var g = Graphics.FromImage(bmp))
+                    using (var img = Image.FromFile(srcPath))
                     {
-                        g.CompositingQuality = CompositingQuality.HighQuality;
-                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                        g.SmoothingMode = SmoothingMode.HighQuality;
-                        g.DrawImage(img, 0, 0, img.Width, img.Height);
-                    }
-                    var enc = GetJpegEncoder();
-                    if (enc != null)
-                    {
-                        using (var ep = new EncoderParameters(1))
+                        try
                         {
-                            ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 96L);
-                            bmp.Save(tmp, enc, ep);
+                            if (Array.IndexOf(img.PropertyIdList, 0x0112) >= 0)
+                            {
+                                var prop = img.GetPropertyItem(0x0112);
+                                if (prop != null && prop.Value != null && prop.Value.Length >= 2)
+                                {
+                                    int orient = BitConverter.ToUInt16(prop.Value, 0);
+                                    if (orient == 2) img.RotateFlip(RotateFlipType.RotateNoneFlipX);
+                                    else if (orient == 3) img.RotateFlip(RotateFlipType.Rotate180FlipNone);
+                                    else if (orient == 4) img.RotateFlip(RotateFlipType.Rotate180FlipX);
+                                    else if (orient == 5) img.RotateFlip(RotateFlipType.Rotate90FlipX);
+                                    else if (orient == 6) img.RotateFlip(RotateFlipType.Rotate90FlipNone);
+                                    else if (orient == 7) img.RotateFlip(RotateFlipType.Rotate270FlipX);
+                                    else if (orient == 8) img.RotateFlip(RotateFlipType.Rotate270FlipNone);
+                                }
+                                try { img.RemovePropertyItem(0x0112); } catch { }
+                            }
+                        }
+                        catch { }
+                        using (var bmp = new Bitmap(img.Width, img.Height, PixelFormat.Format24bppRgb))
+                        {
+                            bmp.SetResolution(img.HorizontalResolution > 0 ? img.HorizontalResolution : 96f,
+                                              img.VerticalResolution > 0 ? img.VerticalResolution : 96f);
+                            using (var g = Graphics.FromImage(bmp))
+                            {
+                                g.CompositingQuality = CompositingQuality.HighQuality;
+                                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                                g.SmoothingMode = SmoothingMode.HighQuality;
+                                g.DrawImage(img, 0, 0, img.Width, img.Height);
+                            }
+                            var enc = GetJpegEncoder();
+                            if (enc != null)
+                            {
+                                using (var ep = new EncoderParameters(1))
+                                {
+                                    ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 96L);
+                                    bmp.Save(tmp, enc, ep);
+                                }
+                            }
+                            else
+                            {
+                                bmp.Save(tmp, ImageFormat.Jpeg);
+                            }
                         }
                     }
-                    else
+                    try
                     {
-                        bmp.Save(tmp, ImageFormat.Jpeg);
+                        AtomicReplaceFile(tmp, target);
+                        outPath = target;
                     }
+                    catch
+                    {
+                        AtomicReplaceFile(tmp, altTarget);
+                        outPath = altTarget;
+                    }
+                    return true;
                 }
-                if (File.Exists(target))
+                finally
                 {
-                    try { File.Delete(target); } catch { }
+                    if (File.Exists(tmp)) try { File.Delete(tmp); } catch { }
                 }
-                File.Move(tmp, target);
-                outPath = target;
-                return true;
             }
             catch
             {
@@ -522,7 +966,7 @@ namespace WeSteamBridge
                 try { DwmFlush(); DwmFlush(); } catch { }
             }
 
-            var sb = new StringBuilder(256);
+            var sb = new StringBuilder(512);
             sb.Append("{\"ok\":").Append(ok ? "true" : "false");
             sb.Append(",\"path\":"); AppendJsonString(sb, fullPath);
             sb.Append(",\"appliedPath\":"); AppendJsonString(sb, applyPath);
@@ -531,6 +975,7 @@ namespace WeSteamBridge
             sb.Append(",\"animEnabled\":").Append(animEnabled != 0 ? "true" : "false");
             sb.Append(",\"spiMs\":").Append(sw.ElapsedMilliseconds);
             sb.Append(",\"settleMs\":").Append(settleMs);
+            sb.Append(",\"desktopLayout\":"); AppendDesktopLayoutJson(sb);
             sb.Append("}");
             Console.WriteLine(sb.ToString());
         }
@@ -1499,10 +1944,16 @@ namespace WeSteamBridge
                     cacheLines.Add(totalMatching.ToString(CultureInfo.InvariantCulture));
                     for (int idx = 0; idx < entries.Count; idx++)
                         cacheLines.Add(entries[idx].Id.ToString(CultureInfo.InvariantCulture) + "\t" + entries[idx].JsonPrefix);
-                    string tmpCache = cachePath + "." + Process.GetCurrentProcess().Id + ".tmp";
-                    File.WriteAllLines(tmpCache, cacheLines.ToArray(), new UTF8Encoding(false));
-                    if (File.Exists(cachePath)) File.Delete(cachePath);
-                    File.Move(tmpCache, cachePath);
+                    string tmpCache = UniqueTmpPath(cachePath);
+                    try
+                    {
+                        File.WriteAllLines(tmpCache, cacheLines.ToArray(), new UTF8Encoding(false));
+                        AtomicReplaceFile(tmpCache, cachePath);
+                    }
+                    finally
+                    {
+                        if (File.Exists(tmpCache)) try { File.Delete(tmpCache); } catch { }
+                    }
 
                     // Prune stale cache files (>10 min old)
                     foreach (string f in Directory.EnumerateFiles(Path.GetTempPath(), "we-author-subs-*.cache"))
@@ -1711,6 +2162,38 @@ namespace WeSteamBridge
             if (cmd == "probe-active")
             {
                 RunProbeActive();
+                return 0;
+            }
+            if (cmd == "desktop-layout")
+            {
+                RunDesktopLayout();
+                return 0;
+            }
+            if (cmd == "is-fullscreen")
+            {
+                int rx = 0, ry = 0, rw = 0, rh = 0;
+                for (int i = 1; i < args.Length - 1; i++)
+                {
+                    if (args[i] == "--x") int.TryParse(args[i + 1], out rx);
+                    else if (args[i] == "--y") int.TryParse(args[i + 1], out ry);
+                    else if (args[i] == "--w") int.TryParse(args[i + 1], out rw);
+                    else if (args[i] == "--h") int.TryParse(args[i + 1], out rh);
+                }
+                RunIsFullscreen(rx, ry, rw, rh);
+                return 0;
+            }
+            if (cmd == "wait-we-settle")
+            {
+                int fadeMs = 0, wasAct = 0, extraMs = 0;
+                long beforeH = 0;
+                for (int i = 1; i < args.Length - 1; i++)
+                {
+                    if (args[i] == "--fade-ms") int.TryParse(args[i + 1], out fadeMs);
+                    else if (args[i] == "--was-active") int.TryParse(args[i + 1], out wasAct);
+                    else if (args[i] == "--before-hwnd") long.TryParse(args[i + 1], out beforeH);
+                    else if (args[i] == "--extra-ms") int.TryParse(args[i + 1], out extraMs);
+                }
+                RunWaitWeSettle(fadeMs, wasAct != 0, beforeH, extraMs);
                 return 0;
             }
             if (cmd == "scan-mtimes")

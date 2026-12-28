@@ -27,6 +27,7 @@ import hashlib
 import io
 import json
 import os
+from pathlib import Path
 import shutil
 import socket
 import struct
@@ -43,6 +44,110 @@ from PIL import Image
 
 _WE_WINDOW_LOCK = threading.Lock()
 _WE_WIN_NAME = "MatterWeRender"
+
+
+def _unique_tmp(path: str, suffix: str = "tmp") -> str:
+    return f"{path}.{os.getpid()}.{threading.get_ident()}.{suffix}"
+
+
+def _cleanup_tmp(tmp: str) -> None:
+    if tmp and os.path.exists(tmp):
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+
+
+_WINEVENTPROC = ctypes.WINFUNCTYPE(
+    None,
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    wintypes.HWND,
+    wintypes.LONG,
+    wintypes.LONG,
+    wintypes.DWORD,
+    wintypes.DWORD,
+)
+
+_USER32 = ctypes.WinDLL("user32", use_last_error=True)
+_USER32.GetDC.argtypes = [wintypes.HWND]
+_USER32.GetDC.restype = wintypes.HDC
+_USER32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+_USER32.ReleaseDC.restype = ctypes.c_int
+_USER32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+_USER32.PrintWindow.restype = wintypes.BOOL
+_USER32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+_USER32.FindWindowW.restype = wintypes.HWND
+_USER32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+_USER32.GetWindowLongW.restype = wintypes.LONG
+_USER32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
+_USER32.SetWindowLongW.restype = wintypes.LONG
+_USER32.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.COLORREF, wintypes.BYTE, wintypes.DWORD]
+_USER32.SetLayeredWindowAttributes.restype = wintypes.BOOL
+_USER32.SetWindowPos.argtypes = [
+    wintypes.HWND,
+    wintypes.HWND,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    wintypes.UINT,
+]
+_USER32.SetWindowPos.restype = wintypes.BOOL
+_USER32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+_USER32.GetWindowTextW.restype = ctypes.c_int
+_USER32.SetWinEventHook.argtypes = [
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.HMODULE,
+    _WINEVENTPROC,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.DWORD,
+]
+_USER32.SetWinEventHook.restype = wintypes.HANDLE
+_USER32.UnhookWinEvent.argtypes = [wintypes.HANDLE]
+_USER32.UnhookWinEvent.restype = wintypes.BOOL
+_USER32.PeekMessageW.argtypes = [
+    ctypes.POINTER(wintypes.MSG),
+    wintypes.HWND,
+    wintypes.UINT,
+    wintypes.UINT,
+    wintypes.UINT,
+]
+_USER32.PeekMessageW.restype = wintypes.BOOL
+_USER32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+_USER32.TranslateMessage.restype = wintypes.BOOL
+_USER32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+_USER32.DispatchMessageW.restype = ctypes.c_ssize_t
+_USER32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+_USER32.GetClientRect.restype = wintypes.BOOL
+
+_GDI32 = ctypes.WinDLL("gdi32", use_last_error=True)
+_GDI32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+_GDI32.CreateCompatibleDC.restype = wintypes.HDC
+_GDI32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+_GDI32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+_GDI32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+_GDI32.SelectObject.restype = wintypes.HGDIOBJ
+_GDI32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+_GDI32.DeleteObject.restype = wintypes.BOOL
+_GDI32.DeleteDC.argtypes = [wintypes.HDC]
+_GDI32.DeleteDC.restype = wintypes.BOOL
+_GDI32.GetDIBits.argtypes = [
+    wintypes.HDC,
+    wintypes.HBITMAP,
+    wintypes.UINT,
+    wintypes.UINT,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    wintypes.UINT,
+]
+_GDI32.GetDIBits.restype = ctypes.c_int
+
+_DWMAPI = ctypes.WinDLL("dwmapi", use_last_error=True)
+_DWMAPI.DwmFlush.argtypes = []
+_DWMAPI.DwmFlush.restype = ctypes.c_long
 
 
 def find_we_exe(hint: str = "") -> str:
@@ -76,21 +181,25 @@ class _BITMAPINFOHEADER(ctypes.Structure):
 
 
 def _grab_hwnd_bgr(hwnd: int, w: int, h: int):
-    user32 = ctypes.windll.user32
-    gdi32 = ctypes.windll.gdi32
-    dwmapi = ctypes.windll.dwmapi
     try:
-        dwmapi.DwmFlush()
+        _DWMAPI.DwmFlush()
     except Exception:
         pass
-    hdc_w = user32.GetDC(hwnd)
+    hdc_w = _USER32.GetDC(hwnd)
     if not hdc_w:
         return None
-    hdc_m = gdi32.CreateCompatibleDC(hdc_w)
-    hbmp = gdi32.CreateCompatibleBitmap(hdc_w, w, h)
-    old = gdi32.SelectObject(hdc_m, hbmp)
+    hdc_m = None
+    hbmp = None
+    old = None
     try:
-        ok = user32.PrintWindow(hwnd, hdc_m, 2)  # PW_RENDERFULLCONTENT
+        hdc_m = _GDI32.CreateCompatibleDC(hdc_w)
+        if not hdc_m:
+            return None
+        hbmp = _GDI32.CreateCompatibleBitmap(hdc_w, w, h)
+        if not hbmp:
+            return None
+        old = _GDI32.SelectObject(hdc_m, hbmp)
+        ok = _USER32.PrintWindow(hwnd, hdc_m, 2)  # PW_RENDERFULLCONTENT
         if not ok:
             return None
         bmi = _BITMAPINFOHEADER(
@@ -102,19 +211,22 @@ def _grab_hwnd_bgr(hwnd: int, w: int, h: int):
             biCompression=0,
         )
         buf = (ctypes.c_ubyte * (w * h * 4))()
-        if not gdi32.GetDIBits(hdc_m, hbmp, 0, h, buf, ctypes.byref(bmi), 0):
+        if not _GDI32.GetDIBits(hdc_m, hbmp, 0, h, buf, ctypes.byref(bmi), 0):
             return None
         return np.frombuffer(buf, dtype=np.uint8).reshape(h, w, 4)[:, :, :3].copy()
     finally:
-        gdi32.SelectObject(hdc_m, old)
-        gdi32.DeleteObject(hbmp)
-        gdi32.DeleteDC(hdc_m)
-        user32.ReleaseDC(hwnd, hdc_w)
+        if hdc_m and old:
+            _GDI32.SelectObject(hdc_m, old)
+        if hbmp:
+            _GDI32.DeleteObject(hbmp)
+        if hdc_m:
+            _GDI32.DeleteDC(hdc_m)
+        _USER32.ReleaseDC(hwnd, hdc_w)
 
 
 def _is_we_tray_running() -> bool:
     try:
-        return bool(ctypes.windll.user32.FindWindowW("WPETrayWindow", None))
+        return bool(_USER32.FindWindowW("WPETrayWindow", None))
     except Exception:
         return False
 
@@ -140,15 +252,14 @@ def _cloak_render_hwnd(hwnd: int, w: int, h: int):
     icon, ZERO focus steal, while PrintWindow(PW_RENDERFULLCONTENT) still captures full
     opaque 1920x1080/1280x720 D3D11 frames!
     """
-    user32 = ctypes.windll.user32
-    style = user32.GetWindowLongW(hwnd, -16)  # GWL_STYLE
-    user32.SetWindowLongW(hwnd, -16, style & ~0x00CF0000)  # clear caption/frame/sysmenu/minmax
-    ex = user32.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
+    style = _USER32.GetWindowLongW(hwnd, -16)  # GWL_STYLE
+    _USER32.SetWindowLongW(hwnd, -16, style & ~0x00CF0000)  # clear caption/frame/sysmenu/minmax
+    ex = _USER32.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
     # WS_EX_LAYERED(0x80000) | WS_EX_NOACTIVATE(0x08000000) | WS_EX_TOOLWINDOW(0x80) | WS_EX_TRANSPARENT(0x20)
-    user32.SetWindowLongW(hwnd, -20, (ex | 0x080800A0) & ~0x00040000)
-    user32.SetLayeredWindowAttributes(hwnd, 0, 0, 2)  # LWA_ALPHA = 2, alpha = 0 (100% invisible!)
+    _USER32.SetWindowLongW(hwnd, -20, (ex | 0x080800A0) & ~0x00040000)
+    _USER32.SetLayeredWindowAttributes(hwnd, 0, 0, 2)  # LWA_ALPHA = 2, alpha = 0 (100% invisible!)
     # Park at HWND_BOTTOM (1) with SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOSENDCHANGING
-    user32.SetWindowPos(hwnd, 1, 0, 0, w, h, 0x0430)
+    _USER32.SetWindowPos(hwnd, 1, 0, 0, w, h, 0x0430)
 
 
 def _close_render_window(we_exe: str):
@@ -166,9 +277,8 @@ def _close_render_window(we_exe: str):
             stderr=subprocess.DEVNULL,
         )
         # Wait until the previous HWND is truly gone so the next scene NEVER inherits a stale frame!
-        user32 = ctypes.windll.user32
         for _ in range(40):
-            if not user32.FindWindowW(None, _WE_WIN_NAME):
+            if not _USER32.FindWindowW(None, _WE_WIN_NAME):
                 break
             time.sleep(0.05)
     except Exception:
@@ -269,13 +379,13 @@ def render_we_live_window(
     if not we_exe or not os.path.isfile(we_exe) or not os.path.isfile(project_json):
         return False, "", ""
 
-    user32 = ctypes.windll.user32
+    user32 = _USER32
     si = subprocess.STARTUPINFO()
     si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     si.wShowWindow = 0
 
     with _WE_WINDOW_LOCK:
-        hook_handle = 0
+        hook_handle = None
         try:
             # Always close any prior preview window first so frame 0 can NEVER leak a previous wallpaper!
             if user32.FindWindowW(None, _WE_WIN_NAME):
@@ -284,16 +394,6 @@ def render_we_live_window(
             # Install a WinEventHook (EVENT_OBJECT_CREATE..EVENT_OBJECT_SHOW) BEFORE launching WE so
             # we stamp LWA_ALPHA=0 the exact microsecond the HWND is created (ZERO visible flash!).
             found_box = [0]
-            WINEVENTPROC = ctypes.WINFUNCTYPE(
-                None,
-                wintypes.HANDLE,
-                wintypes.DWORD,
-                wintypes.HWND,
-                wintypes.LONG,
-                wintypes.LONG,
-                wintypes.DWORD,
-                wintypes.DWORD,
-            )
 
             def _on_win_event(_h_hook, _event, ev_hwnd, id_obj, _id_child, _tid, _ms):
                 if id_obj != 0 or not ev_hwnd:
@@ -306,9 +406,8 @@ def render_we_live_window(
                 except Exception:
                     pass
 
-            cb_ref = WINEVENTPROC(_on_win_event)
-            user32.SetWinEventHook.restype = wintypes.HANDLE
-            hook_handle = user32.SetWinEventHook(0x8000, 0x8002, 0, cb_ref, 0, 0, 0)
+            cb_ref = _WINEVENTPROC(_on_win_event)
+            hook_handle = user32.SetWinEventHook(0x8000, 0x8002, None, cb_ref, 0, 0, 0)
 
             subprocess.Popen(
                 [
@@ -431,19 +530,22 @@ def render_we_live_window(
                 frames_rgb.append(Image.fromarray(cv2.cvtColor(sm, cv2.COLOR_BGR2RGB)))
 
             if len(frames_rgb) >= 8 and anim_out_path:
-                tmp = anim_out_path + ".tmp"
-                frames_rgb[0].save(
-                    tmp,
-                    format="WEBP",
-                    save_all=True,
-                    append_images=frames_rgb[1:],
-                    duration=80,
-                    loop=0,
-                    quality=82,
-                    method=2,
-                )
-                os.replace(tmp, anim_out_path)
-                saved_anim = anim_out_path
+                tmp = _unique_tmp(anim_out_path)
+                try:
+                    frames_rgb[0].save(
+                        tmp,
+                        format="WEBP",
+                        save_all=True,
+                        append_images=frames_rgb[1:],
+                        duration=80,
+                        loop=0,
+                        quality=82,
+                        method=2,
+                    )
+                    os.replace(tmp, anim_out_path)
+                    saved_anim = anim_out_path
+                finally:
+                    _cleanup_tmp(tmp)
 
             return (saved_ext != "" and saved_anim != ""), saved_ext, saved_anim
         except Exception:
@@ -752,7 +854,7 @@ def _render_web_headless_locked(
             "Emulation.setDeviceMetricsOverride",
             {"width": anim_w, "height": anim_h, "deviceScaleFactor": 1, "mobile": False},
         )
-        file_url = "file:///" + os.path.abspath(html_path).replace("\\", "/")
+        file_url = Path(os.path.abspath(html_path)).as_uri()
         cdp("Page.navigate", {"url": file_url})
 
         # Wait for Canvas/WebGL scene initialization & intro fade-in to settle
@@ -800,19 +902,22 @@ def _render_web_headless_locked(
 
         frames_rgb = [Image.fromarray(cv2.cvtColor(fr, cv2.COLOR_BGR2RGB)) for fr in frames_bgr]
         if anim_out_path and len(frames_rgb) >= 6:
-            tmp = anim_out_path + ".tmp"
-            frames_rgb[0].save(
-                tmp,
-                format="WEBP",
-                save_all=True,
-                append_images=frames_rgb[1:],
-                duration=80,
-                loop=0,
-                quality=82,
-                method=2,
-            )
-            os.replace(tmp, anim_out_path)
-            saved_anim = anim_out_path
+            tmp = _unique_tmp(anim_out_path)
+            try:
+                frames_rgb[0].save(
+                    tmp,
+                    format="WEBP",
+                    save_all=True,
+                    append_images=frames_rgb[1:],
+                    duration=80,
+                    loop=0,
+                    quality=82,
+                    method=2,
+                )
+                os.replace(tmp, anim_out_path)
+                saved_anim = anim_out_path
+            finally:
+                _cleanup_tmp(tmp)
 
         return (saved_ext != "" and saved_anim != ""), saved_ext, saved_anim
     except Exception:
@@ -873,19 +978,22 @@ def enhance_local_gif_to_webp(gif_path: str, anim_out_path: str, target_dim: int
                     sharp = bgr
                 out_frames.append(Image.fromarray(cv2.cvtColor(sharp, cv2.COLOR_BGR2RGB)))
         if len(out_frames) >= 2:
-            tmp = anim_out_path + ".tmp"
-            out_frames[0].save(
-                tmp,
-                format="WEBP",
-                save_all=True,
-                append_images=out_frames[1:],
-                duration=durs,
-                loop=0,
-                quality=82,
-                method=2,
-            )
-            os.replace(tmp, anim_out_path)
-            return anim_out_path
+            tmp = _unique_tmp(anim_out_path)
+            try:
+                out_frames[0].save(
+                    tmp,
+                    format="WEBP",
+                    save_all=True,
+                    append_images=out_frames[1:],
+                    duration=durs,
+                    loop=0,
+                    quality=82,
+                    method=2,
+                )
+                os.replace(tmp, anim_out_path)
+                return anim_out_path
+            finally:
+                _cleanup_tmp(tmp)
     except Exception:
         pass
     return ""
@@ -973,18 +1081,21 @@ def enhance_workshop_gif(ws_id: str, url: str, target_dim: int = 768, max_frames
             save_jpeg_atomic(still_out, first_bgr, is_bgr=True, max_dim=target_dim, quality=92)
 
         if len(out_frames) >= 2:
-            tmp = anim_out + ".tmp"
-            out_frames[0].save(
-                tmp,
-                format="WEBP",
-                save_all=True,
-                append_images=out_frames[1:],
-                duration=durs,
-                loop=0,
-                quality=80,
-                method=2,
-            )
-            os.replace(tmp, anim_out)
+            tmp = _unique_tmp(anim_out)
+            try:
+                out_frames[0].save(
+                    tmp,
+                    format="WEBP",
+                    save_all=True,
+                    append_images=out_frames[1:],
+                    duration=durs,
+                    loop=0,
+                    quality=80,
+                    method=2,
+                )
+                os.replace(tmp, anim_out)
+            finally:
+                _cleanup_tmp(tmp)
             _prune_lru_dir(cdir, max_files=40, max_bytes=20 * 1024 * 1024)
             return {"ok": True, "wsId": safe_id, "animPath": anim_out, "stillPath": still_out, "cached": False}
         elif os.path.isfile(still_out):
@@ -1026,10 +1137,13 @@ def save_jpeg_atomic(out_path: str, pil_or_bgr, is_bgr: bool = False, max_dim: i
         ok, buf = cv2.imencode(".jpg", pil_or_bgr, [cv2.IMWRITE_JPEG_QUALITY, quality])
         if not ok:
             return None
-        tmp = out_path + ".tmp"
-        with open(tmp, "wb") as f:
-            f.write(buf.tobytes())
-        os.replace(tmp, out_path)
+        tmp = _unique_tmp(out_path)
+        try:
+            with open(tmp, "wb") as f:
+                f.write(buf.tobytes())
+            os.replace(tmp, out_path)
+        finally:
+            _cleanup_tmp(tmp)
         return (int(w), int(h))
     else:
         im = pil_or_bgr.convert("RGB")
@@ -1038,9 +1152,12 @@ def save_jpeg_atomic(out_path: str, pil_or_bgr, is_bgr: bool = False, max_dim: i
             sc = max_dim / float(max(w, h))
             im = im.resize((max(1, int(round(w * sc))), max(1, int(round(h * sc)))), Image.Resampling.LANCZOS)
             w, h = im.size
-        tmp = out_path + ".tmp"
-        im.save(tmp, format="JPEG", quality=quality, optimize=True)
-        os.replace(tmp, out_path)
+        tmp = _unique_tmp(out_path)
+        try:
+            im.save(tmp, format="JPEG", quality=quality, optimize=True)
+            os.replace(tmp, out_path)
+        finally:
+            _cleanup_tmp(tmp)
         return (int(w), int(h))
 
 
@@ -1073,13 +1190,17 @@ def lz4_decompress_block(src: bytes, expected_size: int) -> bytes:
         ip += 1
         lit_len = token >> 4
         if lit_len == 15:
-            while ip < n:
+            while True:
+                if ip >= n:
+                    raise ValueError("Corrupt LZ4 block")
                 b = src[ip]
                 ip += 1
                 lit_len += b
                 if b != 255:
                     break
         if lit_len:
+            if ip + lit_len > n:
+                raise ValueError("Corrupt LZ4 block")
             if op + lit_len > len(out):
                 out.extend(b"\x00" * (op + lit_len - len(out)))
             out[op : op + lit_len] = src[ip : ip + lit_len]
@@ -1087,13 +1208,17 @@ def lz4_decompress_block(src: bytes, expected_size: int) -> bytes:
             op += lit_len
         if ip >= n:
             break
+        if ip + 1 >= n:
+            raise ValueError("Corrupt LZ4 block")
         offset = src[ip] | (src[ip + 1] << 8)
         ip += 2
-        if offset == 0:
-            raise ValueError("Invalid LZ4 offset 0")
+        if offset <= 0 or offset > op:
+            raise ValueError("Corrupt LZ4 block")
         match_len = (token & 0x0F) + 4
         if match_len == 19:
-            while ip < n:
+            while True:
+                if ip >= n:
+                    raise ValueError("Corrupt LZ4 block")
                 b = src[ip]
                 ip += 1
                 match_len += b
@@ -1411,19 +1536,22 @@ def extract_video_hd_and_anim(video_path: str, anim_out_path: str = "", make_ani
         saved_anim = ""
         if make_anim and anim_out_path and len(anim_frames) >= 6:
             dur_ms = max(45, min(115, int(round(1000.0 * step / max(1.0, fps)))))
-            tmp = anim_out_path + ".tmp"
-            anim_frames[0].save(
-                tmp,
-                format="WEBP",
-                save_all=True,
-                append_images=anim_frames[1:],
-                duration=dur_ms,
-                loop=0,
-                quality=82,
-                method=2,
-            )
-            os.replace(tmp, anim_out_path)
-            saved_anim = anim_out_path
+            tmp = _unique_tmp(anim_out_path)
+            try:
+                anim_frames[0].save(
+                    tmp,
+                    format="WEBP",
+                    save_all=True,
+                    append_images=anim_frames[1:],
+                    duration=dur_ms,
+                    loop=0,
+                    quality=82,
+                    method=2,
+                )
+                os.replace(tmp, anim_out_path)
+                saved_anim = anim_out_path
+            finally:
+                _cleanup_tmp(tmp)
 
         return best_bgr, saved_anim
     finally:
@@ -1862,8 +1990,9 @@ def build_gallery_thumb_one(img_path: str, force: bool = False) -> dict:
 
     # PIL fallback (AVIF/HEIC/TIFF/exotic PNGs)
     try:
+        from PIL import ImageOps
         with Image.open(p) as im:
-            rgb = im.convert("RGB")
+            rgb = ImageOps.exif_transpose(im).convert("RGB")
             w, h = rgb.size
             need_hd_file = (not is_small_jpg) or max(w, h) > 2560
             out_hd = ""

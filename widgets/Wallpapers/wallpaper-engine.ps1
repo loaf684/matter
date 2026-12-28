@@ -109,17 +109,44 @@ function Ensure-SteamBridgeExe {
     }
     $exePath = Join-Path $outDir "we-steam-bridge.exe"
 
+    # Best-effort prune leftover rotated old binaries
+    Get-ChildItem -LiteralPath $outDir -Filter "we-steam-bridge.old.*.exe" -ErrorAction SilentlyContinue | ForEach-Object {
+        Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+    }
+    $legacyOld = Join-Path $outDir "we-steam-bridge.old.exe"
+    if (Test-Path -LiteralPath $legacyOld) {
+        Remove-Item -LiteralPath $legacyOld -Force -ErrorAction SilentlyContinue
+    }
+
+    $hashFile = "$exePath.sha256"
+    $srcHash = ""
+    try {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $bytes = [System.IO.File]::ReadAllBytes($srcPath)
+            $srcHash = [System.BitConverter]::ToString($sha.ComputeHash($bytes)).Replace("-", "").ToLowerInvariant()
+        } finally {
+            $sha.Dispose()
+        }
+    } catch {}
+
     $needsBuild = $true
     if (Test-Path -LiteralPath $exePath) {
         try {
-            $srcTime = (Get-Item -LiteralPath $srcPath).LastWriteTimeUtc
-            $exeTime = (Get-Item -LiteralPath $exePath).LastWriteTimeUtc
-            if ($exeTime -ge $srcTime -and (Get-Item -LiteralPath $exePath).Length -gt 4096) {
+            $exeLen = (Get-Item -LiteralPath $exePath).Length
+            $savedHash = ""
+            if (Test-Path -LiteralPath $hashFile) {
+                $savedHash = ([System.IO.File]::ReadAllText($hashFile)).Trim().ToLowerInvariant()
+            }
+            if ($exeLen -gt 8192 -and $srcHash -ne "" -and $savedHash -eq $srcHash) {
+                $needsBuild = $false
+            } elseif ($exeLen -gt 8192 -and $srcHash -eq "" -and (Get-Item -LiteralPath $exePath).LastWriteTimeUtc -ge (Get-Item -LiteralPath $srcPath).LastWriteTimeUtc) {
                 $needsBuild = $false
             }
         } catch {}
     }
 
+    $buildOk = (-not $needsBuild)
     if ($needsBuild) {
         $cscCandidates = @(
             "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe",
@@ -133,29 +160,55 @@ function Ensure-SteamBridgeExe {
             $psi.Arguments = "/nologo /platform:x64 /optimize+ /r:System.Drawing.dll `"/out:$tmpExe`" `"$srcPath`""
             $psi.UseShellExecute = $false
             $psi.CreateNoWindow = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
             $p = $null
+            $outEvent = $null
+            $errEvent = $null
             try {
-                $p = [System.Diagnostics.Process]::Start($psi)
-                if ($p) {
-                    if ($p.WaitForExit(15000) -and $p.ExitCode -eq 0 -and (Test-Path -LiteralPath $tmpExe)) {
+                $p = New-Object System.Diagnostics.Process
+                $p.StartInfo = $psi
+                # Drain stdout/stderr asynchronously so warnings never deadlock or corrupt caller JSON stdout
+                $outEvent = Register-ObjectEvent -InputObject $p -EventName OutputDataReceived -Action {}
+                $errEvent = Register-ObjectEvent -InputObject $p -EventName ErrorDataReceived -Action {}
+                if ($p.Start()) {
+                    $p.BeginOutputReadLine()
+                    $p.BeginErrorReadLine()
+                    $exited = $p.WaitForExit(20000)
+                    if ($exited) { $p.WaitForExit() }
+                    if (-not $exited) {
+                        try { $p.Kill() } catch {}
+                    } elseif ($p.ExitCode -eq 0 -and (Test-Path -LiteralPath $tmpExe)) {
                         try {
                             Move-Item -LiteralPath $tmpExe -Destination $exePath -Force -ErrorAction Stop
+                            $buildOk = $true
                         } catch {
-                            $oldExe = Join-Path $outDir "we-steam-bridge.old.exe"
+                            $oldName = "we-steam-bridge.old.$PID.exe"
+                            $oldExe = Join-Path $outDir $oldName
                             Remove-Item -LiteralPath $oldExe -Force -ErrorAction SilentlyContinue
-                            Rename-Item -LiteralPath $exePath -NewName "we-steam-bridge.old.exe" -Force -ErrorAction SilentlyContinue
-                            Move-Item -LiteralPath $tmpExe -Destination $exePath -Force -ErrorAction SilentlyContinue
+                            try {
+                                Rename-Item -LiteralPath $exePath -NewName $oldName -Force -ErrorAction Stop
+                                Move-Item -LiteralPath $tmpExe -Destination $exePath -Force -ErrorAction Stop
+                                $buildOk = $true
+                            } catch {}
                         }
-                    } elseif (Test-Path -LiteralPath $tmpExe) {
-                        Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue
+                        if ($buildOk -and $srcHash -ne "") {
+                            try { [System.IO.File]::WriteAllText($hashFile, $srcHash, [System.Text.UTF8Encoding]::new($false)) } catch {}
+                        }
                     }
                 }
             } catch {} finally {
+                if ($outEvent) { Unregister-Event -SourceIdentifier $outEvent.Name -ErrorAction SilentlyContinue; Remove-Job -Id $outEvent.Id -Force -ErrorAction SilentlyContinue }
+                if ($errEvent) { Unregister-Event -SourceIdentifier $errEvent.Name -ErrorAction SilentlyContinue; Remove-Job -Id $errEvent.Id -Force -ErrorAction SilentlyContinue }
                 if ($p) { $p.Dispose() }
+                if (Test-Path -LiteralPath $tmpExe) {
+                    Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue
+                }
             }
         }
     }
 
+    if ($buildOk -and (Test-Path -LiteralPath $exePath)) { return (Normalize-FullPath $exePath) }
     if (Test-Path -LiteralPath $exePath) { return (Normalize-FullPath $exePath) }
     return ""
 }
@@ -510,9 +563,15 @@ function Set-WeAutostartValue([string]$ConfigPath, [bool]$Value) {
         }
         $outJson = $cfg | ConvertTo-Json -Depth 16
         $tmpCfg = "$ConfigPath.$PID.tmp"
-        [System.IO.File]::WriteAllText($tmpCfg, $outJson, [System.Text.UTF8Encoding]::new($false))
-        Move-Item -LiteralPath $tmpCfg -Destination $ConfigPath -Force
-        return $true
+        try {
+            [System.IO.File]::WriteAllText($tmpCfg, $outJson, [System.Text.UTF8Encoding]::new($false))
+            Move-Item -LiteralPath $tmpCfg -Destination $ConfigPath -Force -ErrorAction Stop
+            return $true
+        } finally {
+            if (Test-Path -LiteralPath $tmpCfg) {
+                Remove-Item -LiteralPath $tmpCfg -Force -ErrorAction SilentlyContinue
+            }
+        }
     } catch {
         return $false
     }
@@ -1312,15 +1371,34 @@ if ($Close) {
     }
     # If caller supplied -SetStatic alongside -Close, re-assert the static wallpaper
     # AFTER WE's live window is gone so WE can never leave a stale backdrop behind!
+    $staticOk = $false
+    $staticFallback = $false
+    $appliedStaticPath = ""
+    $closeDesktopLayout = $null
     if (-not $stillActive -and $SetStatic -ne "") {
         $stTarget = Normalize-FullPath $SetStatic
         if ($stTarget -and (Test-Path -LiteralPath $stTarget -PathType Leaf)) {
-            $fastBridge = Join-Path $env:LOCALAPPDATA "YASB\data\Wallpapers\we-steam-bridge.exe"
-            if (Test-Path -LiteralPath $fastBridge) {
-                if ($we.Exe) {
-                    [void](& $fastBridge --we-exe $we.Exe set-static $stTarget 2>$null)
+            $fastBridge = Ensure-SteamBridgeExe
+            if ($fastBridge -and (Test-Path -LiteralPath $fastBridge)) {
+                $stRaw = if ($we.Exe) {
+                    (& $fastBridge --we-exe $we.Exe set-static $stTarget 2>$null)
                 } else {
-                    [void](& $fastBridge set-static $stTarget 2>$null)
+                    (& $fastBridge set-static $stTarget 2>$null)
+                }
+                if ($stRaw) {
+                    try {
+                        $stObj = ($stRaw -join "`n") | ConvertFrom-Json
+                        if ($stObj) {
+                            $staticOk = [bool]$stObj.ok
+                            $staticFallback = [bool]$stObj.fallback
+                            if ($stObj.appliedPath) { $appliedStaticPath = [string]$stObj.appliedPath }
+                            if ($stObj.desktopLayout) { $closeDesktopLayout = $stObj.desktopLayout }
+                        }
+                    } catch {
+                        $staticFallback = $true
+                    }
+                } else {
+                    $staticFallback = $true
                 }
             } else {
                 if (-not ("YasbStaticWallpaper" -as [type])) {
@@ -1334,14 +1412,30 @@ public static class YasbStaticWallpaper {
 }
 "@
                 }
-                [void][YasbStaticWallpaper]::SystemParametersInfoW(20, 0, $stTarget, 0x01 -bor 0x02)
-                Start-Sleep -Milliseconds 680
+                $staticOk = [bool][YasbStaticWallpaper]::SystemParametersInfoW(20, 0, $stTarget, 0x01 -bor 0x02)
+                if ($staticOk) {
+                    $appliedStaticPath = $stTarget
+                    Start-Sleep -Milliseconds 680
+                } else {
+                    $staticFallback = $true
+                }
             }
         }
     } elseif ($closed -and -not $stillActive) {
         Start-Sleep -Milliseconds 100
     }
-    Write-Output (ConvertTo-AsciiJson @{ ok = $true; closed = $closed; stillActive = $stillActive })
+    $closeOut = @{
+        ok             = $true
+        closed         = $closed
+        stillActive    = $stillActive
+        staticOk       = $staticOk
+        staticFallback = $staticFallback
+        appliedPath    = $appliedStaticPath
+    }
+    if ($null -ne $closeDesktopLayout) {
+        $closeOut["desktopLayout"] = $closeDesktopLayout
+    }
+    Write-Output (ConvertTo-AsciiJson $closeOut)
     return
 }
 
@@ -1391,6 +1485,33 @@ if ($Apply) {
         Start-Sleep -Milliseconds 500
     }
 
+    # Probe live WE window + physical monitor count BEFORE openWallpaper so wait-we-settle
+    # holds TransitionOverlay until WE finishes its full internal WPEUIFadeWindow crossfade!
+    $bridgeExe = Ensure-SteamBridgeExe
+    $wasActive = $false
+    $beforeHwnd = [int64]0
+    $actualMonCount = 0
+    $applyDesktopLayout = $null
+    if ($bridgeExe -and (Test-Path -LiteralPath $bridgeExe)) {
+        try {
+            $probeRaw = & $bridgeExe probe-active 2>$null
+            if ($probeRaw) {
+                $probeObj = ($probeRaw -join "`n") | ConvertFrom-Json
+                if ($probeObj -and $probeObj.ok) {
+                    $wasActive = [bool]$probeObj.active
+                    if ($null -ne $probeObj.hwnd) { $beforeHwnd = [int64]$probeObj.hwnd }
+                    if ($probeObj.desktopLayout) {
+                        $applyDesktopLayout = $probeObj.desktopLayout
+                        if ($probeObj.desktopLayout.monitors) {
+                            $actualMonCount = @($probeObj.desktopLayout.monitors).Count
+                        }
+                    }
+                }
+            }
+        } catch {}
+    }
+    $effScreenCount = if ($actualMonCount -gt 0) { $actualMonCount } else { $ScreenCount }
+
     # Snapshot current active directory & WE browse transition duration BEFORE openWallpaper
     $targetDir = (Split-Path -Parent $target).TrimEnd('\', '/').ToLowerInvariant()
     $prevActiveInfo = Get-ActiveWeFromConfig $we.ConfigPath
@@ -1401,8 +1522,23 @@ if ($Apply) {
             $cfgObj = [System.IO.File]::ReadAllText($we.ConfigPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
             $uEnt = Get-WeUserConfigEntry $cfgObj
             $bt = if ($uEnt -and $uEnt.general -and $uEnt.general.user) { $uEnt.general.user.browsetransition } else { $null }
-            if ($bt -and [string]$bt.transition -ne "-1" -and $bt.transitiontime) {
-                $weFadeMs = [Math]::Min(1200, [Math]::Max(0, [int]$bt.transitiontime))
+            # Fallback: if Get-WeUserConfigEntry picked an incomplete profile (e.g. `lutfa` vs `lutfan`),
+            # read browsetransition from the profile that actually owns selectedwallpapers.
+            if (-not $bt -or $null -eq $bt.transition -or [string]$bt.transition -eq "") {
+                foreach ($prop in $cfgObj.PSObject.Properties) {
+                    if ($prop.Name -eq '?installdirectory') { continue }
+                    $cand = $prop.Value
+                    $candSel = if ($cand -and $cand.general -and $cand.general.wallpaperconfig) { $cand.general.wallpaperconfig.selectedwallpapers } else { $null }
+                    $candBt = if ($cand -and $cand.general -and $cand.general.user) { $cand.general.user.browsetransition } else { $null }
+                    if ($candSel -and ($candSel.PSObject.Properties | Where-Object { $_.Value -and $_.Value.file }) -and $candBt) {
+                        $bt = $candBt
+                        break
+                    }
+                }
+            }
+            if ($bt -and $null -ne $bt.transition -and [string]$bt.transition -ne "" -and [string]$bt.transition -ne "-1") {
+                $rawFade = if ($null -ne $bt.transitiontime -and [int]$bt.transitiontime -gt 0) { [int]$bt.transitiontime } else { 1000 }
+                $weFadeMs = [Math]::Min(3000, [Math]::Max(0, $rawFade))
             }
         }
     } catch {}
@@ -1412,8 +1548,8 @@ if ($Apply) {
     $sendOpen = {
         if ($Monitor -ge 0) {
             & $we.Exe -control openWallpaper -file $target -monitor "$Monitor" 2>$null
-        } elseif ($ScreenCount -gt 1) {
-            for ($m = 0; $m -lt $ScreenCount; $m++) {
+        } elseif ($effScreenCount -gt 1) {
+            for ($m = 0; $m -lt $effScreenCount; $m++) {
                 & $we.Exe -control openWallpaper -file $target -monitor "$m" 2>$null
             }
         } else {
@@ -1442,7 +1578,7 @@ if ($Apply) {
                 & $we.Exe -control play 2>$null
                 Start-Sleep -Milliseconds 650
                 & $sendOpen
-            } elseif ($retries -lt 3 -and ($wait -eq 5 -or $wait -eq 16 -or $wait -eq 24)) {
+            } elseif ($retries -lt 2 -and ($wait -eq 12 -or $wait -eq 22)) {
                 $retries++
                 & $sendOpen
             }
@@ -1455,38 +1591,54 @@ if ($Apply) {
             if (-not $played -and $wait -ge 7) {
                 $played = $true
                 & $we.Exe -control play 2>$null
-            } elseif ($played -and $retries -lt 3 -and ($wait -eq 16 -or $wait -eq 25)) {
+            } elseif ($played -and $retries -lt 2 -and ($wait -eq 12 -or $wait -eq 22)) {
                 $retries++
                 & $sendOpen
             }
         }
     }
-    # Let WE finish its internal browse fade / shader init cleanly BEHIND our opaque TransitionOverlay!
-    $settleMs = if ($weFadeMs -gt 0) { [Math]::Min(1100, [Math]::Max(420, [int]($weFadeMs * 0.72))) } else { 360 }
-    Start-Sleep -Milliseconds $settleMs
 
-    # Only send pause/mute when actually enabled (never spam redundant play/unmute causing reentrant drops!)
-    if ($Paused) {
-        & $we.Exe -control pause 2>$null
-    }
+    # Resolve target project metadata (type + preview) BEFORE settling so mute/pause run first
+    $dir = Split-Path -Parent $target
+    $metaType = ""
+    $metaDecl = ""
+    try {
+        $meta = [System.IO.File]::ReadAllText($target, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+        if ($meta.type) { $metaType = ([string]$meta.type).Trim().ToLowerInvariant() }
+        if ($meta.preview) { $metaDecl = [string]$meta.preview }
+    } catch {}
+    $extraMs = if ($metaType -eq "web" -or $metaType -eq "application") { 250 } else { 0 }
+
+    # Send mute/pause BEFORE settle so the user never hears a pop or sees an unpaused frame when overlay fades
     if ($Muted) {
         & $we.Exe -control mute 2>$null
     }
+    if ($Paused) {
+        & $we.Exe -control pause 2>$null
+    }
+
+    # Wait until WE finishes its FULL internal WPEUIFadeWindow crossfade & DWM swaps frames
+    # BEHIND our opaque TransitionOverlay (eliminates Live-to-Live previous-wallpaper flicker!)
+    if ($bridgeExe -and (Test-Path -LiteralPath $bridgeExe)) {
+        try {
+            [void](& $bridgeExe wait-we-settle --fade-ms $weFadeMs --was-active $(if ($wasActive) { 1 } else { 0 }) --before-hwnd $beforeHwnd --extra-ms $extraMs 2>$null)
+        } catch {
+            $fallbackMs = if ($weFadeMs -gt 0) { $weFadeMs + 750 + $extraMs } else { 680 + $extraMs }
+            Start-Sleep -Milliseconds $fallbackMs
+        }
+    } else {
+        $fallbackMs = if ($weFadeMs -gt 0) { $weFadeMs + 750 + $extraMs } else { 680 + $extraMs }
+        Start-Sleep -Milliseconds $fallbackMs
+    }
 
     # Resolve HD preview first for Matugen
-    $dir = Split-Path -Parent $target
     $hdForApply = Get-WeHdPreviewInfo $dir
     $previewToUse = if ($hdForApply -and $hdForApply.Path) {
         $hdForApply.Path
     } elseif ($Preview -and (Test-Path -LiteralPath $Preview)) {
         Normalize-FullPath $Preview
     } else {
-        $decl = ""
-        try {
-            $meta = [System.IO.File]::ReadAllText($target, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
-            $decl = [string]$meta.preview
-        } catch {}
-        Resolve-PreviewPath $dir $decl
+        Resolve-PreviewPath $dir $metaDecl
     }
 
     $matugenRan = $false
@@ -1498,12 +1650,16 @@ if ($Apply) {
         }
     }
 
-    Write-Output (ConvertTo-AsciiJson @{
+    $applyOut = @{
         ok                = $true
         activeProjectPath = $target
         previewPath       = $previewToUse
         matugenRan        = $matugenRan
-    })
+    }
+    if ($null -ne $applyDesktopLayout) {
+        $applyOut["desktopLayout"] = $applyDesktopLayout
+    }
+    Write-Output (ConvertTo-AsciiJson $applyOut)
     return
 }
 
@@ -1619,8 +1775,63 @@ function Get-SubscribedWorkshopInfo([string]$WeDir, $SteamLibs) {
     }
 }
 
+function Get-DesktopWallpaperLayout([string]$BridgeExe) {
+    if ($BridgeExe -and (Test-Path -LiteralPath $BridgeExe)) {
+        try {
+            $raw = & $BridgeExe desktop-layout 2>$null
+            if ($raw) {
+                $obj = $raw | ConvertFrom-Json
+                if ($obj -and $obj.ok -and $obj.desktopLayout) {
+                    return $obj.desktopLayout
+                }
+            }
+        } catch {}
+    }
+    $fitMode = "fill"
+    $maxVd = 0
+    $maxMon = 0
+    $pano = 2.22
+    $bgHex = "#000000"
+    try {
+        $dp = Get-ItemProperty "HKCU:\Control Panel\Desktop" -ErrorAction SilentlyContinue
+        if ($dp) {
+            $tile = ([string]$dp.TileWallpaper).Trim()
+            $style = ([string]$dp.WallpaperStyle).Trim()
+            if ($tile -eq "1") { $fitMode = "tile" }
+            elseif ($style -eq "0") { $fitMode = "center" }
+            elseif ($style -eq "2") { $fitMode = "stretch" }
+            elseif ($style -eq "6") { $fitMode = "fit" }
+            elseif ($style -eq "22") { $fitMode = "span" }
+            else { $fitMode = "fill" }
+            if ($null -ne $dp.MaxVirtualDesktopDimension) { $maxVd = [int]$dp.MaxVirtualDesktopDimension }
+            if ($null -ne $dp.MaxMonitorDimension) { $maxMon = [int]$dp.MaxMonitorDimension }
+            if ($null -ne $dp.PanoramaThreshold -and [int]$dp.PanoramaThreshold -gt 0) { $pano = [double]$dp.PanoramaThreshold / 1000.0 }
+        }
+    } catch {}
+    try {
+        $bgRaw = [string]((Get-ItemProperty "HKCU:\Control Panel\Colors" -ErrorAction SilentlyContinue).Background)
+        $parts = $bgRaw.Trim() -split '\s+'
+        if ($parts.Length -ge 3) {
+            $r = [Math]::Max(0, [Math]::Min(255, [int]$parts[0]))
+            $g = [Math]::Max(0, [Math]::Min(255, [int]$parts[1]))
+            $b = [Math]::Max(0, [Math]::Min(255, [int]$parts[2]))
+            $bgHex = ("#{0:X2}{1:X2}{2:X2}" -f $r, $g, $b)
+        }
+    } catch {}
+    return @{
+        fitMode           = $fitMode
+        bgColor           = $bgHex
+        maxVirtualDesktop = $maxVd
+        maxMonitor        = $maxMon
+        panoramaThreshold = $pano
+        monitors          = @()
+        virtualRect       = $null
+    }
+}
+
 # ── Default / -Scan mode ─────────────────────────────────────────────────────
 $bridgeExe = Ensure-SteamBridgeExe
+$desktopLayout = Get-DesktopWallpaperLayout $bridgeExe
 $steamRunning = [bool](Get-Process -Name "steam" -ErrorAction SilentlyContinue)
 $staticRegWp = ""
 try {
@@ -1641,6 +1852,7 @@ if (-not $we.Installed) {
         configPath          = ""
         steamBridgePath     = $bridgeExe
         staticWallpaperPath = $staticRegWp
+        desktopLayout       = $desktopLayout
         workshopCachePath   = ""
         subscriptionsPath   = ""
         activeDir           = ""
@@ -1738,6 +1950,7 @@ Write-Output (ConvertTo-AsciiJson @{
     configPath          = $we.ConfigPath
     steamBridgePath     = $bridgeExe
     staticWallpaperPath = $staticRegWp
+    desktopLayout       = $desktopLayout
     workshopCachePath   = $subInfo.WorkshopCachePath
     subscriptionsPath = $subInfo.SubscriptionsPath
     activeDir         = if ($activeWindow) { $activeInfo.ActiveDir } else { "" }

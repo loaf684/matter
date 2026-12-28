@@ -463,8 +463,8 @@ Label {
             setTimerPreset(total)
     }
 
-    // Alarm sound on timeout: timer-ring.ps1 loops a Windows alarm wav through
-    // the wscript launcher (no console window); stopRing ends it by PID file
+    // Alarm sound on timeout: timer-ring.ps1 loops a Windows alarm wav directly
+    // via YASB Process (CREATE_NO_WINDOW) so stopRing() kills it immediately
     property bool timerRinging: false
 
     function widgetFile(name: string): string {
@@ -474,24 +474,19 @@ Label {
 
     function ringTimer() {
         const script = widgetFile("timer-ring.ps1")
-        const launcher = widgetFile("timer-ring.vbs")
-        if (script === "" || launcher === "" || timerRing.running)
+        if (script === "" || timerRing.running)
             return
         timerRinging = true
-        timerRing.command = ["wscript", "//B", launcher, script]
+        timerRing.command = ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", script]
         timerRing.run()
     }
 
     function stopRing() {
-        if (!timerRinging)
+        if (!timerRinging && !timerRing.running)
             return
         timerRinging = false
-        const script = widgetFile("timer-ring.ps1")
-        const launcher = widgetFile("timer-ring.vbs")
-        if (script === "" || launcher === "" || timerRingStop.running)
-            return
-        timerRingStop.command = ["wscript", "//B", launcher, script, "-Stop"]
-        timerRingStop.run()
+        if (timerRing.running)
+            timerRing.kill()
     }
 
     function alertTimerTimeout() {
@@ -583,13 +578,6 @@ Label {
         timeout: 90000
         onFinished: clock.timerRinging = false
         onFailed: clock.timerRinging = false
-    }
-
-    Process {
-        id: timerRingStop
-
-        format: "none"
-        timeout: 10000
     }
 
     Timer {
@@ -1099,7 +1087,10 @@ Label {
                             font.weight: 600
                             validator: RegularExpressionValidator { regularExpression: /^\d{0,3}(:\d{0,2})?$/ }
                             background: Rectangle { color: "transparent" }
-                            onEditingFinished: clock.timerEditing = false
+                            onEditingFinished: {
+                                clock.timerEditing = false
+                                clock.timerEditDirty = false
+                            }
                             onTextEdited: clock.timerEditDirty = true
                             Keys.onReturnPressed: clock.applyTimerEdit()
                             Keys.onEnterPressed: clock.applyTimerEdit()

@@ -31,6 +31,15 @@ Window {
     property real subjectScore: 0.75
     property var oldColorGrid: null
     property var newColorGrid: null
+    property var desktopLayout: null
+    property bool oldIsStatic: false
+    property int newOrigWidth: 0
+    property int newOrigHeight: 0
+    property int oldOrigWidth: 0
+    property int oldOrigHeight: 0
+    readonly property color desktopBgColor: (desktopLayout && desktopLayout.bgColor) ? desktopLayout.bgColor : "#000000"
+    // Caps decoded GPU textures at <=64 MB (under Qt 6's 128 MB QImageReader limit) without ever upscaling smaller images
+    readonly property size maxTexSourceSize: Qt.size(4096, 4096)
 
     property real progress: 0
     property bool active: false
@@ -88,14 +97,167 @@ Window {
         return raw
     }
 
-    function coverMatrix(iw: real, ih: real, tw: real, th: real): matrix4x4 {
-        if (iw <= 0 || ih <= 0 || tw <= 0 || th <= 0)
+    function _monitorsTileRectangle(mons: var): bool {
+        if (!mons || mons.length < 2)
+            return false
+        const w0 = Number(mons[0].w || 0), h0 = Number(mons[0].h || 0)
+        if (w0 <= 0 || h0 <= 0)
+            return false
+        let minX = Number(mons[0].x || 0), minY = Number(mons[0].y || 0)
+        let maxX = minX + w0, maxY = minY + h0
+        let area = 0
+        for (let i = 0; i < mons.length; i++) {
+            const mx = Number(mons[i].x || 0), my = Number(mons[i].y || 0)
+            const mw = Number(mons[i].w || 0), mh = Number(mons[i].h || 0)
+            if (mw !== w0 || mh !== h0)
+                return false
+            if (mx < minX) minX = mx
+            if (my < minY) minY = my
+            if (mx + mw > maxX) maxX = mx + mw
+            if (my + mh > maxY) maxY = my + mh
+            area += mw * mh
+        }
+        return area === (maxX - minX) * (maxY - minY)
+    }
+
+    function _transcodeSize(iw: int, ih: int, layout: var): var {
+        if (iw <= 0 || ih <= 0 || !layout)
+            return { w: iw, h: ih }
+        const maxVd = Number(layout.maxVirtualDesktop || 0)
+        const maxMon = Number(layout.maxMonitor || 0)
+        if (maxVd <= 0 || maxMon <= 0)
+            return { w: iw, h: ih }
+        const aspect = iw / ih
+        const limit = Math.max(maxVd, Math.floor(Math.max(maxMon * aspect, maxMon / aspect)))
+        if (iw <= limit && ih <= limit)
+            return { w: iw, h: ih }
+        return {
+            w: Math.max(1, Math.min(limit, Math.floor((limit / ih) * iw))),
+            h: Math.max(1, Math.min(limit, Math.floor((limit / iw) * ih)))
+        }
+    }
+
+    // Exact Windows 10/11 static wallpaper placement (Fill/Span 1/3 vertical anchor, Fit, Stretch, Center, Tile, Autospan, Transcode cap)
+    function computePlacementRect(iw: real, ih: real, origW: int, origH: int, stageW: real, stageH: real, isStatic: bool): var {
+        if (stageW <= 0 || stageH <= 0)
+            return { x: 0, y: 0, w: Math.max(1, stageW), h: Math.max(1, stageH), tiled: false, tileW: Math.max(1, stageW), tileH: Math.max(1, stageH), coversStage: true }
+        const effW = iw > 0 ? iw : (origW > 0 ? origW : stageW)
+        const effH = ih > 0 ? ih : (origH > 0 ? origH : stageH)
+        if (!isStatic) {
+            const sc = Math.max(stageW / Math.max(1, effW), stageH / Math.max(1, effH))
+            const dw = effW * sc
+            const dh = effH * sc
+            return { x: (stageW - dw) * 0.5, y: (stageH - dh) * 0.5, w: dw, h: dh, tiled: false, tileW: dw, tileH: dh, coversStage: true }
+        }
+
+        const layout = overlay.desktopLayout
+        const dpr = Math.max(1.0, Screen.devicePixelRatio || 1.0)
+        const estX = Math.round(overlay.x * dpr)
+        const estY = Math.round(overlay.y * dpr)
+        const estW = Math.max(1, Math.round(stageW * dpr))
+        const estH = Math.max(1, Math.round(stageH * dpr))
+
+        const mons = (layout && Array.isArray(layout.monitors)) ? layout.monitors : []
+        let mx = estX, my = estY, mw = estW, mh = estH
+        if (mons.length === 1 && Number(mons[0].w || 0) > 0 && Number(mons[0].h || 0) > 0) {
+            mx = Number(mons[0].x || 0); my = Number(mons[0].y || 0)
+            mw = Number(mons[0].w); mh = Number(mons[0].h)
+        } else if (mons.length > 1) {
+            let bestDist = 1e12
+            for (let i = 0; i < mons.length; i++) {
+                const m = mons[i]
+                if (!m || Number(m.w || 0) <= 0 || Number(m.h || 0) <= 0)
+                    continue
+                const dist = Math.abs(Number(m.x || 0) - estX) + Math.abs(Number(m.y || 0) - estY)
+                if (dist < bestDist) {
+                    bestDist = dist
+                    mx = Number(m.x || 0); my = Number(m.y || 0)
+                    mw = Number(m.w); mh = Number(m.h)
+                }
+            }
+        }
+
+        const vr = (layout && layout.virtualRect && Number(layout.virtualRect.w || 0) > 0 && Number(layout.virtualRect.h || 0) > 0)
+            ? layout.virtualRect
+            : { x: mx, y: my, w: mw, h: mh }
+        const vx = Number(vr.x || 0), vy = Number(vr.y || 0), vw = Number(vr.w || mw), vh = Number(vr.h || mh)
+
+        const scaleX = stageW / Math.max(1, mw)
+        const scaleY = stageH / Math.max(1, mh)
+
+        const sameOrient = origW > 0 && origH > 0 && ((origW >= origH) === (effW >= effH))
+        const srcW = sameOrient ? origW : Math.max(1, Math.round(effW))
+        const srcH = sameOrient ? origH : Math.max(1, Math.round(effH))
+        const tc = _transcodeSize(srcW, srcH, layout)
+        const tw = Math.max(1, tc.w)
+        const th = Math.max(1, tc.h)
+
+        const mode = (layout && layout.fitMode) ? String(layout.fitMode) : "fill"
+        const panoThresh = (layout && Number(layout.panoramaThreshold) > 0) ? Number(layout.panoramaThreshold) : 2.22
+        const autoSpan = (mode === "fill" || mode === "fit") && _monitorsTileRectangle(mons) && tw >= th && (tw / th) > panoThresh
+
+        let px = 0, py = 0, pw = mw, ph = mh
+        let tiled = false
+        let tileW = stageW, tileH = stageH
+
+        if (mode === "stretch") {
+            px = 0; py = 0; pw = mw; ph = mh
+        } else if (mode === "tile") {
+            const remX = (vx - mx) % tw
+            const remY = (vy - my) % th
+            const offX = remX > 0 ? (remX - tw) : remX
+            const offY = remY > 0 ? (remY - th) : remY
+            px = offX; py = offY
+            pw = mw - offX; ph = mh - offY
+            tiled = true
+            tileW = tw * scaleX
+            tileH = th * scaleY
+        } else if (mode === "center") {
+            pw = tw; ph = th
+            px = Math.trunc((mw - pw) / 2)
+            py = Math.trunc((mh - ph) / 2)
+        } else if (mode === "fit") {
+            const ax = autoSpan ? vx : mx, ay = autoSpan ? vy : my
+            const aw = autoSpan ? vw : mw, ah = autoSpan ? vh : mh
+            const s = Math.min(aw / tw, ah / th)
+            pw = Math.max(1, Math.floor(tw * s + 0.5))
+            ph = Math.max(1, Math.floor(th * s + 0.5))
+            px = Math.trunc((aw - pw) / 2) + (ax - mx)
+            py = Math.trunc((ah - ph) / 2) + (ay - my)
+        } else {
+            // Fill (10) & Span (22): horizontal center (1/2), vertical top-third (1/3) matching Windows CWallpaperRenderer!
+            const useSpan = mode === "span" || autoSpan
+            const ax = useSpan ? vx : mx, ay = useSpan ? vy : my
+            const aw = useSpan ? vw : mw, ah = useSpan ? vh : mh
+            const s = Math.max(aw / tw, ah / th)
+            pw = Math.max(1, Math.floor(tw * s + 0.5))
+            ph = Math.max(1, Math.floor(th * s + 0.5))
+            px = Math.trunc((aw - pw) / 2) + (ax - mx)
+            py = Math.round((ah - ph) / 3) + (ay - my)
+        }
+
+        const coversStage = tiled || (px <= 0 && py <= 0 && (px + pw) >= mw && (py + ph) >= mh)
+        return {
+            x: px * scaleX,
+            y: py * scaleY,
+            w: pw * scaleX,
+            h: ph * scaleY,
+            tiled: tiled,
+            tileW: tiled ? tileW : (pw * scaleX),
+            tileH: tiled ? tileH : (ph * scaleY),
+            coversStage: coversStage
+        }
+    }
+
+    function rectMatrix(iw: real, ih: real, rect: var): matrix4x4 {
+        if (iw <= 0 || ih <= 0 || !rect || rect.w <= 0 || rect.h <= 0)
             return Qt.matrix4x4()
         const dpr = Math.max(1.0, Screen.devicePixelRatio || 1.0)
-        const sc = Math.max((tw * dpr) / iw, (th * dpr) / ih)
-        const ox = (tw - (iw / dpr) * sc) * 0.5
-        const oy = (th - (ih / dpr) * sc) * 0.5
-        return Qt.matrix4x4(sc, 0, 0, ox, 0, sc, 0, oy, 0, 0, 1, 0, 0, 0, 0, 1)
+        const tw = rect.tiled ? Math.max(1, rect.tileW || rect.w) : rect.w
+        const th = rect.tiled ? Math.max(1, rect.tileH || rect.h) : rect.h
+        const sx = (tw * dpr) / iw
+        const sy = (th * dpr) / ih
+        return Qt.matrix4x4(sx, 0, 0, rect.x, 0, sy, 0, rect.y, 0, 0, 1, 0, 0, 0, 0, 1)
     }
 
     function _parseHexRgb(hex: string): var {
@@ -155,7 +317,7 @@ Window {
     }
 
     function _stageImagesReady(): bool {
-        if (!_imgReady(newTex, overlay.newUrl))
+        if (!_imgReady(newGpuWrap, overlay.newUrl))
             return false
         if (!_imgReady(finalHoldImg, overlay.newUrl))
             return false
@@ -163,15 +325,13 @@ Window {
             return false
         if ((overlay.mode === "slat-turn" || overlay.mode === "circle-crop"
                 || overlay.mode === "subject-scan" || overlay.mode === "photo-cutout")
-            && !_imgReady(oldTex, overlay.oldUrl))
+            && !_imgReady(oldGpuWrap, overlay.oldUrl))
             return false
         if ((overlay.mode === "directional" || overlay.mode === "directional-scaled") && !_imgReady(dirOldImg, overlay.oldUrl))
             return false
-        if ((overlay.mode === "drawing" || overlay.mode === "edge-transition") && !_imgReady(sketchTex, overlay.sketchUrl))
+        if ((overlay.mode === "drawing" || overlay.mode === "edge-transition") && !_imgReady(sketchGpuWrap, overlay.sketchUrl))
             return false
-        if ((overlay.mode === "subject-scan" || overlay.mode === "photo-cutout"
-                || overlay.mode === "drawing" || overlay.mode === "edge-transition" || overlay.mode === "iris")
-            && !_imgReady(cutoutTex, overlay.cutoutUrl))
+        if (stage.usesCutout && !_imgReady(cutoutGpuWrap, overlay.cutoutUrl))
             return false
         return true
     }
@@ -244,6 +404,14 @@ Window {
         overlay.subjectScore = (typeof opts.subjectScore === "number") ? opts.subjectScore : 0.75
         overlay.oldColorGrid = opts.oldColorGrid || null
         overlay.newColorGrid = opts.newColorGrid || null
+        if (opts.desktopLayout && typeof opts.desktopLayout === "object")
+            overlay.desktopLayout = opts.desktopLayout
+        overlay.oldIsStatic = !!opts.oldIsStatic
+        overlay.newOrigWidth = Number(opts.newOrigWidth || 0)
+        overlay.newOrigHeight = Number(opts.newOrigHeight || 0)
+        overlay.oldOrigWidth = Number(opts.oldOrigWidth || 0)
+        overlay.oldOrigHeight = Number(opts.oldOrigHeight || 0)
+        overlay.isLiveCommit = !!opts.isLiveCommit
 
         overlay.oldUrl = nextOldUrl
         overlay.newUrl = nextNewUrl
@@ -253,7 +421,6 @@ Window {
         overlay.progress = 0
         overlay.committed = false
         overlay.waitForCommit = !!opts.waitForCommit
-        overlay.isLiveCommit = !!opts.isLiveCommit
         overlay.commitFinished = !overlay.waitForCommit
         overlay.commitToken = opts.commitToken || 0
         overlay.animDone = false
@@ -291,7 +458,7 @@ Window {
     }
 
     function notifyCommitDone(token: int) {
-        if (token > 0 && overlay.commitToken > 0 && token !== overlay.commitToken)
+        if (overlay.waitForCommit && token !== overlay.commitToken)
             return
         overlay.commitFinished = true
         if (overlay.active && overlay.animDone && !finishFade.running)
@@ -492,7 +659,7 @@ Window {
 
     Timer {
         id: holdTimeoutTimer
-        interval: 9000
+        interval: overlay.isLiveCommit ? 15000 : 9000
         repeat: false
         onTriggered: {
             overlay.commitFinished = true
@@ -538,6 +705,50 @@ Window {
 
     onProgressChanged: _repaintCanvases()
 
+    component WallpaperPlane: Item {
+        id: wpPlane
+
+        property url source: ""
+        property var placement: null
+        property bool cacheImage: true
+        property bool showBackground: true
+        property alias status: wpImg.status
+        property alias implicitImageWidth: wpImg.implicitWidth
+        property alias implicitImageHeight: wpImg.implicitHeight
+        property alias imageItem: wpImg
+
+        readonly property bool isTiled: !!(placement && placement.tiled)
+        readonly property real tileScaleX: isTiled && wpImg.implicitWidth > 0 ? Math.max(0.05, (placement.tileW || wpImg.implicitWidth) / wpImg.implicitWidth) : 1.0
+        readonly property real tileScaleY: isTiled && wpImg.implicitHeight > 0 ? Math.max(0.05, (placement.tileH || wpImg.implicitHeight) / wpImg.implicitHeight) : 1.0
+
+        clip: true
+
+        Rectangle {
+            anchors.fill: parent
+            color: overlay.desktopBgColor
+            visible: wpPlane.showBackground && (!wpPlane.placement || !wpPlane.placement.coversStage)
+        }
+
+        Image {
+            id: wpImg
+            x: wpPlane.placement ? wpPlane.placement.x : 0
+            y: wpPlane.placement ? wpPlane.placement.y : 0
+            width: wpPlane.placement ? (wpPlane.isTiled ? (wpPlane.placement.w / wpPlane.tileScaleX) : wpPlane.placement.w) : wpPlane.width
+            height: wpPlane.placement ? (wpPlane.isTiled ? (wpPlane.placement.h / wpPlane.tileScaleY) : wpPlane.placement.h) : wpPlane.height
+            source: wpPlane.source
+            sourceSize: overlay.maxTexSourceSize
+            autoTransform: true
+            fillMode: wpPlane.isTiled ? Image.Tile : Image.Stretch
+            smooth: true
+            cache: wpPlane.cacheImage
+            asynchronous: false
+            transform: Scale {
+                xScale: wpPlane.tileScaleX
+                yScale: wpPlane.tileScaleY
+            }
+        }
+    }
+
     // ── ROOT STAGE ──────────────────────────────────────────────────────────
     Item {
         id: stage
@@ -547,17 +758,35 @@ Window {
 
         readonly property real p: overlay.progress
         readonly property bool showBody: !overlay.inFinalHold
+        readonly property var newRect: overlay.computePlacementRect(
+            newGpuWrap.implicitImageWidth > 0 ? newGpuWrap.implicitImageWidth : finalHoldImg.implicitImageWidth,
+            newGpuWrap.implicitImageHeight > 0 ? newGpuWrap.implicitImageHeight : finalHoldImg.implicitImageHeight,
+            overlay.newOrigWidth,
+            overlay.newOrigHeight,
+            width,
+            height,
+            !overlay.isLiveCommit
+        )
+        readonly property var oldRect: overlay.computePlacementRect(
+            oldImg.implicitImageWidth > 0 ? oldImg.implicitImageWidth : oldGpuWrap.implicitImageWidth,
+            oldImg.implicitImageHeight > 0 ? oldImg.implicitImageHeight : oldGpuWrap.implicitImageHeight,
+            overlay.oldOrigWidth,
+            overlay.oldOrigHeight,
+            width,
+            height,
+            overlay.oldIsStatic
+        )
+        readonly property bool newShapeNeedsComposite: !newRect.coversStage || newRect.tiled
+        readonly property bool oldShapeNeedsComposite: !oldRect.coversStage || oldRect.tiled
 
-        // Aspect-cover remapped subject bbox + true focal center so HUD, sticker card & iris lock 1:1 on any aspect ratio
+        // Windows-placement-remapped subject bbox + true focal center so HUD, sticker card & iris lock 1:1 on any aspect ratio/style
         readonly property var mappedBbox: {
             const b = overlay.bbox || { x: 0.25, y: 0.14, w: 0.50, h: 0.78, cx: 0.50, cy: 0.48 }
-            const iw = newTex.implicitWidth > 0 ? newTex.implicitWidth : width
-            const ih = newTex.implicitHeight > 0 ? newTex.implicitHeight : height
-            const sc = Math.max(width / Math.max(1, iw), height / Math.max(1, ih))
-            const dw = iw * sc
-            const dh = ih * sc
-            const ox = (width - dw) * 0.5
-            const oy = (height - dh) * 0.5
+            const r = stage.newRect
+            const dw = (r && r.w > 0) ? (r.tiled ? (r.tileW || r.w) : r.w) : width
+            const dh = (r && r.h > 0) ? (r.tiled ? (r.tileH || r.h) : r.h) : height
+            const ox = r ? r.x : 0
+            const oy = r ? r.y : 0
             const rx = Math.max(16, Math.min(width - 120, ox + b.x * dw))
             const ry = Math.max(36, Math.min(height - 120, oy + b.y * dh))
             const rx2 = Math.max(rx + 80, Math.min(width - 16, ox + (b.x + b.w) * dw))
@@ -575,7 +804,7 @@ Window {
         readonly property bool hasCutout: String(overlay.cutoutUrl) !== ""
         readonly property bool hasSketch: String(overlay.sketchUrl) !== ""
         readonly property bool isSubjectMode: overlay.mode === "subject-scan" || overlay.mode === "photo-cutout"
-            || overlay.mode === "drawing" || overlay.mode === "edge-transition" || overlay.mode === "iris"
+        readonly property bool usesCutout: isSubjectMode || overlay.mode === "drawing" || overlay.mode === "edge-transition"
 
         // ── HIDDEN GPU SOURCES (zero extra disk decodes, native 1440p/4K DPR!) ──
 
@@ -1008,81 +1237,79 @@ Window {
             }
         }
 
-        // Aspect-covered GPU sources kept `visible: true; opacity: 1.0` at `z: -20` BEHIND the
+        // Windows-aligned GPU sources kept `visible: true; opacity: 1.0` at `z: -20` BEHIND the
         // opaque `#090B11` backdrop (`z: 0`) so Qt 6.12 ALWAYS renders live textures into
         // MultiEffect, ShaderEffectSource, and ShapePath.fillItem (zero visible:false black risk!).
-        Item {
+        WallpaperPlane {
             id: newGpuWrap
             z: -20
             anchors.fill: parent
             visible: overlay.active && stage.showBody
-            clip: true
-
-            Image {
-                id: newTex
-                anchors.fill: parent
-                source: overlay.active ? overlay.newUrl : ""
-                fillMode: Image.PreserveAspectCrop
-                smooth: true
-                cache: true
-                asynchronous: false
-            }
+            source: overlay.active ? overlay.newUrl : ""
+            placement: stage.newRect
         }
 
-        Item {
+        WallpaperPlane {
             id: oldGpuWrap
             z: -21
             anchors.fill: parent
             visible: overlay.active && stage.showBody && (overlay.mode === "slat-turn" || overlay.mode === "circle-crop"
                 || overlay.mode === "subject-scan" || overlay.mode === "photo-cutout")
-            clip: true
-
-            Image {
-                id: oldTex
-                anchors.fill: parent
-                source: (overlay.active && (overlay.mode === "slat-turn" || overlay.mode === "circle-crop"
-                    || overlay.mode === "subject-scan" || overlay.mode === "photo-cutout")) ? overlay.oldUrl : ""
-                fillMode: Image.PreserveAspectCrop
-                smooth: true
-                cache: !String(overlay.oldUrl).includes("transition_old_")
-                asynchronous: false
-            }
+            source: (overlay.active && (overlay.mode === "slat-turn" || overlay.mode === "circle-crop"
+                || overlay.mode === "subject-scan" || overlay.mode === "photo-cutout")) ? overlay.oldUrl : ""
+            placement: stage.oldRect
+            cacheImage: !String(overlay.oldUrl).includes("transition_old_")
         }
 
-        Item {
+        WallpaperPlane {
             id: cutoutGpuWrap
             z: -23
             anchors.fill: parent
-            visible: overlay.active && stage.showBody && stage.hasCutout && stage.isSubjectMode
-            clip: true
-
-            Image {
-                id: cutoutTex
-                anchors.fill: parent
-                source: (overlay.active && stage.hasCutout && stage.isSubjectMode) ? overlay.cutoutUrl : ""
-                fillMode: Image.PreserveAspectCrop
-                smooth: true
-                cache: true
-                asynchronous: false
-            }
+            visible: overlay.active && stage.showBody && stage.hasCutout && stage.usesCutout
+            source: (overlay.active && stage.hasCutout && stage.usesCutout) ? overlay.cutoutUrl : ""
+            placement: stage.newRect
+            showBackground: false
         }
 
-        Item {
+        WallpaperPlane {
             id: sketchGpuWrap
             z: -22
             anchors.fill: parent
             visible: overlay.active && stage.showBody && (overlay.mode === "drawing" || overlay.mode === "edge-transition")
-            clip: true
+            source: (overlay.active && (overlay.mode === "drawing" || overlay.mode === "edge-transition")) ? overlay.sketchUrl : ""
+            placement: stage.newRect
+        }
 
-            Image {
-                id: sketchTex
-                anchors.fill: parent
-                source: (overlay.active && (overlay.mode === "drawing" || overlay.mode === "edge-transition")) ? overlay.sketchUrl : ""
-                fillMode: Image.PreserveAspectCrop
-                smooth: true
-                cache: true
-                asynchronous: false
-            }
+        // Lazy composite textures ONLY used by ShapePath when Fit/small-Center/Tile needs letterbox bars or tiling (zero cost in Fill/Span/Stretch!).
+        // Must stay `visible: true` behind the `z: -1` opaque backdrop so Qt 6 updates the layer FBO for ShapePath.fillItem!
+        ShaderEffectSource {
+            id: newStageFillTex
+            z: -19
+            anchors.fill: parent
+            visible: overlay.active && stage.showBody && stage.newShapeNeedsComposite
+            live: true
+            hideSource: false
+            sourceItem: (overlay.active && stage.showBody && stage.newShapeNeedsComposite) ? newGpuWrap : null
+        }
+
+        ShaderEffectSource {
+            id: oldStageFillTex
+            z: -19
+            anchors.fill: parent
+            visible: overlay.active && stage.showBody && overlay.mode === "circle-crop" && stage.oldShapeNeedsComposite
+            live: true
+            hideSource: false
+            sourceItem: (overlay.active && stage.showBody && overlay.mode === "circle-crop" && stage.oldShapeNeedsComposite) ? oldGpuWrap : null
+        }
+
+        ShaderEffectSource {
+            id: sketchStageFillTex
+            z: -19
+            anchors.fill: parent
+            visible: overlay.active && stage.showBody && (overlay.mode === "drawing" || overlay.mode === "edge-transition") && stage.newShapeNeedsComposite
+            live: true
+            hideSource: false
+            sourceItem: (overlay.active && stage.showBody && (overlay.mode === "drawing" || overlay.mode === "edge-transition") && stage.newShapeNeedsComposite) ? sketchGpuWrap : null
         }
 
         // Neon contour source for edge-transition kept live behind opaque backdrop
@@ -1090,12 +1317,12 @@ Window {
             id: edgePolySrc
             z: -15
             anchors.fill: parent
-            visible: overlay.active && stage.showBody && overlay.mode === "edge-transition" && stage.hasSketch && sketchTex.status === Image.Ready && stage.p > 0.01
+            visible: overlay.active && stage.showBody && overlay.mode === "edge-transition" && stage.hasSketch && sketchGpuWrap.status === Image.Ready && stage.p > 0.01
             preferredRendererType: Shape.CurveRenderer
             ShapePath {
                 strokeColor: "transparent"; strokeWidth: 0
-                fillItem: sketchTex
-                fillTransform: overlay.coverMatrix(sketchTex.implicitWidth, sketchTex.implicitHeight, stage.width, stage.height)
+                fillItem: stage.newShapeNeedsComposite ? sketchStageFillTex : sketchGpuWrap.imageItem
+                fillTransform: stage.newShapeNeedsComposite ? Qt.matrix4x4() : overlay.rectMatrix(sketchGpuWrap.implicitImageWidth, sketchGpuWrap.implicitImageHeight, stage.newRect)
                 startX: 0; startY: 0
                 PathLine { x: drawStage.sketchWave; y: 0 }
                 PathLine { x: drawStage.sketchWave - stage.height * 0.62; y: stage.height }
@@ -1112,15 +1339,13 @@ Window {
             visible: stage.showBody
         }
 
-        Image {
+        WallpaperPlane {
             id: oldImg
             z: 0
             anchors.fill: parent
             source: overlay.active ? overlay.oldUrl : ""
-            fillMode: Image.PreserveAspectCrop
-            smooth: true
-            cache: !String(overlay.oldUrl).includes("transition_old_")
-            asynchronous: false
+            placement: stage.oldRect
+            cacheImage: !String(overlay.oldUrl).includes("transition_old_")
             visible: stage.showBody
                 && String(overlay.oldUrl) !== ""
                 && (overlay.mode !== "slat-turn" || stage.p < 0.02)
@@ -1136,14 +1361,14 @@ Window {
             visible: stage.showBody && overlay.mode === "subject-scan"
 
             readonly property bool strongSub: stage.hasCutout && overlay.subjectScore >= 0.22
-            readonly property real dofEnv: overlay.smoothstep(0.0, 0.20, stage.p) * (1.0 - overlay.smoothstep(0.68, 0.94, stage.p))
-            readonly property real wipeX: stage.width * overlay.easeOutCubic(overlay.clamp01((stage.p - 0.46) / 0.44))
-            readonly property real scanFrac: overlay.easeInOutCubic(overlay.clamp01((stage.p - 0.10) / 0.46))
+            readonly property real dofEnv: overlay.smoothstep(0.0, 0.15, stage.p) * (1.0 - overlay.smoothstep(0.64, 0.90, stage.p))
+            readonly property real wipeX: stage.width * overlay.easeOutCubic(overlay.clamp01((stage.p - 0.34) / 0.52))
+            readonly property real scanFrac: overlay.easeInOutCubic(overlay.clamp01((stage.p - 0.04) / 0.42))
             readonly property real scanWorldY: stage.by + stage.bh * scanFrac
-            readonly property real subLiftEnv: Math.sin(overlay.clamp01((stage.p - 0.10) / 0.84) * Math.PI)
-            readonly property real subAlpha: overlay.smoothstep(0.09, 0.20, stage.p) * (1.0 - overlay.smoothstep(0.84, 0.97, stage.p))
-            readonly property real lockIn: overlay.easeOutCubic(overlay.clamp01(stage.p / 0.24))
-            readonly property real padExpand: (1.0 - lockIn) * 44
+            readonly property real subLiftEnv: Math.sin(overlay.clamp01((stage.p - 0.04) / 0.88) * Math.PI)
+            readonly property real subAlpha: overlay.smoothstep(0.04, 0.13, stage.p) * (1.0 - overlay.smoothstep(0.82, 0.96, stage.p))
+            readonly property real lockIn: overlay.easeOutCubic(overlay.clamp01(stage.p / 0.18))
+            readonly property real padExpand: (1.0 - lockIn) * 40
 
             // Depth-of-field receding old backdrop (pulls focus sharply onto the floating subject!)
             MultiEffect {
@@ -1152,8 +1377,8 @@ Window {
                 source: oldGpuWrap
                 autoPaddingEnabled: false
                 blurEnabled: true
-                blurMax: 32
-                blur: scanStage.dofEnv * 0.42
+                blurMax: 24
+                blur: scanStage.dofEnv * 0.46
                 brightness: -scanStage.dofEnv * 0.16
                 scale: 1.0 - scanStage.dofEnv * 0.026
                 transformOrigin: Item.Center
@@ -1165,11 +1390,10 @@ Window {
                 width: scanStage.wipeX
                 clip: true
 
-                Image {
+                WallpaperPlane {
                     width: stage.width; height: stage.height
                     source: (overlay.active && overlay.mode === "subject-scan") ? overlay.newUrl : ""
-                    fillMode: Image.PreserveAspectCrop
-                    smooth: true; cache: true; asynchronous: false
+                    placement: stage.newRect
                 }
             }
 
@@ -1177,7 +1401,7 @@ Window {
             Item {
                 x: scanStage.wipeX - 72
                 y: 0; width: 76; height: stage.height
-                opacity: overlay.smoothstep(0.46, 0.53, stage.p) * (1.0 - overlay.smoothstep(0.86, 0.93, stage.p))
+                opacity: overlay.smoothstep(0.34, 0.41, stage.p) * (1.0 - overlay.smoothstep(0.82, 0.90, stage.p))
 
                 Rectangle {
                     anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom
@@ -1199,8 +1423,8 @@ Window {
             // Laser-materialized high-res RMBG-1.4 subject cutout floating IN FRONT of the incoming background!
             Item {
                 anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-                height: stage.p < 0.56 ? Math.max(0, Math.min(stage.height, scanStage.scanWorldY + 6)) : stage.height
-                clip: stage.p < 0.56
+                height: stage.p < 0.48 ? Math.max(0, Math.min(stage.height, scanStage.scanWorldY + 6)) : stage.height
+                clip: stage.p < 0.48
                 visible: stage.hasCutout && scanStage.subAlpha > 0.005
 
                 MultiEffect {
@@ -1209,8 +1433,8 @@ Window {
                     autoPaddingEnabled: false
                     opacity: scanStage.subAlpha
                     shadowEnabled: true
-                    shadowColor: Qt.alpha(overlay.accentColor, 0.78 * scanStage.subLiftEnv)
-                    shadowBlur: 0.55
+                    shadowColor: Qt.alpha(overlay.accentColor, 0.76 * scanStage.subLiftEnv)
+                    shadowBlur: 0.42
                     shadowScale: 1.008
                     shadowVerticalOffset: 8 * scanStage.subLiftEnv
                     scale: 1.0 + scanStage.subLiftEnv * 0.052
@@ -1265,7 +1489,7 @@ Window {
                 Rectangle {
                     x: 2; y: Math.max(0, hudBox.localScanY - 36)
                     width: parent.width - 4; height: 38
-                    visible: stage.p >= 0.09 && stage.p <= 0.60
+                    visible: stage.p >= 0.04 && stage.p <= 0.50
                     gradient: Gradient {
                         GradientStop { position: 0.0; color: "transparent" }
                         GradientStop { position: 0.72; color: Qt.alpha(overlay.accentColor, 0.24) }
@@ -1304,16 +1528,16 @@ Window {
             anchors.fill: parent
             visible: stage.showBody && overlay.mode === "photo-cutout"
 
-            readonly property real dofEnv: overlay.smoothstep(0.0, 0.22, stage.p) * (1.0 - overlay.smoothstep(0.66, 0.92, stage.p))
-            readonly property real bgOpen: overlay.easeOutCubic(overlay.clamp01((stage.p - 0.42) / 0.50))
-            readonly property real cardIn: overlay.easeOutBack(overlay.clamp01((stage.p - 0.04) / 0.30))
-            readonly property real cardFade: 1.0 - overlay.smoothstep(0.56, 0.80, stage.p)
-            readonly property real subIn: overlay.easeOutBack(overlay.clamp01((stage.p - 0.07) / 0.34))
-            readonly property real subSettle: overlay.smoothstep(0.76, 0.96, stage.p)
-            readonly property real subAlpha: overlay.smoothstep(0.06, 0.18, stage.p) * (1.0 - overlay.smoothstep(0.84, 0.97, stage.p))
+            readonly property real dofEnv: overlay.smoothstep(0.0, 0.16, stage.p) * (1.0 - overlay.smoothstep(0.62, 0.88, stage.p))
+            readonly property real bgOpen: overlay.easeOutCubic(overlay.clamp01((stage.p - 0.32) / 0.56))
+            readonly property real cardIn: overlay.easeOutBack(overlay.clamp01((stage.p - 0.02) / 0.24))
+            readonly property real cardFade: 1.0 - overlay.smoothstep(0.50, 0.76, stage.p)
+            readonly property real subIn: overlay.easeOutBack(overlay.clamp01((stage.p - 0.04) / 0.28))
+            readonly property real subSettle: overlay.smoothstep(0.74, 0.95, stage.p)
+            readonly property real subAlpha: overlay.smoothstep(0.03, 0.12, stage.p) * (1.0 - overlay.smoothstep(0.82, 0.96, stage.p))
             readonly property real subScale: (0.94 + 0.105 * subIn) * (1.0 - subSettle) + 1.0 * subSettle
-            readonly property real subLiftY: ((1.0 - subIn) * 46 - 10 * overlay.smoothstep(0.18, 0.46, stage.p)) * (1.0 - subSettle)
-            readonly property real subTilt: (-1.4 * Math.sin(overlay.clamp01(stage.p / 0.82) * Math.PI)) * (1.0 - subSettle)
+            readonly property real subLiftY: ((1.0 - subIn) * 46 - 10 * overlay.smoothstep(0.14, 0.40, stage.p)) * (1.0 - subSettle)
+            readonly property real subTilt: (-1.4 * Math.sin(overlay.clamp01(stage.p / 0.80) * Math.PI)) * (1.0 - subSettle)
             readonly property real maxApertureR: Math.hypot(
                 Math.max(stage.bcx, stage.width - stage.bcx),
                 Math.max(stage.bcy, stage.height - stage.bcy)
@@ -1326,8 +1550,8 @@ Window {
                 source: oldGpuWrap
                 autoPaddingEnabled: false
                 blurEnabled: true
-                blurMax: 36
-                blur: cutoutStage.dofEnv * 0.48
+                blurMax: 24
+                blur: cutoutStage.dofEnv * 0.52
                 brightness: -cutoutStage.dofEnv * 0.20
                 scale: 1.0 - cutoutStage.dofEnv * 0.042
                 transformOrigin: Item.Center
@@ -1338,14 +1562,14 @@ Window {
                 id: cutoutAperture
                 anchors.fill: parent
                 readonly property real rad: cutoutStage.maxApertureR * cutoutStage.bgOpen
-                visible: newTex.status === Image.Ready && rad > 2.0
+                visible: newGpuWrap.status === Image.Ready && rad > 2.0
                 preferredRendererType: Shape.CurveRenderer
 
                 ShapePath {
                     strokeColor: Qt.alpha("#FFFFFF", 0.55 * (1.0 - cutoutStage.bgOpen))
                     strokeWidth: 3.0
-                    fillItem: newTex
-                    fillTransform: overlay.coverMatrix(newTex.implicitWidth, newTex.implicitHeight, stage.width, stage.height)
+                    fillItem: stage.newShapeNeedsComposite ? newStageFillTex : newGpuWrap.imageItem
+                    fillTransform: stage.newShapeNeedsComposite ? Qt.matrix4x4() : overlay.rectMatrix(newGpuWrap.implicitImageWidth, newGpuWrap.implicitImageHeight, stage.newRect)
                     PathAngleArc {
                         centerX: stage.bcx; centerY: stage.bcy
                         radiusX: Math.max(1, cutoutAperture.rad)
@@ -1388,11 +1612,10 @@ Window {
                     source: cutoutGpuWrap
                     autoPaddingEnabled: false
                     shadowEnabled: true
-                    shadowColor: Qt.rgba(0, 0, 0, 0.72 * (1.0 - cutoutStage.subSettle))
-                    shadowBlur: 0.85
-                    shadowVerticalOffset: 20 * (1.0 - cutoutStage.subSettle)
+                    shadowColor: Qt.rgba(0, 0, 0, 0.68 * (1.0 - cutoutStage.subSettle))
+                    shadowBlur: 0.52
+                    shadowVerticalOffset: 18 * (1.0 - cutoutStage.subSettle)
                     shadowHorizontalOffset: 4 * (1.0 - cutoutStage.subSettle)
-                    // Layer 2 baked right into the crisp white die-cut sticker rim on top!
                 }
 
                 // Layer 2: Crisp Apple-style die-cut luminous sticker rim around every hair & finger!
@@ -1402,8 +1625,8 @@ Window {
                     autoPaddingEnabled: false
                     shadowEnabled: true
                     shadowColor: Qt.rgba(1, 1, 1, 0.92 * (1.0 - cutoutStage.subSettle))
-                    shadowBlur: 0.16
-                    shadowScale: 1.0 + 0.011 * (1.0 - cutoutStage.subSettle)
+                    shadowBlur: 0.10
+                    shadowScale: 1.0 + 0.010 * (1.0 - cutoutStage.subSettle)
                     shadowVerticalOffset: 0
                     shadowHorizontalOffset: 0
                 }
@@ -1429,7 +1652,7 @@ Window {
             Item {
                 id: sketchLayer
                 anchors.fill: parent
-                visible: stage.hasSketch && sketchTex.status === Image.Ready && stage.p > 0.01
+                visible: stage.hasSketch && sketchGpuWrap.status === Image.Ready && stage.p > 0.01
 
                 Shape {
                     id: sketchPoly
@@ -1438,8 +1661,8 @@ Window {
                     preferredRendererType: Shape.CurveRenderer
                     ShapePath {
                         strokeColor: "transparent"; strokeWidth: 0
-                        fillItem: sketchTex
-                        fillTransform: overlay.coverMatrix(sketchTex.implicitWidth, sketchTex.implicitHeight, stage.width, stage.height)
+                        fillItem: stage.newShapeNeedsComposite ? sketchStageFillTex : sketchGpuWrap.imageItem
+                        fillTransform: stage.newShapeNeedsComposite ? Qt.matrix4x4() : overlay.rectMatrix(sketchGpuWrap.implicitImageWidth, sketchGpuWrap.implicitImageHeight, stage.newRect)
                         startX: 0; startY: 0
                         PathLine { x: drawStage.sketchWave; y: 0 }
                         PathLine { x: drawStage.sketchWave - stage.height * 0.62; y: stage.height }
@@ -1463,12 +1686,12 @@ Window {
             // Full-color diagonal reveal (sweeps BEHIND the already-colored subject!)
             Shape {
                 anchors.fill: parent
-                visible: newTex.status === Image.Ready && stage.p >= drawStage.colorStart
+                visible: newGpuWrap.status === Image.Ready && stage.p >= drawStage.colorStart
                 preferredRendererType: Shape.CurveRenderer
                 ShapePath {
                     strokeColor: "transparent"; strokeWidth: 0
-                    fillItem: newTex
-                    fillTransform: overlay.coverMatrix(newTex.implicitWidth, newTex.implicitHeight, stage.width, stage.height)
+                    fillItem: stage.newShapeNeedsComposite ? newStageFillTex : newGpuWrap.imageItem
+                    fillTransform: stage.newShapeNeedsComposite ? Qt.matrix4x4() : overlay.rectMatrix(newGpuWrap.implicitImageWidth, newGpuWrap.implicitImageHeight, stage.newRect)
                     startX: 0; startY: 0
                     PathLine { x: drawStage.colorWave; y: 0 }
                     PathLine { x: drawStage.colorWave - stage.height * 0.62; y: stage.height }
@@ -1575,7 +1798,7 @@ Window {
                     ? maxR * (1.0 - overlay.easeOutCubic(stage.p / 0.45))
                     : maxR * overlay.easeOutCubic((stage.p - 0.45) / 0.55))
                 : maxR * overlay.easeOutCubic(stage.p)
-            visible: isMode && r > 1.5 && (showOld ? oldTex.status === Image.Ready : newTex.status === Image.Ready)
+            visible: isMode && r > 1.5 && (showOld ? oldGpuWrap.status === Image.Ready : newGpuWrap.status === Image.Ready)
             preferredRendererType: Shape.CurveRenderer
 
             readonly property real cx: overlay.mode === "circle-crop" ? stage.width * 0.5 : stage.bcx
@@ -1584,10 +1807,12 @@ Window {
             ShapePath {
                 strokeColor: Qt.alpha(overlay.accentColor, 0.78 * (1.0 - stage.p) * overlay.smoothstep(2, 18, irisShape.r))
                 strokeWidth: 3.5
-                fillItem: irisShape.showOld ? oldTex : newTex
+                fillItem: irisShape.showOld
+                    ? (stage.oldShapeNeedsComposite ? oldStageFillTex : oldGpuWrap.imageItem)
+                    : (stage.newShapeNeedsComposite ? newStageFillTex : newGpuWrap.imageItem)
                 fillTransform: irisShape.showOld
-                    ? overlay.coverMatrix(oldTex.implicitWidth, oldTex.implicitHeight, stage.width, stage.height)
-                    : overlay.coverMatrix(newTex.implicitWidth, newTex.implicitHeight, stage.width, stage.height)
+                    ? (stage.oldShapeNeedsComposite ? Qt.matrix4x4() : overlay.rectMatrix(oldGpuWrap.implicitImageWidth, oldGpuWrap.implicitImageHeight, stage.oldRect))
+                    : (stage.newShapeNeedsComposite ? Qt.matrix4x4() : overlay.rectMatrix(newGpuWrap.implicitImageWidth, newGpuWrap.implicitImageHeight, stage.newRect))
 
                 PathAngleArc {
                     centerX: irisShape.cx; centerY: irisShape.cy
@@ -1600,7 +1825,7 @@ Window {
         Shape {
             id: heartShape
             anchors.fill: parent
-            visible: stage.showBody && overlay.mode === "paper-heart" && stage.p > 0.002 && newTex.status === Image.Ready
+            visible: stage.showBody && overlay.mode === "paper-heart" && stage.p > 0.002 && newGpuWrap.status === Image.Ready
             preferredRendererType: Shape.CurveRenderer
 
             readonly property real sc: Math.max(0.01, overlay.easeInOutCubic(stage.p) * 3.4) * Math.hypot(stage.width, stage.height) * 0.042
@@ -1610,8 +1835,8 @@ Window {
             ShapePath {
                 strokeColor: overlay.accentColor
                 strokeWidth: Math.max(0, (1.0 - stage.p) * 8)
-                fillItem: newTex
-                fillTransform: overlay.coverMatrix(newTex.implicitWidth, newTex.implicitHeight, stage.width, stage.height)
+                fillItem: stage.newShapeNeedsComposite ? newStageFillTex : newGpuWrap.imageItem
+                fillTransform: stage.newShapeNeedsComposite ? Qt.matrix4x4() : overlay.rectMatrix(newGpuWrap.implicitImageWidth, newGpuWrap.implicitImageHeight, stage.newRect)
 
                 startX: heartShape.cx
                 startY: heartShape.cy + 14 * heartShape.sc
@@ -1646,32 +1871,33 @@ Window {
             readonly property real ep: overlay.easeOutCubic(stage.p)
             readonly property bool scaled: overlay.mode === "directional-scaled"
 
-            Image {
+            WallpaperPlane {
                 id: dirOldImg
                 width: stage.width; height: stage.height
                 x: -stage.width * parent.ep
                 scale: parent.scaled ? (1.0 - 0.10 * parent.ep) : 1.0
                 source: (overlay.active && (overlay.mode === "directional" || overlay.mode === "directional-scaled")) ? overlay.oldUrl : ""
-                fillMode: Image.PreserveAspectCrop; smooth: true; cache: !String(overlay.oldUrl).includes("transition_old_"); asynchronous: false
+                placement: stage.oldRect
+                cacheImage: !String(overlay.oldUrl).includes("transition_old_")
             }
-            Image {
+            WallpaperPlane {
                 width: stage.width; height: stage.height
                 x: stage.width * (1.0 - parent.ep)
                 scale: parent.scaled ? (0.90 + 0.10 * parent.ep) : 1.0
                 source: (overlay.active && (overlay.mode === "directional" || overlay.mode === "directional-scaled")) ? overlay.newUrl : ""
-                fillMode: Image.PreserveAspectCrop; smooth: true; cache: true; asynchronous: false
+                placement: stage.newRect
             }
         }
 
         // ── 7) BOUNCE (FIXED: no anchors.fill overriding y!) ────────────────
-        Image {
+        WallpaperPlane {
             x: 0
             y: -stage.height * (1.0 - overlay.easeOutBounce(stage.p))
             width: stage.width
             height: stage.height
             visible: stage.showBody && overlay.mode === "bounce"
             source: (overlay.active && overlay.mode === "bounce") ? overlay.newUrl : ""
-            fillMode: Image.PreserveAspectCrop; smooth: true; cache: true; asynchronous: false
+            placement: stage.newRect
         }
 
         // ── 8) CROSSFADE / FADECOLOR / ZOOM / ZOOM-BLUR-PULL / CHROMATIC-BLOOM / OVEREXPOSURE / SOFT-WARP-FADE ─
@@ -1691,12 +1917,12 @@ Window {
             readonly property real bell: Math.sin(stage.p * Math.PI)
 
             // Base crisp layer for crossfade / fadecolor / zoom / chromatic-bloom
-            Image {
+            WallpaperPlane {
                 anchors.fill: parent
                 visible: overlay.mode === "crossfade" || overlay.mode === "fadecolor"
                     || overlay.mode === "zoom" || overlay.mode === "chromatic-bloom"
                 source: (overlay.active && simpleStage.isSimpleMode) ? overlay.newUrl : ""
-                fillMode: Image.PreserveAspectCrop; smooth: true; cache: true; asynchronous: false
+                placement: stage.newRect
                 opacity: overlay.mode === "fadecolor" ? overlay.smoothstep(0.45, 0.85, stage.p) : simpleStage.ep
                 scale: overlay.mode === "zoom" ? (1.24 - 0.24 * overlay.easeOutCubic(stage.p))
                     : (1.03 - 0.03 * simpleStage.ep)
@@ -1859,13 +2085,13 @@ Window {
             Shape {
                 id: sandRadialMask
                 anchors.fill: parent
-                visible: sandStage.isRadialSand && newTex.status === Image.Ready && sandStage.revealP > 0.005
+                visible: sandStage.isRadialSand && newGpuWrap.status === Image.Ready && sandStage.revealP > 0.005
                 preferredRendererType: Shape.CurveRenderer
                 readonly property real rad: Math.hypot(stage.width, stage.height) * 0.78 * sandStage.revealP
                 ShapePath {
                     strokeColor: "transparent"
-                    fillItem: newTex
-                    fillTransform: overlay.coverMatrix(newTex.implicitWidth, newTex.implicitHeight, stage.width, stage.height)
+                    fillItem: stage.newShapeNeedsComposite ? newStageFillTex : newGpuWrap.imageItem
+                    fillTransform: stage.newShapeNeedsComposite ? Qt.matrix4x4() : overlay.rectMatrix(newGpuWrap.implicitImageWidth, newGpuWrap.implicitImageHeight, stage.newRect)
                     PathAngleArc {
                         centerX: stage.width * 0.5; centerY: stage.height * 0.5
                         radiusX: Math.max(1, sandRadialMask.rad); radiusY: Math.max(1, sandRadialMask.rad)
@@ -1879,24 +2105,24 @@ Window {
                 anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
                 height: stage.height * sandStage.revealP
                 clip: true
-                Image {
+                WallpaperPlane {
                     anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
                     height: stage.height
                     source: (overlay.active && sandStage.isUpwardSand) ? overlay.newUrl : ""
-                    fillMode: Image.PreserveAspectCrop; smooth: true; cache: true; asynchronous: false
+                    placement: stage.newRect
                 }
             }
 
             Shape {
                 id: sandSweepMask
                 anchors.fill: parent
-                visible: !sandStage.isRadialSand && !sandStage.isUpwardSand && newTex.status === Image.Ready && sandStage.revealP > 0.005
+                visible: !sandStage.isRadialSand && !sandStage.isUpwardSand && newGpuWrap.status === Image.Ready && sandStage.revealP > 0.005
                 preferredRendererType: Shape.CurveRenderer
                 readonly property real cutX: (stage.width + stage.height * 0.45) * sandStage.revealP
                 ShapePath {
                     strokeColor: "transparent"
-                    fillItem: newTex
-                    fillTransform: overlay.coverMatrix(newTex.implicitWidth, newTex.implicitHeight, stage.width, stage.height)
+                    fillItem: stage.newShapeNeedsComposite ? newStageFillTex : newGpuWrap.imageItem
+                    fillTransform: stage.newShapeNeedsComposite ? Qt.matrix4x4() : overlay.rectMatrix(newGpuWrap.implicitImageWidth, newGpuWrap.implicitImageHeight, stage.newRect)
                     startX: 0; startY: 0
                     PathLine { x: sandSweepMask.cutX; y: 0 }
                     PathLine { x: sandSweepMask.cutX - stage.height * 0.38; y: stage.height }
@@ -1905,10 +2131,10 @@ Window {
                 }
             }
 
-            Image {
+            WallpaperPlane {
                 anchors.fill: parent
                 source: (overlay.active && overlay.isSandMode) ? overlay.newUrl : ""
-                fillMode: Image.PreserveAspectCrop; smooth: true; cache: true; asynchronous: false
+                placement: stage.newRect
                 opacity: overlay.smoothstep(0.82, 0.98, stage.p)
             }
 
@@ -2192,16 +2418,13 @@ Window {
         // ── ROCK-SOLID FINAL HOLD IMAGE (pre-mounted at z:-25 from Frame 0 -> zero p=0.995 GPU upload hitch!) ─
         //    When `inFinalHold` flips true, finalHoldImg jumps to z:50 and stage.showBody hides so
         //    Window.opacity fades ONLY this single crisp native-res frame seamlessly into the real desktop!
-        Image {
+        WallpaperPlane {
             id: finalHoldImg
             z: overlay.inFinalHold ? 50 : -25
             anchors.fill: parent
             visible: overlay.active
             source: overlay.active ? overlay.newUrl : ""
-            fillMode: Image.PreserveAspectCrop
-            smooth: true
-            cache: true
-            asynchronous: false
+            placement: stage.newRect
         }
     }
 }

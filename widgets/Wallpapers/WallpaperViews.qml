@@ -36,8 +36,8 @@ Item {
     property bool hexArc: true
 
     signal selectIndex(int idx)
+    signal hoverIndex(int idx)
     signal activateItem(var item)
-    signal toggleFavorite(var item)
     signal openContextMenu(var item, real sx, real sy)
     signal loadMoreNeeded()
     signal backgroundClicked()
@@ -840,7 +840,12 @@ Item {
             acceptedButtons: Qt.LeftButton | Qt.RightButton
             cursorShape: slicesStage.hoveredIdx >= 0 ? Qt.PointingHandCursor : Qt.ArrowCursor
             onPositionChanged: mouse => {
-                slicesStage.hoveredIdx = slicesStage.hitTestSlice(mouse.x, mouse.y)
+                const idx = slicesStage.hitTestSlice(mouse.x, mouse.y)
+                if (idx !== slicesStage.hoveredIdx) {
+                    slicesStage.hoveredIdx = idx
+                    if (idx >= 0)
+                        views.hoverIndex(idx)
+                }
             }
             onExited: slicesStage.hoveredIdx = -1
             onClicked: mouse => {
@@ -1260,8 +1265,11 @@ Item {
             onPositionChanged: mouse => {
                 const hit = radialStage.hitTestRadial(mouse.x, mouse.y)
                 if (hit && !hit.hub) {
+                    const changed = !radialStage._hoveredValid || radialStage.hoveredVirtualIdx !== hit.virtualIdx
                     radialStage._hoveredValid = true
                     radialStage.hoveredVirtualIdx = hit.virtualIdx
+                    if (changed && hit.itemIdx >= 0)
+                        views.hoverIndex(hit.itemIdx)
                 } else {
                     radialStage._hoveredValid = false
                 }
@@ -1688,7 +1696,12 @@ Item {
             acceptedButtons: Qt.LeftButton | Qt.RightButton
             cursorShape: hexStage.hoveredIdx >= 0 ? Qt.PointingHandCursor : Qt.ArrowCursor
             onPositionChanged: mouse => {
-                hexStage.hoveredIdx = hexStage.hitTestHex(mouse.x, mouse.y)
+                const idx = hexStage.hitTestHex(mouse.x, mouse.y)
+                if (idx !== hexStage.hoveredIdx) {
+                    hexStage.hoveredIdx = idx
+                    if (idx >= 0)
+                        views.hoverIndex(idx)
+                }
             }
             onExited: hexStage.hoveredIdx = -1
             onClicked: mouse => {
@@ -1833,6 +1846,10 @@ Item {
                     hoverEnabled: true
                     acceptedButtons: Qt.LeftButton | Qt.RightButton
                     cursorShape: Qt.PointingHandCursor
+                    onEntered: {
+                        if (wTile.valid && wTile.itemIdx >= 0)
+                            views.hoverIndex(wTile.itemIdx)
+                    }
                     onClicked: mouse => {
                         if (!wTile.valid || !wTile.itemData)
                             return
@@ -2256,7 +2273,12 @@ Item {
             acceptedButtons: Qt.LeftButton | Qt.RightButton
             cursorShape: mosaicStage.hoveredIdx >= 0 ? Qt.PointingHandCursor : Qt.ArrowCursor
             onPositionChanged: mouse => {
-                mosaicStage.hoveredIdx = mosaicStage.hitTestVoronoi(mouse.x, mouse.y)
+                const idx = mosaicStage.hitTestVoronoi(mouse.x, mouse.y)
+                if (idx !== mosaicStage.hoveredIdx) {
+                    mosaicStage.hoveredIdx = idx
+                    if (idx >= 0)
+                        views.hoverIndex(idx)
+                }
             }
             onExited: mosaicStage.hoveredIdx = -1
             onClicked: mouse => {
@@ -2435,6 +2457,10 @@ Item {
                     hoverEnabled: true
                     acceptedButtons: Qt.LeftButton | Qt.RightButton
                     cursorShape: Qt.PointingHandCursor
+                    onEntered: {
+                        if (cfCard.valid && cfCard.itemIdx >= 0)
+                            views.hoverIndex(cfCard.itemIdx)
+                    }
                     onClicked: mouse => {
                         if (!cfCard.valid || !cfCard.itemData)
                             return

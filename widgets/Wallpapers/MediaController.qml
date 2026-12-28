@@ -143,6 +143,12 @@ Item {
     property string pwProfileTag: ""
     property string pwProfileSubTab: "posts" // "posts" | "announcements" | "links" | "fancards"
     property bool pwProfileLoading: false
+    property var pwFavQueue: []
+    property bool pwFavBusy: false
+    property var dbFavQueue: []
+    property bool dbFavBusy: false
+    property var dbVoteQueue: []
+    property bool dbVoteBusy: false
     // Pawchive Hash Lookup results
     property var pwHashResults: []
     property string pwHashSearched: ""
@@ -387,16 +393,16 @@ Item {
                 pwSyncStatus()
                 dbSyncStatus()
             }
-            if (tab === "booru" && dbItems.length === 0 && !dbLoading) {
-                if (dbSubTab === "popular") dbFetchPopular()
-                else if (dbSubTab === "pools") dbFetchPools(dbQuery, 1, false)
-                else if (dbSubTab === "artists") dbFetchArtists(dbQuery, 1, false)
-                else dbFetchPosts(1, false)
-            } else if (tab === "pawchive" && pwItems.length === 0 && !pwLoading) {
-                if (pwSubTab === "creators") pwFetchCreators(1, false, false)
-                else if (pwSubTab === "tags") pwFetchTags(pwQuery)
-                else if (pwSubTab === "posts") pwFetchPosts(0, false)
-                else pwFetchPopular(0, false)
+            if (tab === "booru") {
+                if (dbSubTab === "popular" && dbItems.length === 0 && !dbLoading) dbFetchPopular()
+                else if (dbSubTab === "pools" && dbPools.length === 0 && !dbPoolsLoading) dbFetchPools(dbQuery, 1, false)
+                else if (dbSubTab === "artists" && dbArtists.length === 0 && !dbArtistsLoading) dbFetchArtists(dbQuery, 1, false)
+                else if (dbSubTab === "posts" && dbItems.length === 0 && !dbLoading) dbFetchPosts(1, false)
+            } else if (tab === "pawchive") {
+                if (pwSubTab === "creators" && pwCreators.length === 0 && !pwCreatorsLoading) pwFetchCreators(1, false, false)
+                else if (pwSubTab === "tags" && pwTags.length === 0 && !pwTagsLoading) pwFetchTags(pwQuery)
+                else if (pwSubTab === "posts" && pwItems.length === 0 && !pwLoading) pwFetchPosts(0, false)
+                else if (pwSubTab === "popular" && pwItems.length === 0 && !pwLoading) pwFetchPopular(0, false)
             }
         })
     }
@@ -546,6 +552,9 @@ Item {
                 dbLocalBlacklist = d.dbLocalBlacklist
             if (typeof d.dbRatingMask === "string" && /^[01]{4}$/.test(d.dbRatingMask) && d.dbRatingMask !== "0000")
                 dbRatingMask = d.dbRatingMask
+            const allowedSorts = ["newest", "score", "favcount", "rank", "upvotes", "random", "landscape", "portrait", "filesize"]
+            if (typeof d.dbSort === "string" && allowedSorts.indexOf(d.dbSort) >= 0)
+                dbSort = d.dbSort
             rebuildHiddenMaps()
         } catch (e) {}
     }
@@ -683,6 +692,27 @@ Item {
         })
     }
 
+    function drainPwFavQueue() {
+        if (pwFavBusy || pwFavOpProc.running || pwFavQueue.length === 0)
+            return
+        const job = pwFavQueue[0]
+        pwFavQueue = pwFavQueue.slice(1)
+        pwFavBusy = true
+        ensureBridge(() => {
+            pwFavOpProc.opKind = job.kind
+            pwFavOpProc.opService = job.service
+            pwFavOpProc.opCreatorId = job.creatorId
+            pwFavOpProc.opPostId = job.postId || ""
+            pwFavOpProc.opName = job.name || job.creatorId
+            pwFavOpProc.opPostObj = job.postObj || null
+            if (job.kind === "creator")
+                pwFavOpProc.command = [bridgePath, "pw-fav-creator", "--service", job.service, "--id", job.creatorId, "--action", job.action]
+            else
+                pwFavOpProc.command = [bridgePath, "pw-fav-post", "--service", job.service, "--id", job.creatorId, "--post-id", job.postId, "--action", job.action]
+            pwFavOpProc.run()
+        })
+    }
+
     function pwToggleFavCreator(service: string, id: string, name: string) {
         const svc = String(service || "").toLowerCase().trim()
         const cid = String(id || "").trim()
@@ -692,16 +722,9 @@ Item {
             showToast(qsTr("Sign in to Pawchive in Settings to sync favorite creators"))
             return
         }
-        const isFav = pwIsCreatorFav(svc, cid)
-        const action = isFav ? "remove" : "add"
-        ensureBridge(() => {
-            pwFavOpProc.opKind = "creator"
-            pwFavOpProc.opService = svc
-            pwFavOpProc.opCreatorId = cid
-            pwFavOpProc.opName = name || cid
-            pwFavOpProc.command = [bridgePath, "pw-fav-creator", "--service", svc, "--id", cid, "--action", action]
-            pwFavOpProc.run()
-        })
+        const action = pwIsCreatorFav(svc, cid) ? "remove" : "add"
+        pwFavQueue = pwFavQueue.concat([{ kind: "creator", service: svc, creatorId: cid, name: name || cid, action: action }])
+        drainPwFavQueue()
     }
 
     function pwToggleFavPost(post: var) {
@@ -714,17 +737,9 @@ Item {
         const svc = String(post.service).toLowerCase()
         const cid = String(post.user)
         const pid = String(post.id)
-        const isFav = pwIsPostFav(svc, cid, pid)
-        const action = isFav ? "remove" : "add"
-        ensureBridge(() => {
-            pwFavOpProc.opKind = "post"
-            pwFavOpProc.opService = svc
-            pwFavOpProc.opCreatorId = cid
-            pwFavOpProc.opPostId = pid
-            pwFavOpProc.opPostObj = post
-            pwFavOpProc.command = [bridgePath, "pw-fav-post", "--service", svc, "--id", cid, "--post-id", pid, "--action", action]
-            pwFavOpProc.run()
-        })
+        const action = pwIsPostFav(svc, cid, pid) ? "remove" : "add"
+        pwFavQueue = pwFavQueue.concat([{ kind: "post", service: svc, creatorId: cid, postId: pid, postObj: post, action: action }])
+        drainPwFavQueue()
     }
 
     function pwFetchPosts(offset: int, append: bool) {
@@ -849,6 +864,7 @@ Item {
 
     function pwCloseCreator() {
         pwProfile = null
+        pwProfileLoading = false
         pwProfilePosts = []
         pwProfileTags = []
         pwProfileLinks = []
@@ -1296,6 +1312,19 @@ Item {
         })
     }
 
+    function drainDbFavQueue() {
+        if (dbFavBusy || dbFavOpProc.running || dbFavQueue.length === 0)
+            return
+        const job = dbFavQueue[0]
+        dbFavQueue = dbFavQueue.slice(1)
+        dbFavBusy = true
+        ensureBridge(() => {
+            dbFavOpProc.postId = job.postId
+            dbFavOpProc.command = [bridgePath, "db-fav", "--id", job.postId, "--action", job.action]
+            dbFavOpProc.run()
+        })
+    }
+
     function dbToggleFav(postId: string) {
         const pid = String(postId || "").trim()
         if (pid === "")
@@ -1304,12 +1333,22 @@ Item {
             showToast(qsTr("Sign in to Booru in Settings to favorite posts"))
             return
         }
-        const isFav = !!dbFavPostMap[pid]
-        const action = isFav ? "remove" : "add"
+        const action = dbFavPostMap[pid] ? "remove" : "add"
+        dbFavQueue = dbFavQueue.concat([{ postId: pid, action: action }])
+        drainDbFavQueue()
+    }
+
+    function drainDbVoteQueue() {
+        if (dbVoteBusy || dbVoteProc.running || dbVoteQueue.length === 0)
+            return
+        const job = dbVoteQueue[0]
+        dbVoteQueue = dbVoteQueue.slice(1)
+        dbVoteBusy = true
         ensureBridge(() => {
-            dbFavOpProc.postId = pid
-            dbFavOpProc.command = [bridgePath, "db-fav", "--id", pid, "--action", action]
-            dbFavOpProc.run()
+            dbVoteProc.postId = job.postId
+            dbVoteProc.targetScore = job.targetScore
+            dbVoteProc.command = [bridgePath, "db-vote", "--id", job.postId, "--score", `${job.targetScore}`]
+            dbVoteProc.run()
         })
     }
 
@@ -1323,12 +1362,8 @@ Item {
         }
         const cur = dbVotedMap[pid] || 0
         const nextScore = cur === score ? 0 : score
-        ensureBridge(() => {
-            dbVoteProc.postId = pid
-            dbVoteProc.targetScore = nextScore
-            dbVoteProc.command = [bridgePath, "db-vote", "--id", pid, "--score", `${nextScore}`]
-            dbVoteProc.run()
-        })
+        dbVoteQueue = dbVoteQueue.concat([{ postId: pid, targetScore: nextScore }])
+        drainDbVoteQueue()
     }
 
     function dbFetchFavGroups() {
@@ -1459,33 +1494,9 @@ Item {
             if (applyAsWallpaper && isUrlApplyingWallpaper(url))
                 return
         }
-        if (downloadingFile) {
-            dlQueue = dlQueue.concat([{ url: url, filename: filename, referer: referer || "", apply: !!applyAsWallpaper, batchKey: bKey }])
-            dlStateRev++
-            return
-        }
-        ensureBridge(() => {
-            downloadingFile = true
-            dlActiveUrl = url
-            dlActiveIsWallpaper = !!applyAsWallpaper
-            dlActiveBatchKey = bKey
-            dlStateRev++
-            const cleanName = sanitizeFilename(filename)
-            const dest = applyAsWallpaper
-                ? (effectiveWallpaperCacheDir() + "\\" + sanitizeFilename(`wp_${Date.now()}_${cleanName}`))
-                : (effectiveDownloadDir() + "\\" + cleanName)
-            const args = [bridgePath, "download", "--url", url, "--dest", dest]
-            if (referer && referer !== "")
-                args.push("--referer", referer)
-            if (dbProxy !== "" && url.indexOf("donmai.us") >= 0)
-                args.push("--proxy", dbProxy)
-            dlProc.applyAfter = !!applyAsWallpaper
-            dlProc.targetUrl = url
-            dlProc.targetFilename = cleanName
-            dlProc.targetBatchKey = bKey
-            dlProc.command = args
-            dlProc.run()
-        })
+        dlQueue = dlQueue.concat([{ url: url, filename: filename, referer: referer || "", apply: !!applyAsWallpaper, batchKey: bKey }])
+        dlStateRev++
+        drainDownloadQueue()
     }
 
     function downloadMedia(url: string, filename: string, referer: string, applyAsWallpaper: bool) {
@@ -1531,7 +1542,30 @@ Item {
             return
         const next = dlQueue[0]
         dlQueue = dlQueue.slice(1)
-        startOrQueueDownload(next.url, next.filename, next.referer, next.apply, next.batchKey || "")
+        const bKey = String(next.batchKey || "")
+        // Reserve downloadingFile synchronously BEFORE async ensureBridge so concurrent clicks queue cleanly
+        downloadingFile = true
+        dlActiveUrl = next.url
+        dlActiveIsWallpaper = !!next.apply
+        dlActiveBatchKey = bKey
+        dlStateRev++
+        ensureBridge(() => {
+            const cleanName = sanitizeFilename(next.filename)
+            const dest = next.apply
+                ? (effectiveWallpaperCacheDir() + "\\" + sanitizeFilename(`wp_${Date.now()}_${cleanName}`))
+                : (effectiveDownloadDir() + "\\" + cleanName)
+            const args = [bridgePath, "download", "--url", next.url, "--dest", dest]
+            if (next.referer && next.referer !== "")
+                args.push("--referer", next.referer)
+            if (dbProxy !== "" && next.url.indexOf("donmai.us") >= 0)
+                args.push("--proxy", dbProxy)
+            dlProc.applyAfter = !!next.apply
+            dlProc.targetUrl = next.url
+            dlProc.targetFilename = cleanName
+            dlProc.targetBatchKey = bKey
+            dlProc.command = args
+            dlProc.run()
+        })
     }
 
     function applyWallpaperFile(path: string) {
@@ -1589,10 +1623,36 @@ Item {
         id: ensureBridgeProc
         format: "json"
         timeout: 25000
+        function resetPendingOnFailure() {
+            media.pendingAfterBridge = []
+            media.pwProfileLoading = false
+            media.pwLoading = false
+            media.pwCreatorsLoading = false
+            media.pwTagsLoading = false
+            media.dbLoading = false
+            media.dbPoolsLoading = false
+            media.dbArtistsLoading = false
+            media.pwFavQueue = []
+            media.pwFavBusy = false
+            media.dbFavQueue = []
+            media.dbFavBusy = false
+            media.dbVoteQueue = []
+            media.dbVoteBusy = false
+            const failedBatch = media.dlActiveBatchKey
+            media.dlQueue = []
+            media.downloadingFile = false
+            media.dlActiveUrl = ""
+            media.dlActiveIsWallpaper = false
+            media.dlActiveBatchKey = ""
+            media.dlStateRev++
+            if (failedBatch !== "")
+                media.downloadBatchCompleted(failedBatch, false)
+        }
         onFailed: {
             media.bridgeBuilding = false
             media.bridgeError = qsTr("Failed to compile Booru/Pawchive media bridge.")
-            media.pendingAfterBridge = []
+            resetPendingOnFailure()
+            media.showToastStyled(media.bridgeError, "error")
         }
         onFinished: {
             media.bridgeBuilding = false
@@ -1606,7 +1666,8 @@ Item {
                     queue[i]()
             } else {
                 media.bridgeError = (d && d.error) ? d.error : qsTr("Bridge build failed.")
-                media.pendingAfterBridge = []
+                resetPendingOnFailure()
+                media.showToastStyled(media.bridgeError, "error")
             }
         }
     }
@@ -1682,13 +1743,19 @@ Item {
 
         format: "json"
         timeout: 15000
-        onFailed: media.showToast(qsTr("Failed to sync favorite with Pawchive"))
+        onFailed: {
+            media.pwFavBusy = false
+            media.showToast(qsTr("Failed to sync favorite with Pawchive"))
+            media.drainPwFavQueue()
+        }
         onFinished: {
+            media.pwFavBusy = false
             const d = pwFavOpProc.data
             if (!d || !d.ok) {
                 if (d && d.authRequired)
                     media.pwLoggedIn = false
                 media.showToast((d && d.error) ? d.error : qsTr("Pawchive favorite sync failed"))
+                media.drainPwFavQueue()
                 return
             }
             if (opKind === "creator") {
@@ -1722,6 +1789,7 @@ Item {
                 }
                 media.rebuildPwFavMaps()
             }
+            media.drainPwFavQueue()
         }
     }
 
@@ -1869,8 +1937,11 @@ Item {
                 media.pwProfileLoading = false
         }
         onFinished: {
-            if (!media.pwProfile || media.pwProfile.key !== targetKey)
+            if (!media.pwProfile || media.pwProfile.key !== targetKey) {
+                if (!media.pwProfile)
+                    media.pwProfileLoading = false
                 return
+            }
             media.pwProfileLoading = false
             const d = pwProfilePostsProc.data
             if (!d || !d.ok)
@@ -2190,7 +2261,13 @@ Item {
 
         format: "json"
         timeout: 15000
+        onFailed: {
+            media.dbFavBusy = false
+            media.showToast(qsTr("Favorite update failed"))
+            media.drainDbFavQueue()
+        }
         onFinished: {
+            media.dbFavBusy = false
             const d = dbFavOpProc.data
             if (d && d.ok) {
                 const fm = Object.assign({}, media.dbFavPostMap)
@@ -2202,6 +2279,7 @@ Item {
             } else {
                 media.showToast((d && d.error) ? d.error : qsTr("Favorite update failed"))
             }
+            media.drainDbFavQueue()
         }
     }
 
@@ -2212,7 +2290,13 @@ Item {
 
         format: "json"
         timeout: 12000
+        onFailed: {
+            media.dbVoteBusy = false
+            media.showToast(qsTr("Vote failed"))
+            media.drainDbVoteQueue()
+        }
         onFinished: {
+            media.dbVoteBusy = false
             const d = dbVoteProc.data
             if (d && d.ok) {
                 const vm = Object.assign({}, media.dbVotedMap)
@@ -2224,6 +2308,7 @@ Item {
             } else {
                 media.showToast((d && d.error) ? d.error : qsTr("Vote failed"))
             }
+            media.drainDbVoteQueue()
         }
     }
 

@@ -46,8 +46,10 @@ Theme {
     property bool _loadingUniversal: false
 
     readonly property string universalSettingsPath: {
-        const base = StandardPaths.writableLocation(StandardPaths.GenericDataLocation)
-            .toString().replace(/^file:\/{2,3}/, "").replace(/\//g, "\\")
+        const base = decodeURIComponent(
+            StandardPaths.writableLocation(StandardPaths.GenericDataLocation)
+                .toString().replace(/^file:\/{2,3}/, "").replace(/\//g, "\\")
+        )
         return base + "\\YASB\\data\\Matter\\universal_settings.json"
     }
 

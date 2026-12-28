@@ -15,18 +15,45 @@ if (-not (Test-Path -LiteralPath $outDir)) {
 }
 $exePath = Join-Path $outDir "media-bridge.exe"
 
+# Best-effort prune leftover rotated old binaries from prior in-place upgrades
+Get-ChildItem -LiteralPath $outDir -Filter "media-bridge.old.*.exe" -ErrorAction SilentlyContinue | ForEach-Object {
+    Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+}
+$legacyOld = Join-Path $outDir "media-bridge.old.exe"
+if (Test-Path -LiteralPath $legacyOld) {
+    Remove-Item -LiteralPath $legacyOld -Force -ErrorAction SilentlyContinue
+}
+
+$hashFile = "$exePath.sha256"
+$srcHash = ""
+try {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes($srcPath)
+        $srcHash = [System.BitConverter]::ToString($sha.ComputeHash($bytes)).Replace("-", "").ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+} catch {}
+
 $needsBuild = $true
 if (Test-Path -LiteralPath $exePath) {
     try {
-        $srcTime = (Get-Item -LiteralPath $srcPath).LastWriteTimeUtc
-        $exeTime = (Get-Item -LiteralPath $exePath).LastWriteTimeUtc
-        if ($exeTime -ge $srcTime -and (Get-Item -LiteralPath $exePath).Length -gt 8192) {
+        $exeLen = (Get-Item -LiteralPath $exePath).Length
+        $savedHash = ""
+        if (Test-Path -LiteralPath $hashFile) {
+            $savedHash = ([System.IO.File]::ReadAllText($hashFile)).Trim().ToLowerInvariant()
+        }
+        if ($exeLen -gt 8192 -and $srcHash -ne "" -and $savedHash -eq $srcHash) {
+            $needsBuild = $false
+        } elseif ($exeLen -gt 8192 -and $srcHash -eq "" -and (Get-Item -LiteralPath $exePath).LastWriteTimeUtc -ge (Get-Item -LiteralPath $srcPath).LastWriteTimeUtc) {
             $needsBuild = $false
         }
     } catch {}
 }
 
 $buildErr = ""
+$buildOk = (-not $needsBuild)
 if ($needsBuild) {
     $cscCandidates = @(
         "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe",
@@ -48,38 +75,71 @@ if ($needsBuild) {
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
         $p = $null
+        $outBuf = New-Object System.Text.StringBuilder
+        $errBuf = New-Object System.Text.StringBuilder
         try {
-            $p = [System.Diagnostics.Process]::Start($psi)
-            if ($p) {
-                $stdout = $p.StandardOutput.ReadToEnd()
-                $stderr = $p.StandardError.ReadToEnd()
-                if ($p.WaitForExit(20000) -and $p.ExitCode -eq 0 -and (Test-Path -LiteralPath $tmpExe)) {
+            $p = New-Object System.Diagnostics.Process
+            $p.StartInfo = $psi
+            $outEvent = Register-ObjectEvent -InputObject $p -EventName OutputDataReceived -Action {
+                if ($null -ne $EventArgs.Data) { [void]$Event.MessageData.AppendLine($EventArgs.Data) }
+            } -MessageData $outBuf
+            $errEvent = Register-ObjectEvent -InputObject $p -EventName ErrorDataReceived -Action {
+                if ($null -ne $EventArgs.Data) { [void]$Event.MessageData.AppendLine($EventArgs.Data) }
+            } -MessageData $errBuf
+            if ($p.Start()) {
+                $p.BeginOutputReadLine()
+                $p.BeginErrorReadLine()
+                $exited = $p.WaitForExit(20000)
+                if ($exited) { $p.WaitForExit() }
+                if (-not $exited) {
+                    try { $p.Kill() } catch {}
+                    $buildErr = "csc.exe timed out"
+                } elseif ($p.ExitCode -eq 0 -and (Test-Path -LiteralPath $tmpExe)) {
+                    $replaced = $false
                     try {
                         Move-Item -LiteralPath $tmpExe -Destination $exePath -Force -ErrorAction Stop
+                        $replaced = $true
                     } catch {
-                        $oldExe = Join-Path $outDir "media-bridge.old.exe"
+                        $oldName = "media-bridge.old.$PID.exe"
+                        $oldExe = Join-Path $outDir $oldName
                         Remove-Item -LiteralPath $oldExe -Force -ErrorAction SilentlyContinue
-                        Rename-Item -LiteralPath $exePath -NewName "media-bridge.old.exe" -Force -ErrorAction SilentlyContinue
-                        Move-Item -LiteralPath $tmpExe -Destination $exePath -Force -ErrorAction SilentlyContinue
+                        try {
+                            Rename-Item -LiteralPath $exePath -NewName $oldName -Force -ErrorAction Stop
+                            Move-Item -LiteralPath $tmpExe -Destination $exePath -Force -ErrorAction Stop
+                            $replaced = $true
+                        } catch {
+                            $buildErr = $_.Exception.Message
+                        }
+                    }
+                    if ($replaced) {
+                        $buildOk = $true
+                        if ($srcHash -ne "") {
+                            try { [System.IO.File]::WriteAllText($hashFile, $srcHash, [System.Text.UTF8Encoding]::new($false)) } catch {}
+                        }
                     }
                 } else {
-                    $buildErr = ($stdout + " " + $stderr).Trim()
-                    if (Test-Path -LiteralPath $tmpExe) {
-                        Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue
-                    }
+                    $buildErr = ($outBuf.ToString() + " " + $errBuf.ToString()).Trim()
+                    if (-not $buildErr) { $buildErr = "csc.exe exited with code $($p.ExitCode)" }
                 }
+            } else {
+                $buildErr = "Failed to start csc.exe"
             }
         } catch {
             $buildErr = $_.Exception.Message
         } finally {
+            if ($outEvent) { Unregister-Event -SourceIdentifier $outEvent.Name -ErrorAction SilentlyContinue; Remove-Job -Id $outEvent.Id -Force -ErrorAction SilentlyContinue }
+            if ($errEvent) { Unregister-Event -SourceIdentifier $errEvent.Name -ErrorAction SilentlyContinue; Remove-Job -Id $errEvent.Id -Force -ErrorAction SilentlyContinue }
             if ($p) { $p.Dispose() }
+            if (Test-Path -LiteralPath $tmpExe) {
+                Remove-Item -LiteralPath $tmpExe -Force -ErrorAction SilentlyContinue
+            }
         }
     } else {
         $buildErr = "csc.exe not found"
     }
 }
 
-if (Test-Path -LiteralPath $exePath) {
+if ($buildOk -and (Test-Path -LiteralPath $exePath)) {
     $escaped = $exePath.Replace('\', '\\').Replace('"', '\"')
     Write-Output "{`"ok`":true,`"bridgePath`":`"$escaped`"}"
 } else {

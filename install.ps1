@@ -14,6 +14,7 @@
 param(
     [string]$InstallDir = "",
     [switch]$SkipFonts,
+    [switch]$SkipPythonDeps,
     [switch]$NoRestart
 )
 
@@ -211,7 +212,9 @@ public static class MatterFontNative {
         [void][MatterFontNative]::SendMessageTimeoutW([IntPtr]0xFFFF, 0x001D, [UIntPtr]::Zero, [IntPtr]::Zero, 2, 1000, [ref]$out)
     }
 
-    if ($installedCount -gt 0) {
+    if ($targets.Count -eq 0) {
+        Write-Warn "Could not reach the Google Fonts manifest; fonts were not checked or installed."
+    } elseif ($installedCount -gt 0) {
         Write-Ok "Installed $installedCount font file(s) ($skippedCount already present)"
     } else {
         Write-Ok "All required fonts are already installed ($skippedCount checked)"
@@ -251,6 +254,51 @@ if ($matugenCmd) {
 } else {
     Write-Warn "Matugen not found (optional - bar falls back cleanly to #5EA0FF accent)."
     Write-Info "Install anytime via: cargo install matugen  OR  scoop install matugen"
+}
+
+if (-not $SkipPythonDeps) {
+    $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+    if ($pyCmd) {
+        $pyProbeOk = $false
+        $pyProbeOut = @()
+        $prevEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = "Continue"
+            $pyProbeOut = @(& $pyCmd.Source -B -c "import importlib.util as u; req=[('cv2','opencv-python'),('PIL','pillow'),('numpy','numpy'),('onnxruntime','onnxruntime-directml'),('websocket','websocket-client')]; print('\n'.join(p for m,p in req if u.find_spec(m) is None))" 2>$null)
+            $pyProbeOk = ($LASTEXITCODE -eq 0)
+        } catch {
+            $pyProbeOk = $false
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+
+        if (-not $pyProbeOk) {
+            Write-Warn "Python 3 is not installed or is a non-functional Windows Store stub (optional - install Python 3 for GPU subject-aware cutouts & HD WE previews)."
+        } else {
+            $missing = @($pyProbeOut | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            if ($missing.Count -eq 0) {
+                Write-Ok "Python AI/preview dependencies ready (OpenCV, Pillow, NumPy, ONNX Runtime, websocket-client)"
+            } else {
+                Write-Info "Installing Python dependencies for GPU subject-aware transitions & HD WE previews ($($missing -join ', '))..."
+                $prevPipEap = $ErrorActionPreference
+                try {
+                    $ErrorActionPreference = "Continue"
+                    & $pyCmd.Source -m pip install --quiet @missing
+                    if ($LASTEXITCODE -eq 0) {
+                        Write-Ok "Installed Python dependencies ($($missing -join ', '))"
+                    } else {
+                        Write-Warn "pip install exited with code $LASTEXITCODE; subject-aware will fall back gracefully."
+                    }
+                } catch {
+                    Write-Warn "Could not install Python dependencies: $($_.Exception.Message)"
+                } finally {
+                    $ErrorActionPreference = $prevPipEap
+                }
+            }
+        }
+    } else {
+        Write-Warn "Python 3 not found (optional - install Python 3 for GPU subject-aware cutouts & HD WE previews)."
+    }
 }
 
 if ($yasbExe) {
