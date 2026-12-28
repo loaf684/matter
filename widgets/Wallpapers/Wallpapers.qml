@@ -3466,7 +3466,7 @@ Item {
         galleryThumbProc.run()
     }
 
-    function execWeApplyProc(item: var, screen: int, commitToken: int) {
+    function execWeApplyProcImpl(item: var, screen: int, commitToken: int, forcePsFallback: bool) {
         const projPath = item ? (item.path || item.projectPath || "") : ""
         if (!item || projPath === "") {
             if (commitToken > 0)
@@ -3474,14 +3474,15 @@ Item {
             return
         }
         const resolvedPreview = resolveWePreviewPath(projPath, item.previewPath || "")
-        const script = widgetFile("wallpaper-engine.ps1")
-        if (script === "") {
+        const useBridge = !forcePsFallback && weSteamBridgePath !== "" && FileStore.exists(weSteamBridgePath)
+        const script = useBridge ? "" : widgetFile("wallpaper-engine.ps1")
+        if (!useBridge && script === "") {
             if (commitToken > 0)
                 transitionOverlay.notifyCommitDone(commitToken)
             return
         }
         paletteSyncTimer.stop()
-        bumpStaticSetGen()
+        const gen = bumpStaticSetGen()
         staticSetProc.queuedPath = ""
         staticSetProc.queuedToken = 0
         staticSetProc.queuedGen = 0
@@ -3499,23 +3500,47 @@ Item {
             pendingWeApply = { item: item, screen: screen, commitToken: commitToken || 0, direct: true }
             return
         }
-        const args = [
-            "powershell", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
-            "-File", script,
-            "-Apply", projPath,
-            "-Monitor", `${screen}`,
-            "-ScreenCount", `${Math.max(1, library.screenCount())}`
-        ]
-        if (wePaused)
-            args.push("-Paused")
-        if (weMuted)
-            args.push("-Muted")
-        if (resolvedPreview !== "")
-            args.push("-Preview", resolvedPreview)
+        let args = []
+        if (useBridge) {
+            args = [weSteamBridgePath]
+            if (weDir !== "")
+                args.push("--we-dir", weDir)
+            if (weExePath !== "")
+                args.push("--we-exe", weExePath)
+            args.push("--monitor", `${screen}`, "--screen-count", `${Math.max(1, library.screenCount())}`)
+            if (wePaused)
+                args.push("--paused")
+            if (weMuted)
+                args.push("--muted")
+            if (resolvedPreview !== "")
+                args.push("--preview", resolvedPreview)
+            if (staticSetGenPath !== "" && gen > 0)
+                args.push("--gen-file", staticSetGenPath, "--gen", `${gen}`)
+            args.push("apply-we", projPath)
+        } else {
+            args = [
+                "powershell", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
+                "-File", script,
+                "-Apply", projPath,
+                "-Monitor", `${screen}`,
+                "-ScreenCount", `${Math.max(1, library.screenCount())}`
+            ]
+            if (wePaused)
+                args.push("-Paused")
+            if (weMuted)
+                args.push("-Muted")
+            if (resolvedPreview !== "")
+                args.push("-Preview", resolvedPreview)
+        }
 
-        weApplyProc.prevActive = weActive
-        weApplyProc.prevProjectPath = weActiveProjectPath
-        weApplyProc.prevPreviewPath = weActivePreviewPath
+        if (!forcePsFallback) {
+            weApplyProc.prevActive = weActive
+            weApplyProc.prevProjectPath = weActiveProjectPath
+            weApplyProc.prevPreviewPath = weActivePreviewPath
+        }
+        weApplyProc.targetItem = item
+        weApplyProc.targetScreen = screen
+        weApplyProc.usedFallback = forcePsFallback
         weApplyProc.commitToken = commitToken || 0
         weApplyProc.hadOverlay = commitToken > 0
         weRunning = true
@@ -3527,10 +3552,14 @@ Item {
             settledStaticImagePath = ""
         }
         stateRev++
-        if (screen < 0)
-            cleanWallhavenCacheNow()
         weApplyProc.command = args
         weApplyProc.run()
+        if (screen < 0)
+            cleanWallhavenCacheNow()
+    }
+
+    function execWeApplyProc(item: var, screen: int, commitToken: int) {
+        execWeApplyProcImpl(item, screen, commitToken, false)
     }
 
     function applyWeWallpaper(item: var, screen: int) {
@@ -3547,6 +3576,7 @@ Item {
             pendingWeClose = null
         }
         if (weApplyProc.running) {
+            bumpStaticSetGen()
             pendingWeApply = { item: item, screen: screen, commitToken: 0, direct: false }
             return
         }
@@ -3581,7 +3611,8 @@ Item {
 
     function closeWeWallpaper(screen: int, syncAfter: bool, autostartOffAfter: bool, staticAfterClose: string, commitToken: int): bool {
         if (weApplyProc.running) {
-            // Queue close to run right after in-flight apply finishes (prevents concurrent apply+stop race!)
+            // Preempt any in-flight apply-we settle wait and queue close right after it exits
+            bumpStaticSetGen()
             pendingWeApply = null
             pendingWeClose = {
                 screen: screen,
@@ -5855,6 +5886,9 @@ Item {
     Process {
         id: weApplyProc
 
+        property var targetItem: null
+        property int targetScreen: -1
+        property bool usedFallback: false
         property int commitToken: 0
         property bool prevActive: false
         property string prevProjectPath: ""
@@ -5867,7 +5901,8 @@ Item {
             const tok = commitToken
             commitToken = 0
             hadOverlay = false
-            console.warn("wallpaper-engine.ps1 -Apply", weApplyProc.error)
+            targetItem = null
+            console.warn("we apply failed", weApplyProc.error)
             wallpapers.weActive = prevActive
             wallpapers.weActiveProjectPath = prevProjectPath
             wallpapers.weActivePreviewPath = prevPreviewPath
@@ -5891,13 +5926,23 @@ Item {
         onFinished: {
             const tok = commitToken
             const usedOverlay = hadOverlay
+            const tItem = targetItem
+            const tScreen = targetScreen
+            const wasFb = usedFallback
             commitToken = 0
             hadOverlay = false
+            targetItem = null
             const d = weApplyProc.data
             if (d && d.desktopLayout && typeof d.desktopLayout === "object")
                 wallpapers.desktopWallpaperLayout = d.desktopLayout
+            if (d && d.fallback && !wasFb && tItem && !wallpapers.pendingWeClose && !wallpapers.pendingWeApply) {
+                wallpapers.execWeApplyProcImpl(tItem, tScreen, tok, true)
+                return
+            }
             transitionOverlay.notifyCommitDone(tok)
-            if (d && d.ok && !wallpapers.pendingWeClose) {
+            if (d && d.superseded) {
+                // Preempted by a newer live or static switch; skip rollback/Matugen/overrides and drain queue.
+            } else if (d && d.ok && !wallpapers.pendingWeClose) {
                 wallpapers.weRunning = true
                 wallpapers.weActive = true
                 if (d.activeProjectPath)

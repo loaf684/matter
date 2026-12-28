@@ -282,10 +282,10 @@ namespace WeSteamBridge
                 if (beforeHwnd != 0 && curHwnd != IntPtr.Zero && curHwnd.ToInt64() != beforeHwnd && hwndSwappedAtMs < 0)
                     hwndSwappedAtMs = elapsed;
 
-                if (sawFade && !fadeVis && curHwnd != IntPtr.Zero && fadeGoneAtMs >= 0 && (elapsed - fadeGoneAtMs) >= 180)
+                if (sawFade && !fadeVis && curHwnd != IntPtr.Zero && fadeGoneAtMs >= 0 && (elapsed - fadeGoneAtMs) >= 40)
                     break;
 
-                bool swapReady = (hwndSwappedAtMs < 0) || ((elapsed - hwndSwappedAtMs) >= Math.Max(420, clampedFade + 240));
+                bool swapReady = (hwndSwappedAtMs < 0) || ((elapsed - hwndSwappedAtMs) >= Math.Max(220, clampedFade + 120));
                 if (!fadeVis && curHwnd != IntPtr.Zero && elapsed >= minWaitMs && swapReady)
                     break;
 
@@ -326,7 +326,7 @@ namespace WeSteamBridge
             return "";
         }
 
-        private static void AppendDesktopLayoutJson(StringBuilder sb)
+        private static int AppendDesktopLayoutJson(StringBuilder sb)
         {
             try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { } // PER_MONITOR_AWARE_V2
 
@@ -437,6 +437,7 @@ namespace WeSteamBridge
                 sb.Append("null");
             }
             sb.Append('}');
+            return mons.Count;
         }
 
         private static void RunDesktopLayout()
@@ -690,6 +691,624 @@ namespace WeSteamBridge
             sb.Append("{\"ok\":").Append(ok ? "true" : "false").Append(",\"applied\":");
             AppendJsonString(sb, json);
             sb.Append("}");
+            Console.WriteLine(sb.ToString());
+        }
+
+        private static int SkipJsonWs(string s, int i, int end)
+        {
+            while (i < end)
+            {
+                char c = s[i];
+                if (c != ' ' && c != '\t' && c != '\r' && c != '\n') break;
+                i++;
+            }
+            return i;
+        }
+
+        private static bool TryReadJsonString(string s, ref int i, int end, out string val)
+        {
+            val = "";
+            i = SkipJsonWs(s, i, end);
+            if (i >= end || s[i] != '"') return false;
+            i++;
+            var sb = new StringBuilder();
+            while (i < end)
+            {
+                char c = s[i++];
+                if (c == '"') { val = sb.ToString(); return true; }
+                if (c == '\\' && i < end)
+                {
+                    char e = s[i++];
+                    switch (e)
+                    {
+                        case '"': sb.Append('"'); break;
+                        case '\\': sb.Append('\\'); break;
+                        case '/': sb.Append('/'); break;
+                        case 'b': sb.Append('\b'); break;
+                        case 'f': sb.Append('\f'); break;
+                        case 'n': sb.Append('\n'); break;
+                        case 'r': sb.Append('\r'); break;
+                        case 't': sb.Append('\t'); break;
+                        case 'u':
+                            if (i + 4 <= end)
+                            {
+                                int code;
+                                if (int.TryParse(s.Substring(i, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out code))
+                                    sb.Append((char)code);
+                                i += 4;
+                            }
+                            break;
+                        default: sb.Append(e); break;
+                    }
+                }
+                else
+                {
+                    sb.Append(c);
+                }
+            }
+            return false;
+        }
+
+        private static int SkipJsonValue(string s, int i, int end)
+        {
+            i = SkipJsonWs(s, i, end);
+            if (i >= end) return end;
+            char c = s[i];
+            if (c == '"')
+            {
+                i++;
+                while (i < end)
+                {
+                    char ch = s[i++];
+                    if (ch == '\\') { if (i < end) i++; }
+                    else if (ch == '"') break;
+                }
+                return i;
+            }
+            if (c == '{' || c == '[')
+            {
+                int depth = 1;
+                i++;
+                while (i < end && depth > 0)
+                {
+                    char ch = s[i++];
+                    if (ch == '"')
+                    {
+                        while (i < end)
+                        {
+                            char sc = s[i++];
+                            if (sc == '\\') { if (i < end) i++; }
+                            else if (sc == '"') break;
+                        }
+                    }
+                    else if (ch == '{' || ch == '[') depth++;
+                    else if (ch == '}' || ch == ']') depth--;
+                }
+                return i;
+            }
+            while (i < end)
+            {
+                char ch = s[i];
+                if (ch == ',' || ch == '}' || ch == ']' || ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') break;
+                i++;
+            }
+            return i;
+        }
+
+        private static bool TryFindJsonMember(string s, int objStart, int objEnd, string targetKey, out int valStart, out int valEnd)
+        {
+            valStart = 0; valEnd = 0;
+            int i = SkipJsonWs(s, objStart, objEnd);
+            if (i >= objEnd || s[i] != '{') return false;
+            int close = SkipJsonValue(s, i, objEnd);
+            int limit = (close > i && s[close - 1] == '}') ? close - 1 : objEnd;
+            i++;
+            while (i < limit)
+            {
+                i = SkipJsonWs(s, i, limit);
+                if (i >= limit || s[i] == '}') break;
+                if (s[i] == ',') { i++; continue; }
+                string key;
+                if (!TryReadJsonString(s, ref i, limit, out key)) break;
+                i = SkipJsonWs(s, i, limit);
+                if (i >= limit || s[i] != ':') break;
+                i = SkipJsonWs(s, i + 1, limit);
+                int ve = SkipJsonValue(s, i, limit);
+                if (string.Equals(key, targetKey, StringComparison.Ordinal))
+                {
+                    valStart = i;
+                    valEnd = ve;
+                    return true;
+                }
+                i = ve;
+            }
+            return false;
+        }
+
+        private static string ReadJsonStringMember(string s, int objStart, int objEnd, string targetKey)
+        {
+            int vs, ve;
+            if (!TryFindJsonMember(s, objStart, objEnd, targetKey, out vs, out ve)) return "";
+            int p = vs;
+            string v;
+            if (TryReadJsonString(s, ref p, ve, out v)) return v;
+            return "";
+        }
+
+        private static bool TryReadFirstSelectedDir(string s, int profileStart, int profileEnd, out string dirLower)
+        {
+            dirLower = "";
+            int gs, ge, wcs, wce, ss, se;
+            if (!TryFindJsonMember(s, profileStart, profileEnd, "general", out gs, out ge)) return false;
+            if (!TryFindJsonMember(s, gs, ge, "wallpaperconfig", out wcs, out wce)) return false;
+            if (!TryFindJsonMember(s, wcs, wce, "selectedwallpapers", out ss, out se)) return false;
+            int i = SkipJsonWs(s, ss, se);
+            if (i >= se || s[i] != '{') return false;
+            int close = SkipJsonValue(s, i, se);
+            int limit = (close > i && s[close - 1] == '}') ? close - 1 : se;
+            i++;
+            while (i < limit)
+            {
+                i = SkipJsonWs(s, i, limit);
+                if (i >= limit || s[i] == '}') break;
+                if (s[i] == ',') { i++; continue; }
+                string mk;
+                if (!TryReadJsonString(s, ref i, limit, out mk)) break;
+                i = SkipJsonWs(s, i, limit);
+                if (i >= limit || s[i] != ':') break;
+                int vs = SkipJsonWs(s, i + 1, limit);
+                int ve = SkipJsonValue(s, vs, limit);
+                string file = ReadJsonStringMember(s, vs, ve, "file");
+                if (!string.IsNullOrEmpty(file))
+                {
+                    try
+                    {
+                        string norm = file.Replace('/', '\\').Trim();
+                        string dir = Path.GetDirectoryName(norm);
+                        if (!string.IsNullOrEmpty(dir))
+                        {
+                            dirLower = dir.TrimEnd('\\', '/').ToLowerInvariant();
+                            return true;
+                        }
+                    }
+                    catch { }
+                }
+                i = ve;
+            }
+            return false;
+        }
+
+        private static bool TryReadBrowseFadeMs(string s, int profileStart, int profileEnd, out bool hasTransition, out int fadeMs)
+        {
+            hasTransition = false;
+            fadeMs = 0;
+            int gs, ge, us, ue, bts, bte;
+            if (!TryFindJsonMember(s, profileStart, profileEnd, "general", out gs, out ge)) return false;
+            if (!TryFindJsonMember(s, gs, ge, "user", out us, out ue)) return false;
+            if (!TryFindJsonMember(s, us, ue, "browsetransition", out bts, out bte)) return false;
+            int ts, te;
+            if (!TryFindJsonMember(s, bts, bte, "transition", out ts, out te)) return false;
+            string tRaw = s.Substring(ts, te - ts).Trim();
+            if (tRaw == "null") return false;
+            string tStr = ReadJsonStringMember(s, bts, bte, "transition");
+            if (tStr == "" && tRaw.StartsWith("\"")) return false;
+            if (tStr == "" && !tRaw.StartsWith("\"")) tStr = tRaw;
+            hasTransition = true;
+            if (tStr == "-1")
+            {
+                fadeMs = 0;
+                return true;
+            }
+            int tts, tte;
+            int rawFade = 1000;
+            if (TryFindJsonMember(s, bts, bte, "transitiontime", out tts, out tte))
+            {
+                string ttRaw = s.Substring(tts, tte - tts).Trim().Trim('"');
+                int parsed;
+                if (int.TryParse(ttRaw, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed) && parsed > 0)
+                    rawFade = parsed;
+            }
+            fadeMs = Math.Max(0, Math.Min(3000, rawFade));
+            return true;
+        }
+
+        private static void ReadWeConfigState(string cfgPath, out string activeDirLower, out int fadeMs, out bool readOk)
+        {
+            activeDirLower = "";
+            fadeMs = 0;
+            readOk = false;
+            if (string.IsNullOrEmpty(cfgPath) || !File.Exists(cfgPath)) return;
+            string s;
+            try
+            {
+                using (var fs = new FileStream(cfgPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var sr = new StreamReader(fs, Encoding.UTF8))
+                    s = sr.ReadToEnd();
+            }
+            catch { return; }
+            if (string.IsNullOrEmpty(s)) return;
+            int len = s.Length;
+            int i = SkipJsonWs(s, 0, len);
+            if (i >= len || s[i] != '{') return;
+            int close = SkipJsonValue(s, i, len);
+            int limit = (close > i && s[close - 1] == '}') ? close - 1 : len;
+            i++;
+
+            string curUser = Environment.UserName ?? "";
+            int prefStart = 0, prefEnd = 0;
+            bool hasPref = false;
+            int ownerStart = 0, ownerEnd = 0;
+            bool hasOwner = false;
+            string ownerDir = "";
+
+            while (i < limit)
+            {
+                i = SkipJsonWs(s, i, limit);
+                if (i >= limit || s[i] == '}') break;
+                if (s[i] == ',') { i++; continue; }
+                string key;
+                if (!TryReadJsonString(s, ref i, limit, out key)) break;
+                i = SkipJsonWs(s, i, limit);
+                if (i >= limit || s[i] != ':') break;
+                int vs = SkipJsonWs(s, i + 1, limit);
+                int ve = SkipJsonValue(s, vs, limit);
+                if (!string.Equals(key, "?installdirectory", StringComparison.OrdinalIgnoreCase) && vs < ve && s[vs] == '{')
+                {
+                    if (!hasPref && !string.IsNullOrEmpty(curUser) && string.Equals(key, curUser, StringComparison.OrdinalIgnoreCase))
+                    {
+                        prefStart = vs; prefEnd = ve; hasPref = true;
+                    }
+                    else if (!hasPref)
+                    {
+                        int gs, ge;
+                        if (TryFindJsonMember(s, vs, ve, "general", out gs, out ge))
+                        {
+                            prefStart = vs; prefEnd = ve; hasPref = true;
+                        }
+                    }
+                    if (!hasOwner)
+                    {
+                        string d;
+                        if (TryReadFirstSelectedDir(s, vs, ve, out d))
+                        {
+                            ownerStart = vs; ownerEnd = ve; ownerDir = d; hasOwner = true;
+                        }
+                    }
+                    if (!string.IsNullOrEmpty(curUser) && string.Equals(key, curUser, StringComparison.OrdinalIgnoreCase))
+                    {
+                        string d;
+                        if (TryReadFirstSelectedDir(s, vs, ve, out d))
+                        {
+                            activeDirLower = d;
+                            prefStart = vs; prefEnd = ve; hasPref = true;
+                        }
+                    }
+                }
+                i = ve;
+            }
+            if (string.IsNullOrEmpty(activeDirLower)) activeDirLower = ownerDir;
+            bool hasTrans = false;
+            if (hasPref) TryReadBrowseFadeMs(s, prefStart, prefEnd, out hasTrans, out fadeMs);
+            if (!hasTrans && hasOwner) TryReadBrowseFadeMs(s, ownerStart, ownerEnd, out hasTrans, out fadeMs);
+            readOk = true;
+        }
+
+        private static string ResolveFallbackProjectPreview(string dir, string declPreview)
+        {
+            if (!string.IsNullOrEmpty(declPreview))
+            {
+                try
+                {
+                    string p = Path.Combine(dir, declPreview);
+                    if (File.Exists(p)) return Path.GetFullPath(p);
+                }
+                catch { }
+            }
+            foreach (string name in new[] { "preview.jpg", "preview.png", "preview.webp", "preview.jpeg", "preview.gif" })
+            {
+                try
+                {
+                    string cand = Path.Combine(dir, name);
+                    if (File.Exists(cand)) return Path.GetFullPath(cand);
+                }
+                catch { }
+            }
+            return "";
+        }
+
+        private static Process StartWeExeAsync(string exePath, string rawArgs)
+        {
+            if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath)) return null;
+            try
+            {
+                // UseShellExecute=true prevents the detached WE CLI process from inheriting our
+                // stdout/stderr pipes (otherwise callers block waiting for EOF until WE CLI exits).
+                var psi = new ProcessStartInfo
+                {
+                    FileName = exePath,
+                    Arguments = rawArgs,
+                    UseShellExecute = true,
+                    WindowStyle = ProcessWindowStyle.Hidden
+                };
+                return Process.Start(psi);
+            }
+            catch { return null; }
+        }
+
+        private static void RunApplyWe(
+            string weExeHint,
+            string weDir,
+            string rawProjectPath,
+            int monitor,
+            int screenCount,
+            bool muted,
+            bool paused,
+            string previewHint,
+            string genFile,
+            long expectedGen)
+        {
+            if (IsGenSuperseded(genFile, expectedGen))
+            {
+                Console.WriteLine("{\"ok\":false,\"superseded\":true}");
+                return;
+            }
+            if (string.IsNullOrEmpty(rawProjectPath))
+            {
+                WriteError("Missing wallpaper project path");
+                return;
+            }
+            string target;
+            try { target = Path.GetFullPath(rawProjectPath.Trim()); }
+            catch { target = rawProjectPath.Trim(); }
+            if (!File.Exists(target))
+            {
+                WriteError("Wallpaper project not found");
+                return;
+            }
+
+            bool running = Process.GetProcessesByName("wallpaper64").Length > 0
+                || Process.GetProcessesByName("wallpaper32").Length > 0;
+            bool hasTray = running && FindWindowW("WPETrayWindow", null) != IntPtr.Zero;
+            if (!running || !hasTray)
+            {
+                Console.WriteLine("{\"ok\":false,\"fallback\":true,\"reason\":\"not_ready\"}");
+                return;
+            }
+            string weExe = ResolveRunningWeExe(weExeHint);
+            if (string.IsNullOrEmpty(weExe))
+            {
+                Console.WriteLine("{\"ok\":false,\"fallback\":true,\"reason\":\"exe_missing\"}");
+                return;
+            }
+            if (string.IsNullOrEmpty(weDir))
+            {
+                try { weDir = Path.GetDirectoryName(weExe) ?? ""; } catch { weDir = ""; }
+            }
+
+            IntPtr beforeHwnd = GetActiveWpeHwnd();
+            bool wasActive = beforeHwnd != IntPtr.Zero;
+            var layoutSb = new StringBuilder(384);
+            int actualMonCount = AppendDesktopLayoutJson(layoutSb);
+            int effScreenCount = actualMonCount > 0 ? actualMonCount : Math.Max(1, screenCount);
+
+            string targetDir = "";
+            try { targetDir = (Path.GetDirectoryName(target) ?? "").TrimEnd('\\', '/').ToLowerInvariant(); } catch { }
+            string cfgPath = !string.IsNullOrEmpty(weDir) ? Path.Combine(weDir, "config.json") : "";
+
+            string prevDir = "";
+            int weFadeMs = 0;
+            bool cfgReadOk = false;
+            long lastCfgTicks = 0;
+            long lastCfgLen = -1;
+            try
+            {
+                if (!string.IsNullOrEmpty(cfgPath) && File.Exists(cfgPath))
+                {
+                    var fi = new FileInfo(cfgPath);
+                    lastCfgTicks = fi.LastWriteTimeUtc.Ticks;
+                    lastCfgLen = fi.Length;
+                }
+            }
+            catch { }
+            ReadWeConfigState(cfgPath, out prevDir, out weFadeMs, out cfgReadOk);
+
+            string metaType = "";
+            string metaPreviewDecl = "";
+            try
+            {
+                string pj = File.ReadAllText(target, Encoding.UTF8);
+                metaType = ReadJsonStringMember(pj, 0, pj.Length, "type").Trim().ToLowerInvariant();
+                metaPreviewDecl = ReadJsonStringMember(pj, 0, pj.Length, "preview");
+            }
+            catch { }
+            int extraMs = (metaType == "web" || metaType == "application") ? 250 : 0;
+
+            var launchedProcs = new List<Process>();
+            Action sendOpen = () =>
+            {
+                string quotedTarget = "\"" + target.Replace("\"", "\\\"") + "\"";
+                if (monitor >= 0)
+                {
+                    var p = StartWeExeAsync(weExe, "-control openWallpaper -file " + quotedTarget + " -monitor " + monitor.ToString(CultureInfo.InvariantCulture));
+                    if (p != null) launchedProcs.Add(p);
+                }
+                else if (effScreenCount > 1)
+                {
+                    for (int m = 0; m < effScreenCount; m++)
+                    {
+                        string argsM = "-control openWallpaper -file " + quotedTarget + " -monitor " + m.ToString(CultureInfo.InvariantCulture);
+                        if (m < effScreenCount - 1)
+                            InvokeWeExe(weExe, argsM, 3000);
+                        else
+                        {
+                            var p = StartWeExeAsync(weExe, argsM);
+                            if (p != null) launchedProcs.Add(p);
+                        }
+                    }
+                }
+                else
+                {
+                    var p = StartWeExeAsync(weExe, "-control openWallpaper -file " + quotedTarget);
+                    if (p != null) launchedProcs.Add(p);
+                }
+            };
+
+            bool sameTarget = !string.IsNullOrEmpty(prevDir) && string.Equals(prevDir, targetDir, StringComparison.Ordinal);
+            bool accepted = sameTarget;
+            bool sawFade = false;
+            bool superseded = false;
+            bool played = false;
+            bool sentMutePause = false;
+            int retries = 0;
+            long fadeGoneAtMs = -1;
+            long hwndSwappedAtMs = -1;
+            int minNoFadeMs = wasActive
+                ? ((weFadeMs > 0 ? (weFadeMs + 450) : 450) + extraMs)
+                : (Math.Max(320, weFadeMs > 0 ? (weFadeMs + 120) : 320) + extraMs);
+            int maxWaitMs = Math.Max(weFadeMs + 3200, 5500);
+
+            var sw = Stopwatch.StartNew();
+            try
+            {
+                sendOpen();
+
+                while (sw.ElapsedMilliseconds < maxWaitMs)
+                {
+                    if (IsGenSuperseded(genFile, expectedGen))
+                    {
+                        superseded = true;
+                        break;
+                    }
+                    long elapsed = sw.ElapsedMilliseconds;
+
+                    if (!accepted && !string.IsNullOrEmpty(cfgPath))
+                    {
+                        try
+                        {
+                            if (File.Exists(cfgPath))
+                            {
+                                var fi = new FileInfo(cfgPath);
+                                if (fi.LastWriteTimeUtc.Ticks != lastCfgTicks || fi.Length != lastCfgLen)
+                                {
+                                    lastCfgTicks = fi.LastWriteTimeUtc.Ticks;
+                                    lastCfgLen = fi.Length;
+                                    string nowDir;
+                                    int nowFade;
+                                    bool okNow;
+                                    ReadWeConfigState(cfgPath, out nowDir, out nowFade, out okNow);
+                                    if (okNow && string.Equals(nowDir, targetDir, StringComparison.Ordinal))
+                                        accepted = true;
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+
+                    bool fadeVis = IsWpeFadeWindowVisible();
+                    IntPtr curHwnd = GetActiveWpeHwnd();
+
+                    if (fadeVis)
+                    {
+                        sawFade = true;
+                        fadeGoneAtMs = -1;
+                    }
+                    else if (sawFade && fadeGoneAtMs < 0)
+                    {
+                        fadeGoneAtMs = elapsed;
+                    }
+
+                    if (beforeHwnd != IntPtr.Zero && curHwnd != IntPtr.Zero && curHwnd != beforeHwnd && hwndSwappedAtMs < 0)
+                        hwndSwappedAtMs = elapsed;
+
+                    if (accepted && !sentMutePause && (muted || paused))
+                    {
+                        sentMutePause = true;
+                        if (muted) { var p = StartWeExeAsync(weExe, "-control mute"); if (p != null) launchedProcs.Add(p); }
+                        if (paused) { var p = StartWeExeAsync(weExe, "-control pause"); if (p != null) launchedProcs.Add(p); }
+                    }
+
+                    if (!accepted)
+                    {
+                        if (!played && elapsed >= 1200 && curHwnd == IntPtr.Zero)
+                        {
+                            played = true;
+                            var p = StartWeExeAsync(weExe, "-control play");
+                            if (p != null) launchedProcs.Add(p);
+                            if (SleepInterruptible(550, genFile, expectedGen))
+                            {
+                                superseded = true;
+                                break;
+                            }
+                            sendOpen();
+                        }
+                        else if ((retries == 0 && elapsed >= 1600) || (retries == 1 && elapsed >= 3000))
+                        {
+                            retries++;
+                            sendOpen();
+                        }
+                    }
+                    else if (curHwnd == IntPtr.Zero && !played && elapsed >= 850)
+                    {
+                        played = true;
+                        var p = StartWeExeAsync(weExe, "-control play");
+                        if (p != null) launchedProcs.Add(p);
+                    }
+
+                    if (accepted && curHwnd != IntPtr.Zero && !fadeVis)
+                    {
+                        if (sameTarget && !sawFade && elapsed >= 120)
+                            break;
+                        if (sawFade && fadeGoneAtMs >= 0 && (elapsed - fadeGoneAtMs) >= 40)
+                            break;
+                        bool swapReady = (hwndSwappedAtMs < 0) || ((elapsed - hwndSwappedAtMs) >= Math.Max(220, extraMs));
+                        if (!sawFade && elapsed >= minNoFadeMs && swapReady)
+                            break;
+                    }
+
+                    Thread.Sleep(20);
+                }
+
+                if (!superseded)
+                {
+                    if (!sentMutePause && (muted || paused))
+                    {
+                        if (muted) { var p = StartWeExeAsync(weExe, "-control mute"); if (p != null) launchedProcs.Add(p); }
+                        if (paused) { var p = StartWeExeAsync(weExe, "-control pause"); if (p != null) launchedProcs.Add(p); }
+                    }
+                    try { DwmFlush(); DwmFlush(); } catch { }
+                }
+            }
+            finally
+            {
+                for (int i = 0; i < launchedProcs.Count; i++)
+                {
+                    try { launchedProcs[i].Dispose(); } catch { }
+                }
+            }
+            sw.Stop();
+
+            string outPreview = "";
+            if (!string.IsNullOrEmpty(previewHint) && File.Exists(previewHint))
+            {
+                try { outPreview = Path.GetFullPath(previewHint); } catch { outPreview = previewHint; }
+            }
+            else if (!string.IsNullOrEmpty(targetDir))
+            {
+                try { outPreview = ResolveFallbackProjectPreview(Path.GetDirectoryName(target) ?? "", metaPreviewDecl); } catch { }
+            }
+
+            var sb = new StringBuilder(512);
+            sb.Append("{\"ok\":").Append(superseded ? "false" : "true")
+              .Append(",\"superseded\":").Append(superseded ? "true" : "false")
+              .Append(",\"accepted\":").Append(accepted ? "true" : "false")
+              .Append(",\"sameTarget\":").Append(sameTarget ? "true" : "false")
+              .Append(",\"sawFade\":").Append(sawFade ? "true" : "false")
+              .Append(",\"fadeMs\":").Append(weFadeMs)
+              .Append(",\"waitedMs\":").Append(sw.ElapsedMilliseconds)
+              .Append(",\"activeProjectPath\":"); AppendJsonString(sb, target);
+            sb.Append(",\"previewPath\":"); AppendJsonString(sb, outPreview);
+            sb.Append(",\"desktopLayout\":").Append(layoutSb.ToString())
+              .Append('}');
             Console.WriteLine(sb.ToString());
         }
 
@@ -2231,6 +2850,10 @@ namespace WeSteamBridge
             bool matchAny = false;
             bool kickDownload = false;
             int settleMsArg = -1;
+            int screenCountArg = 1;
+            bool mutedArg = false;
+            bool pausedArg = false;
+            string previewArg = "";
             string genFileArg = "";
             long genArg = 0;
             List<string> reqTags = new List<string>();
@@ -2245,6 +2868,10 @@ namespace WeSteamBridge
                 else if (a == "--we-exe" && i + 1 < args.Length) weExe = args[++i];
                 else if (a == "--monitor" && i + 1 < args.Length) int.TryParse(args[++i], out monitor);
                 else if (a == "--settle" && i + 1 < args.Length) int.TryParse(args[++i], out settleMsArg);
+                else if (a == "--screen-count" && i + 1 < args.Length) int.TryParse(args[++i], out screenCountArg);
+                else if (a == "--muted") mutedArg = true;
+                else if (a == "--paused") pausedArg = true;
+                else if (a == "--preview" && i + 1 < args.Length) previewArg = args[++i];
                 else if (a == "--gen-file" && i + 1 < args.Length) genFileArg = args[++i];
                 else if (a == "--gen" && i + 1 < args.Length) long.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out genArg);
                 else if (a == "--sort" && i + 1 < args.Length) sort = args[++i].ToLowerInvariant();
@@ -2330,6 +2957,11 @@ namespace WeSteamBridge
             if (cmd == "control")
             {
                 RunWeControl(weExe, positional.Count > 0 ? positional[0] : "", monitor);
+                return 0;
+            }
+            if (cmd == "apply-we")
+            {
+                RunApplyWe(weExe, weDir, positional.Count > 0 ? positional[0] : "", monitor, Math.Max(1, screenCountArg), mutedArg, pausedArg, previewArg, genFileArg, genArg);
                 return 0;
             }
             if (cmd == "set-static")

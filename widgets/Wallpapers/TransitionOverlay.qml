@@ -516,8 +516,8 @@ Window {
         }
         holdTimeoutTimer.stop()
         // Always perform an atomic Window.opacity fade from the native-res finalHoldImg frame
-        // into the real desktop (120ms for settled static, 260ms for live WE) -> ZERO snap or flash!
-        finishFade.duration = overlay.isLiveCommit ? 260 : 120
+        // into the real desktop (120ms for settled static, 160ms for settled live WE) -> ZERO snap or flash!
+        finishFade.duration = overlay.isLiveCommit ? 160 : 120
         finishFade.restart()
     }
 
@@ -726,7 +726,7 @@ Window {
 
     Timer {
         id: commitTimer
-        interval: 40
+        interval: 16
         repeat: false
         onTriggered: {
             if (!overlay.committed) {
