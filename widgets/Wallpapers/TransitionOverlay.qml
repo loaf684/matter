@@ -44,6 +44,10 @@ Window {
     property real progress: 0
     property bool active: false
     property bool awaitingReveal: false
+    property bool holdingForNext: false
+    property bool handoffActive: false
+    property url handoffHoldUrl: ""
+    property var handoffHoldRect: null
     property int warmupSwaps: 0
     property int warmupReadyTicks: 0
     property bool isLiveCommit: false
@@ -340,8 +344,13 @@ Window {
         if (!overlay.active || !overlay.awaitingReveal)
             return
         overlay.awaitingReveal = false
+        overlay.holdingForNext = false
+        overlay.handoffActive = false
+        overlay.handoffHoldUrl = ""
+        overlay.handoffHoldRect = null
         revealCheckTimer.stop()
         revealFallbackTimer.stop()
+        prepHoldTimeoutTimer.stop()
         _repaintCanvases()
         // Frame 0 (matching the real desktop 1:1) is ALREADY presented in the D3D11 front buffer;
         // flipping Window.opacity 0 -> 1 is an atomic DWM composite with ZERO black flash!
@@ -349,6 +358,41 @@ Window {
         commitTimer.interval = 40
         commitTimer.restart()
         anim.restart()
+    }
+
+    function holdForNextTransition(preferredUrl: url) {
+        if (!overlay.active || overlay.opacity <= 0.05) {
+            stopNow()
+            return
+        }
+        anim.stop()
+        finishFade.stop()
+        commitTimer.stop()
+        holdTimeoutTimer.stop()
+        revealCheckTimer.stop()
+        revealFallbackTimer.stop()
+
+        if (overlay.holdingForNext && String(overlay.handoffHoldUrl || "") !== "") {
+            overlay.handoffActive = true
+            overlay.awaitingReveal = false
+            overlay.opacity = 1.0
+            prepHoldTimeoutTimer.restart()
+            return
+        }
+        const useNew = overlay.progress >= 0.45 && String(overlay.newUrl || "") !== ""
+        const fallbackUrl = useNew ? overlay.newUrl : (String(overlay.oldUrl || "") !== "" ? overlay.oldUrl : overlay.newUrl)
+        const holdU = String(preferredUrl || "") !== "" ? preferredUrl : fallbackUrl
+        if (String(holdU || "") === "") {
+            stopNow()
+            return
+        }
+        overlay.handoffHoldUrl = holdU
+        overlay.handoffHoldRect = (String(holdU) === String(overlay.newUrl)) ? stage.newRect : stage.oldRect
+        overlay.handoffActive = true
+        overlay.holdingForNext = true
+        overlay.awaitingReveal = false
+        overlay.opacity = 1.0
+        prepHoldTimeoutTimer.restart()
     }
 
     onFrameSwapped: {
@@ -368,10 +412,30 @@ Window {
         holdTimeoutTimer.stop()
         revealCheckTimer.stop()
         revealFallbackTimer.stop()
+        prepHoldTimeoutTimer.stop()
 
-        // Keep HWND alpha=0 BEFORE showing so DWM never flashes an uninitialized D3D11 backbuffer
-        // or `#090B11` frame while textures decode & upload!
-        overlay.opacity = 0.0
+        const keepOpaque = overlay.active && overlay.opacity > 0.05
+        if (keepOpaque) {
+            if (!overlay.holdingForNext) {
+                const useNew = overlay.progress >= 0.45 && String(overlay.newUrl || "") !== ""
+                const holdU = useNew ? overlay.newUrl : (String(overlay.oldUrl || "") !== "" ? overlay.oldUrl : overlay.newUrl)
+                if (String(holdU || "") !== "") {
+                    overlay.handoffHoldUrl = holdU
+                    overlay.handoffHoldRect = useNew ? stage.newRect : stage.oldRect
+                    overlay.handoffActive = true
+                }
+            }
+            overlay.holdingForNext = false
+            overlay.opacity = 1.0
+        } else {
+            overlay.handoffActive = false
+            overlay.holdingForNext = false
+            overlay.handoffHoldUrl = ""
+            overlay.handoffHoldRect = null
+            // Keep HWND alpha=0 BEFORE showing so DWM never flashes an uninitialized D3D11 backbuffer
+            // or `#090B11` frame while textures decode & upload!
+            overlay.opacity = 0.0
+        }
         overlay.awaitingReveal = true
         overlay.warmupSwaps = 0
         overlay.warmupReadyTicks = 0
@@ -472,7 +536,12 @@ Window {
         holdTimeoutTimer.stop()
         revealCheckTimer.stop()
         revealFallbackTimer.stop()
+        prepHoldTimeoutTimer.stop()
         overlay.awaitingReveal = false
+        overlay.holdingForNext = false
+        overlay.handoffActive = false
+        overlay.handoffHoldUrl = ""
+        overlay.handoffHoldRect = null
         overlay.opacity = 0.0
         overlay.active = false
         overlay.progress = 0
@@ -640,9 +709,19 @@ Window {
 
     Timer {
         id: revealFallbackTimer
-        interval: 450
+        interval: 500
         repeat: false
         onTriggered: overlay.revealAndStart()
+    }
+
+    Timer {
+        id: prepHoldTimeoutTimer
+        interval: 3500
+        repeat: false
+        onTriggered: {
+            if (overlay.holdingForNext)
+                overlay.stopNow()
+        }
     }
 
     Timer {
@@ -677,7 +756,12 @@ Window {
         duration: 120
         easing.type: Easing.InOutCubic
         onFinished: {
+            prepHoldTimeoutTimer.stop()
             overlay.awaitingReveal = false
+            overlay.holdingForNext = false
+            overlay.handoffActive = false
+            overlay.handoffHoldUrl = ""
+            overlay.handoffHoldRect = null
             overlay.active = false
             overlay.opacity = 0.0
             overlay._clearResources()
@@ -2425,6 +2509,16 @@ Window {
             visible: overlay.active
             source: overlay.active ? overlay.newUrl : ""
             placement: stage.newRect
+        }
+
+        // Opaque frozen frame bridging interrupted back-to-back switches so the desktop never blinks underneath
+        WallpaperPlane {
+            id: handoffCover
+            z: 60
+            anchors.fill: parent
+            visible: overlay.active && overlay.handoffActive && String(overlay.handoffHoldUrl) !== ""
+            source: overlay.handoffActive ? overlay.handoffHoldUrl : ""
+            placement: overlay.handoffHoldRect
         }
     }
 }

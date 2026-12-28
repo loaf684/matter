@@ -91,6 +91,7 @@ Window {
                     path: wPath,
                     previewPath: prev,
                     animPreviewPath: animP,
+                    previewRev: Number(w.previewRev || 0),
                     previewIsGif: animP !== "" || prev.toLowerCase().endsWith(".gif") || prev.toLowerCase().endsWith(".webp"),
                     title: w.title || "Wallpaper Engine",
                     weType: (w.type || "scene").toLowerCase(),

@@ -126,10 +126,12 @@ Item {
     property bool subjectPrewarmBusy: false
     property var subjectPrewarmFailed: ({})
     property string lastAppliedImagePath: ""
+    property string settledStaticImagePath: ""
     property var pendingTransitionJob: null
     property var pendingCommitFn: null
     property int transitionJobSeq: 0
     property int activeCommitToken: 0
+    property int staticSetGen: 0
     property bool suppressNativeTransition: false
     property bool pendingWhCacheClean: false
     property string pendingMatugenImagePath: ""
@@ -420,6 +422,7 @@ Item {
     readonly property string wePlaybackStatePath: dataStore.file("we_playback_state.json")
     readonly property string lastIntentFilePath: dataStore.file("last_wallpaper_intent.json")
     readonly property string whCacheDir: dataStore.file("wallhaven_cache")
+    readonly property string staticSetGenPath: dataStore.file("static_set_gen.txt")
     readonly property string wePropsOverridesPath: dataStore.file("we_props_overrides.json")
 
     // Effective list of static image folders (settings.folders minus removed + user-added)
@@ -1276,8 +1279,10 @@ Item {
             if (parsed && (parsed.kind === "static" || parsed.kind === "we")) {
                 intentKind = parsed.kind
                 intentWallpaperPath = parsed.path || ""
-                if (intentKind === "static" && intentWallpaperPath !== "" && FileStore.exists(intentWallpaperPath))
+                if (intentKind === "static" && intentWallpaperPath !== "" && FileStore.exists(intentWallpaperPath)) {
                     lastAppliedImagePath = intentWallpaperPath
+                    settledStaticImagePath = intentWallpaperPath
+                }
             }
         } catch (e) {}
     }
@@ -2844,8 +2849,8 @@ Item {
         const needOldGrid = isSand && !job.oldColorGrid && !(oldCached && oldCached.colorGrid) && job.oldPath !== ""
         const needPrep = transitionNeedsPrep(job.mode, job.newPath) || needOrigDims
         const autoMetaMatch = cached && Array.isArray(cached.recommendations) && cached.recommendations.length > 0
-            && (cached._title || "") === (job.title || "")
-            && (cached._tags || "") === (job.tags || "")
+            && (cached._title === undefined || cached._title === (job.title || ""))
+            && (cached._tags === undefined || cached._tags === (job.tags || ""))
         const hasFreshMeta = cached
             && (!isSand || !!cached.colorGrid)
             && subjectRecordValidFor(cached, job.newPath, job.mode)
@@ -2876,10 +2881,25 @@ Item {
             return
         }
 
-        // Stop any in-flight overlay, pending capture, or temp-cache cleanup so nothing leaks or deletes mid-transition!
+        // Stop pending capture/cleanup, discard any superseded uncommitted commitFn, and preempt any
+        // in-flight static set-static settle sleep so back-to-back clicks never queue behind old waits.
         whCacheCleanTimer.stop()
         desktopCaptureDelayTimer.stop()
-        transitionOverlay.stopNow()
+        pendingCommitFn = null
+        bumpStaticSetGen()
+        const wasOverlayOpaque = transitionOverlay.active && transitionOverlay.opacity > 0.05
+        const overlayOutUrl = wasOverlayOpaque
+            ? String(
+                (transitionOverlay.holdingForNext && String(transitionOverlay.handoffHoldUrl || "") !== "")
+                    ? transitionOverlay.handoffHoldUrl
+                    : ((transitionOverlay.progress >= 0.45 && String(transitionOverlay.newUrl || "") !== "") ? transitionOverlay.newUrl : (transitionOverlay.oldUrl || transitionOverlay.newUrl || ""))
+            )
+            : ""
+        const overlayOutPath = overlayOutUrl !== "" ? urlToWindowsPath(overlayOutUrl.split("?")[0].split("#")[0]) : ""
+        if (wasOverlayOpaque)
+            transitionOverlay.holdForNextTransition(overlayOutUrl)
+        else
+            transitionOverlay.stopNow()
 
         // Check actual window visibility (even if .closing === true!) so a fading picker NEVER leaks into ImageGrab!
         const pickerVis = desktopPicker !== null && desktopPicker.visible
@@ -2894,7 +2914,11 @@ Item {
         const commitToken = waitForCommit ? (++activeCommitToken) : 0
         let staticOldFile = ""
         if (!weActive) {
-            if (lastAppliedImagePath !== "" && FileStore.exists(lastAppliedImagePath)) {
+            if (wasOverlayOpaque && overlayOutPath !== "" && FileStore.exists(overlayOutPath)) {
+                staticOldFile = overlayOutPath
+            } else if (settledStaticImagePath !== "" && FileStore.exists(settledStaticImagePath)) {
+                staticOldFile = settledStaticImagePath
+            } else if (lastAppliedImagePath !== "" && FileStore.exists(lastAppliedImagePath)) {
                 staticOldFile = lastAppliedImagePath
             } else {
                 const scrName = wallpapers.Screen ? wallpapers.Screen.name : ""
@@ -2975,6 +2999,7 @@ Item {
     function finalizeStaticApply(filePath: string, isTemp: bool, dismissPicker: bool, needAutostartOff: bool, runHooks: bool) {
         if (filePath !== "") {
             lastAppliedImagePath = filePath
+            settledStaticImagePath = filePath
             stateRev++
         }
         if (needAutostartOff && weGlobalSettings.autostart !== false)
@@ -2993,7 +3018,16 @@ Item {
         }
     }
 
-    function runAsyncStaticSet(filePath: string, isTemp: bool, dismissPicker: bool, needAutostartOff: bool, commitToken: int, settleMs: int) {
+    function bumpStaticSetGen(): int {
+        const next = ++staticSetGen
+        try {
+            if (staticSetGenPath !== "")
+                FileStore.write(staticSetGenPath, String(next))
+        } catch (e) {}
+        return next
+    }
+
+    function runAsyncStaticSet(filePath: string, isTemp: bool, dismissPicker: bool, needAutostartOff: bool, commitToken: int, settleMs: int, genOverride: int) {
         if (weSteamBridgePath === "" || !FileStore.exists(weSteamBridgePath)) {
             if (filePath !== "" && FileStore.exists(filePath)) {
                 suppressNativeTransition = true
@@ -3006,6 +3040,7 @@ Item {
                 transitionOverlay.notifyCommitDone(commitToken)
             return
         }
+        const gen = (typeof genOverride === "number" && genOverride > 0) ? genOverride : bumpStaticSetGen()
         if (staticSetProc.running) {
             staticSetProc.queuedPath = filePath
             staticSetProc.queuedToken = commitToken
@@ -3013,6 +3048,7 @@ Item {
             staticSetProc.queuedDismiss = dismissPicker
             staticSetProc.queuedAutostartOff = needAutostartOff
             staticSetProc.queuedSettleMs = settleMs
+            staticSetProc.queuedGen = gen
             return
         }
         staticSetProc.targetPath = filePath
@@ -3024,6 +3060,12 @@ Item {
         if (weExePath !== "") {
             args.push("--we-exe")
             args.push(weExePath)
+        }
+        if (staticSetGenPath !== "" && gen > 0) {
+            args.push("--gen-file")
+            args.push(staticSetGenPath)
+            args.push("--gen")
+            args.push(`${gen}`)
         }
         args.push("set-static")
         args.push(filePath)
@@ -3077,7 +3119,7 @@ Item {
                     if (desktopPickerVisible)
                         desktopPicker.dismiss()
                 }
-                runAsyncStaticSet(filePath, isTemp, false, weGlobalSettings.autostart !== false, commitToken, fromOverlay ? -1 : 0)
+                runAsyncStaticSet(filePath, isTemp, false, weGlobalSettings.autostart !== false, commitToken, fromOverlay ? -1 : 0, 0)
                 return true
             }
         }
@@ -3091,6 +3133,7 @@ Item {
         if (ok) {
             if (screen < 0) {
                 lastAppliedImagePath = filePath
+                settledStaticImagePath = filePath
                 saveLastIntent("static", isTemp ? "" : filePath)
                 stateRev++
                 if (needWeClose) {
@@ -3282,14 +3325,15 @@ Item {
         if (!item)
             return ""
         void wsEnhRev
+        const revQ = (item.previewRev && item.previewRev > 0) ? ("?v=" + item.previewRev) : ""
         const localAnim = weAnimPathOf(item)
         if (localAnim !== "")
-            return pathToFileUrl(localAnim)
+            return pathToFileUrl(localAnim) + revQ
         // Steam Workshop WE items: upgrade to local 1440px HD if installed, else 3x-enhanced 768px WebP, else live Steam GIF!
         if (item.kind === "we_workshop") {
             const inst = findInstalledWeByWorkshopId(item.wsId || "")
             if (inst && inst.animPreviewPath && inst.animPreviewPath !== "")
-                return pathToFileUrl(inst.animPreviewPath)
+                return pathToFileUrl(inst.animPreviewPath) + ((inst.previewRev && inst.previewRev > 0) ? ("?v=" + inst.previewRev) : "")
             const enhAnim = wsEnhancedAnimForId(item.wsId || "")
             if (enhAnim !== "")
                 return pathToFileUrl(enhAnim)
@@ -3437,8 +3481,10 @@ Item {
             return
         }
         paletteSyncTimer.stop()
+        bumpStaticSetGen()
         staticSetProc.queuedPath = ""
         staticSetProc.queuedToken = 0
+        staticSetProc.queuedGen = 0
         // Guard against concurrent weCloseProc / weApplyProc / weAutostartProc!
         if (weApplyProc.running || weCloseProc.running || weAutostartProc.running) {
             if (weCloseProc.running) {
@@ -3476,8 +3522,10 @@ Item {
         weActive = true
         weActiveProjectPath = projPath
         weActivePreviewPath = resolvedPreview
-        if (screen < 0)
+        if (screen < 0) {
             lastAppliedImagePath = ""
+            settledStaticImagePath = ""
+        }
         stateRev++
         if (screen < 0)
             cleanWallhavenCacheNow()
@@ -3577,7 +3625,10 @@ Item {
         if (screen >= 0) {
             args.push("-Monitor", `${screen}`)
         } else if (staticAfterClose && staticAfterClose !== "" && FileStore.exists(staticAfterClose)) {
+            const gen = bumpStaticSetGen()
             args.push("-SetStatic", staticAfterClose)
+            if (staticSetGenPath !== "" && gen > 0)
+                args.push("-GenFile", staticSetGenPath, "-Gen", `${gen}`)
             weCloseProc.staticAfterClose = ""
             weCloseProc.appliedStaticPath = staticAfterClose
             weCloseProc.appliedIsTemp = normalizePath(staticAfterClose).startsWith(normalizePath(whCacheDir) + "\\")
@@ -5119,6 +5170,7 @@ Item {
         property bool queuedDismiss: false
         property bool queuedAutostartOff: false
         property int queuedSettleMs: -1
+        property int queuedGen: 0
 
         format: "json"
         timeout: 15000
@@ -5130,17 +5182,20 @@ Item {
             const autoOff = needAutostartOff
             targetPath = ""
             commitToken = 0
-            let ok = false
-            if (p !== "" && FileStore.exists(p)) {
+            const hasQueued = queuedPath !== ""
+            if (!hasQueued && wallpapers.intentKind !== "we" && p !== "" && FileStore.exists(p)) {
                 wallpapers.suppressNativeTransition = true
-                ok = library.setWallpaper(p)
+                const ok = library.setWallpaper(p)
                 wallpapers.suppressNativeTransition = false
+                if (ok)
+                    wallpapers.finalizeStaticApply(p, tmp, dis, autoOff, false)
             }
-            if (ok)
-                wallpapers.finalizeStaticApply(p, tmp, dis, autoOff, false)
             if (tok > 0)
                 transitionOverlay.notifyCommitDone(tok)
-            drainQueuedStaticSet()
+            if (hasQueued) {
+                queuedAutostartOff = queuedAutostartOff || autoOff
+                drainQueuedStaticSet()
+            }
         }
         onFinished: {
             const p = targetPath
@@ -5151,6 +5206,7 @@ Item {
             const d = staticSetProc.data
             targetPath = ""
             commitToken = 0
+            const superseded = !!(d && d.superseded)
             let ok = !!(d && d.ok)
             if (d && d.desktopLayout && typeof d.desktopLayout === "object")
                 wallpapers.desktopWallpaperLayout = d.desktopLayout
@@ -5159,6 +5215,22 @@ Item {
                 wallpapers.weActiveProjectPath = ""
                 wallpapers.weActivePreviewPath = ""
                 wallpapers.stateRev++
+            }
+            const hasQueued = queuedPath !== ""
+            if (hasQueued) {
+                // Superseded by a newer queued static wallpaper: skip redundant fallback/Matugen/hooks for the old one
+                if (ok && p !== "")
+                    wallpapers.settledStaticImagePath = p
+                queuedAutostartOff = queuedAutostartOff || autoOff
+                if (tok > 0)
+                    transitionOverlay.notifyCommitDone(tok)
+                drainQueuedStaticSet()
+                return
+            }
+            if (superseded || wallpapers.intentKind === "we") {
+                if (tok > 0)
+                    transitionOverlay.notifyCommitDone(tok)
+                return
             }
             let ranLib = false
             if (!ok && p !== "" && FileStore.exists(p)) {
@@ -5169,11 +5241,8 @@ Item {
             }
             if (tok > 0)
                 transitionOverlay.notifyCommitDone(tok)
-            const hasQueued = queuedPath !== ""
             if (ok)
                 wallpapers.finalizeStaticApply(p, tmp, dis, autoOff, !ranLib)
-            if (hasQueued)
-                drainQueuedStaticSet()
         }
 
         function drainQueuedStaticSet() {
@@ -5184,9 +5253,11 @@ Item {
                 const qdis = queuedDismiss
                 const qao = queuedAutostartOff
                 const qset = queuedSettleMs
+                const qgen = queuedGen
                 queuedPath = ""
                 queuedToken = 0
-                wallpapers.runAsyncStaticSet(qp, qtmp, qdis, qao, qt, qset)
+                queuedGen = 0
+                wallpapers.runAsyncStaticSet(qp, qtmp, qdis, qao, qt, qset, qgen)
             }
         }
     }
@@ -5565,6 +5636,7 @@ Item {
                 if (!wallpapers.weActive && wallpapers.lastAppliedImagePath === ""
                     && d.staticWallpaperPath && FileStore.exists(d.staticWallpaperPath)) {
                     wallpapers.lastAppliedImagePath = d.staticWallpaperPath
+                    wallpapers.settledStaticImagePath = d.staticWallpaperPath
                 }
             }
             wallpapers.weSteamRunning = !!d.steamRunning
@@ -5659,40 +5731,55 @@ Item {
         id: weHdExtractProc
 
         format: "json"
-        timeout: 120000
+        timeout: 180000
+        onFailed: {
+            console.warn("we-hd-preview.py failed", weHdExtractProc.error)
+            if (wallpapers.pendingWeHdExtract) {
+                wallpapers.pendingWeHdExtract = false
+                wallpapers.triggerWeHdBatchExtract()
+            }
+        }
         onFinished: {
             const d = weHdExtractProc.data
-            if (!d || !d.ok || !d.results || typeof d.results !== "object")
-                return
-            const map = d.results
-            const cur = wallpapers.weItems || []
-            let changed = false
-            const next = []
-            for (let i = 0; i < cur.length; i++) {
-                const it = cur[i]
-                if (!it) { next.push(it); continue }
-                const k = wallpapers.normalizePath(it.dir || wallpapers.folderDirOf(it.projectPath || ""))
-                const hit = map[k]
-                if (hit && hit.ok && hit.path) {
-                    const animP = String(hit.animPath || it.animPreviewPath || "")
-                    const copy = Object.assign({}, it, {
-                        previewPath: hit.path,
-                        animPreviewPath: animP,
-                        previewIsGif: animP !== "",
-                        previewQuality: hit.quality || "extracted",
-                        needsHdPreview: false
-                    })
-                    next.push(copy)
-                    changed = true
-                    if (wallpapers.normalizePath(it.projectPath || "") === wallpapers.normalizePath(wallpapers.weActiveProjectPath))
-                        wallpapers.weActivePreviewPath = hit.path
-                } else {
-                    next.push(it)
+            if (d && d.ok && d.results && typeof d.results === "object") {
+                const map = d.results
+                const cur = wallpapers.weItems || []
+                const nowRev = Date.now()
+                let changed = false
+                const next = []
+                for (let i = 0; i < cur.length; i++) {
+                    const it = cur[i]
+                    if (!it) { next.push(it); continue }
+                    const k = wallpapers.normalizePath(it.dir || wallpapers.folderDirOf(it.projectPath || ""))
+                    const hit = map[k]
+                    if (hit && hit.ok && hit.path) {
+                        const animP = String(hit.animPath || it.animPreviewPath || "")
+                        const q = String(hit.quality || "extracted")
+                        const rev = hit.cached ? Number(it.previewRev || 0) : nowRev
+                        const copy = Object.assign({}, it, {
+                            previewPath: hit.path,
+                            animPreviewPath: animP,
+                            previewIsGif: animP !== "",
+                            previewQuality: q,
+                            previewRev: rev,
+                            needsHdPreview: q === "fallback"
+                        })
+                        next.push(copy)
+                        changed = true
+                        if (wallpapers.normalizePath(it.projectPath || "") === wallpapers.normalizePath(wallpapers.weActiveProjectPath))
+                            wallpapers.weActivePreviewPath = hit.path
+                    } else {
+                        next.push(it)
+                    }
+                }
+                if (changed) {
+                    wallpapers.weItems = next
+                    wallpapers.stateRev++
                 }
             }
-            if (changed) {
-                wallpapers.weItems = next
-                wallpapers.stateRev++
+            if (wallpapers.pendingWeHdExtract) {
+                wallpapers.pendingWeHdExtract = false
+                wallpapers.triggerWeHdBatchExtract()
             }
         }
     }
@@ -5909,12 +5996,12 @@ Item {
                     wallpapers.setWeAutostart(false)
             }
             if (queuedP !== "" && FileStore.exists(queuedP)) {
-                wallpapers.runAsyncStaticSet(queuedP, queuedTmp, false, false, queuedTok > 0 ? queuedTok : tok, -1)
+                wallpapers.runAsyncStaticSet(queuedP, queuedTmp, false, false, queuedTok > 0 ? queuedTok : tok, -1, 0)
             } else {
                 if (tok > 0)
                     transitionOverlay.notifyCommitDone(tok)
-                if (appP !== "" && FileStore.exists(appP))
-                    wallpapers.runAsyncStaticSet(appP, appTmp, false, false, 0, 0)
+                if (wallpapers.intentKind !== "we" && appP !== "" && FileStore.exists(appP))
+                    wallpapers.runAsyncStaticSet(appP, appTmp, false, false, 0, 0, 0)
             }
             if (wallpapers.pendingWeApply) {
                 const next = wallpapers.pendingWeApply
@@ -5973,13 +6060,15 @@ Item {
                 if (tok > 0 && queuedTok > 0 && tok !== queuedTok)
                     transitionOverlay.notifyCommitDone(tok)
                 if (queuedTok > 0) {
-                    wallpapers.runAsyncStaticSet(queuedP, queuedTmp, false, false, queuedTok, -1)
+                    wallpapers.runAsyncStaticSet(queuedP, queuedTmp, false, false, queuedTok, -1, 0)
                 } else {
                     wallpapers.setStaticStraight(queuedP)
                     if (tok > 0) transitionOverlay.notifyCommitDone(tok)
                 }
             } else if (!stillUp && appP !== "") {
-                if (d && (d.staticFallback || d.staticOk === false) && FileStore.exists(appP)) {
+                if (d && d.staticSkipped) {
+                    // Superseded while WE was closing; leave desktop/Matugen for the newer selection
+                } else if (d && (d.staticFallback || d.staticOk === false) && FileStore.exists(appP)) {
                     // Shell decoder required (e.g. .webp / .avif): fall back to Qt/IDesktopWallpaper library.setWallpaper()
                     wallpapers.suppressNativeTransition = true
                     const libOk = library.setWallpaper(appP)
@@ -7440,6 +7529,7 @@ Item {
                     path: we.projectPath,
                     previewPath: we.previewPath,
                     animPreviewPath: animP,
+                    previewRev: Number(we.previewRev || 0),
                     previewIsGif: animP !== "" || !!we.previewIsGif,
                     norm: norm,
                     name: title,
@@ -7562,6 +7652,7 @@ Item {
                     path: we.projectPath,
                     previewPath: we.previewPath,
                     animPreviewPath: animP,
+                    previewRev: Number(we.previewRev || 0),
                     previewIsGif: animP !== "" || !!we.previewIsGif,
                     norm: norm,
                     name: title,

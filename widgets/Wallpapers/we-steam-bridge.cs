@@ -872,11 +872,45 @@ namespace WeSteamBridge
             }
         }
 
-        private static void RunSetStatic(string rawPath, int settleOverrideMs, string weExeHint)
+        private static bool IsGenSuperseded(string genFile, long expectedGen)
+        {
+            if (expectedGen <= 0 || string.IsNullOrEmpty(genFile)) return false;
+            try
+            {
+                if (!File.Exists(genFile)) return false;
+                string raw = File.ReadAllText(genFile, Encoding.UTF8).Trim();
+                long cur;
+                if (long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out cur))
+                    return cur != expectedGen;
+            }
+            catch { }
+            return false;
+        }
+
+        private static bool SleepInterruptible(int totalMs, string genFile, long expectedGen)
+        {
+            if (totalMs <= 0) return IsGenSuperseded(genFile, expectedGen);
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < totalMs)
+            {
+                if (IsGenSuperseded(genFile, expectedGen)) return true;
+                int rem = totalMs - (int)sw.ElapsedMilliseconds;
+                if (rem <= 0) break;
+                Thread.Sleep(rem < 20 ? rem : 20);
+            }
+            return IsGenSuperseded(genFile, expectedGen);
+        }
+
+        private static void RunSetStatic(string rawPath, int settleOverrideMs, string weExeHint, string genFile, long expectedGen)
         {
             if (string.IsNullOrEmpty(rawPath))
             {
                 WriteError("Missing wallpaper path");
+                return;
+            }
+            if (IsGenSuperseded(genFile, expectedGen))
+            {
+                Console.WriteLine("{\"ok\":false,\"superseded\":true}");
                 return;
             }
             string fullPath;
@@ -888,9 +922,11 @@ namespace WeSteamBridge
                 WriteError("Wallpaper file not found");
                 return;
             }
+            long srcFileLen = 0;
             try
             {
-                if (new FileInfo(fullPath).Length <= 0)
+                srcFileLen = new FileInfo(fullPath).Length;
+                if (srcFileLen <= 0)
                 {
                     WriteError("Wallpaper file is empty");
                     return;
@@ -949,31 +985,112 @@ namespace WeSteamBridge
                 }
             }
 
+            string prevWallpaperReg = "";
+            try
+            {
+                using (var rk = Registry.CurrentUser.OpenSubKey(@"Control Panel\Desktop"))
+                {
+                    if (rk != null) prevWallpaperReg = Convert.ToString(rk.GetValue("Wallpaper") ?? "");
+                }
+            }
+            catch { }
+
+            string tcPath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "Microsoft", "Windows", "Themes", "TranscodedWallpaper");
+            long tcPrevTicks = 0;
+            long tcPrevLen = -1;
+            try
+            {
+                if (File.Exists(tcPath))
+                {
+                    var fi = new FileInfo(tcPath);
+                    tcPrevTicks = fi.LastWriteTimeUtc.Ticks;
+                    tcPrevLen = fi.Length;
+                }
+            }
+            catch { }
+
+            if (IsGenSuperseded(genFile, expectedGen))
+            {
+                Console.WriteLine("{\"ok\":false,\"superseded\":true,\"weStopped\":" + (weStopped ? "true" : "false") + "}");
+                return;
+            }
+
             var sw = Stopwatch.StartNew();
             bool ok = SystemParametersInfoW(20, 0, applyPath, 0x01 | 0x02);
             sw.Stop();
 
             int animEnabled = 1;
             try { SystemParametersInfoW(0x1042, 0, out animEnabled, 0); } catch { }
+            int transcodeWaitMs = 0;
+            bool tcChanged = false;
+            bool superseded = false;
             int settleMs = 0;
             if (ok)
             {
-                // When Windows client-area animations are enabled, Explorer runs a ~550-650ms desktop
-                // crossfade after SPI_SETDESKWALLPAPER; waiting behind our opaque TransitionOverlay
-                // guarantees zero back-and-forth flash showing the previous wallpaper!
-                settleMs = (settleOverrideMs >= 0) ? settleOverrideMs : (animEnabled != 0 ? 720 : 140);
-                if (settleMs > 0) Thread.Sleep(settleMs);
-                try { DwmFlush(); DwmFlush(); } catch { }
+                // Explorer asynchronously decodes/transcodes huge wallpapers (e.g. 20MB 7K PNGs) into
+                // TranscodedWallpaper AFTER SPI_SETDESKWALLPAPER returns; poll briefly (interruptible
+                // immediately if a newer click supersedes this one!) so we neither flash nor stall.
+                bool pathChanged = !string.Equals(prevWallpaperReg.Trim(), applyPath.Trim(), StringComparison.OrdinalIgnoreCase);
+                if (settleOverrideMs < 0 && pathChanged)
+                {
+                    int tcCapMs = srcFileLen >= 8000000L ? 1800 : 900;
+                    var tcSw = Stopwatch.StartNew();
+                    while (tcSw.ElapsedMilliseconds < tcCapMs)
+                    {
+                        if (IsGenSuperseded(genFile, expectedGen))
+                        {
+                            superseded = true;
+                            break;
+                        }
+                        try
+                        {
+                            if (File.Exists(tcPath))
+                            {
+                                var fi = new FileInfo(tcPath);
+                                if (fi.LastWriteTimeUtc.Ticks != tcPrevTicks || fi.Length != tcPrevLen)
+                                {
+                                    tcChanged = true;
+                                    break;
+                                }
+                            }
+                        }
+                        catch { }
+                        Thread.Sleep(15);
+                    }
+                    tcSw.Stop();
+                    transcodeWaitMs = (int)tcSw.ElapsedMilliseconds;
+                }
+                if (!superseded)
+                {
+                    // When TranscodedWallpaper changed, wait for Explorer's ~550-650ms desktop crossfade.
+                    // If pathChanged && !tcChanged after polling, Explorer skipped rewriting it (never stack +720ms).
+                    if (settleOverrideMs >= 0)
+                        settleMs = settleOverrideMs;
+                    else if (pathChanged && !tcChanged)
+                        settleMs = 0;
+                    else
+                        settleMs = animEnabled != 0 ? 640 : 120;
+                    superseded = SleepInterruptible(settleMs, genFile, expectedGen);
+                }
+                if (!superseded)
+                {
+                    try { DwmFlush(); DwmFlush(); } catch { }
+                }
             }
 
             var sb = new StringBuilder(512);
             sb.Append("{\"ok\":").Append(ok ? "true" : "false");
+            sb.Append(",\"superseded\":").Append(superseded ? "true" : "false");
+            sb.Append(",\"tcChanged\":").Append(tcChanged ? "true" : "false");
             sb.Append(",\"path\":"); AppendJsonString(sb, fullPath);
             sb.Append(",\"appliedPath\":"); AppendJsonString(sb, applyPath);
             sb.Append(",\"converted\":").Append(converted ? "true" : "false");
             sb.Append(",\"weStopped\":").Append(weStopped ? "true" : "false");
             sb.Append(",\"animEnabled\":").Append(animEnabled != 0 ? "true" : "false");
             sb.Append(",\"spiMs\":").Append(sw.ElapsedMilliseconds);
+            sb.Append(",\"transcodeWaitMs\":").Append(transcodeWaitMs);
             sb.Append(",\"settleMs\":").Append(settleMs);
             sb.Append(",\"desktopLayout\":"); AppendDesktopLayoutJson(sb);
             sb.Append("}");
@@ -2114,6 +2231,8 @@ namespace WeSteamBridge
             bool matchAny = false;
             bool kickDownload = false;
             int settleMsArg = -1;
+            string genFileArg = "";
+            long genArg = 0;
             List<string> reqTags = new List<string>();
             List<string> reqGroups = new List<string>();
             List<string> exclTags = new List<string>();
@@ -2126,6 +2245,8 @@ namespace WeSteamBridge
                 else if (a == "--we-exe" && i + 1 < args.Length) weExe = args[++i];
                 else if (a == "--monitor" && i + 1 < args.Length) int.TryParse(args[++i], out monitor);
                 else if (a == "--settle" && i + 1 < args.Length) int.TryParse(args[++i], out settleMsArg);
+                else if (a == "--gen-file" && i + 1 < args.Length) genFileArg = args[++i];
+                else if (a == "--gen" && i + 1 < args.Length) long.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out genArg);
                 else if (a == "--sort" && i + 1 < args.Length) sort = args[++i].ToLowerInvariant();
                 else if (a == "--page" && i + 1 < args.Length) uint.TryParse(args[++i], out page);
                 else if (a == "--trend-days" && i + 1 < args.Length) uint.TryParse(args[++i], out trendDays);
@@ -2213,7 +2334,7 @@ namespace WeSteamBridge
             }
             if (cmd == "set-static")
             {
-                RunSetStatic(positional.Count > 0 ? positional[0] : "", settleMsArg, weExe);
+                RunSetStatic(positional.Count > 0 ? positional[0] : "", settleMsArg, weExe, genFileArg, genArg);
                 return 0;
             }
 

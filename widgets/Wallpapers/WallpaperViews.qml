@@ -90,6 +90,10 @@ Item {
         return t * t * (3.0 - 2.0 * t)
     }
 
+    function _revSuffix(obj: var): string {
+        return (obj && obj.previewRev && obj.previewRev > 0) ? ("?v=" + obj.previewRev) : ""
+    }
+
     function itemThumbUrl(it: var): string {
         if (!it)
             return ""
@@ -99,7 +103,7 @@ Item {
         if (it.kind === "we_workshop") {
             const inst = wallpapers.findInstalledWeByWorkshopId(it.wsId)
             if (inst && inst.previewPath)
-                return wallpapers.pathToFileUrl(inst.previewPath)
+                return wallpapers.pathToFileUrl(inst.previewPath) + _revSuffix(inst)
             const enhStill = wallpapers.wsEnhancedStillForId(it.wsId)
             if (enhStill !== "")
                 return wallpapers.pathToFileUrl(enhStill)
@@ -109,7 +113,7 @@ Item {
             return it.fullUrl || it.thumbUrl || ""
         if (it.kind === "we" && (!it.path || it.path === ""))
             return it.thumbUrl || ""
-        return wallpapers.pathToFileUrl(it.previewPath || it.path || "")
+        return wallpapers.pathToFileUrl(it.previewPath || it.path || "") + _revSuffix(it)
     }
 
     function itemFastThumbUrl(it: var): string {
@@ -123,7 +127,7 @@ Item {
         if (it.kind === "we_workshop") {
             const inst = wallpapers.findInstalledWeByWorkshopId(it.wsId)
             if (inst && inst.previewPath)
-                return wallpapers.pathToFileUrl(inst.previewPath)
+                return wallpapers.pathToFileUrl(inst.previewPath) + _revSuffix(inst)
             const enhStill = wallpapers.wsEnhancedStillForId(it.wsId)
             if (enhStill !== "")
                 return wallpapers.pathToFileUrl(enhStill)
@@ -133,7 +137,7 @@ Item {
             return it.thumbUrl || it.fullUrl || ""
         if (it.kind === "we" && (!it.path || it.path === ""))
             return it.thumbUrl || ""
-        return wallpapers.pathToFileUrl(it.previewPath || it.path || "")
+        return wallpapers.pathToFileUrl(it.previewPath || it.path || "") + _revSuffix(it)
     }
 
     function itemIsLiveWe(it: var): bool {
@@ -148,12 +152,12 @@ Item {
         void wallpapers.wsEnhRev
         // Installed WE items: play real 1440px HD animated WebP (_anim.webp)
         if (it.animPreviewPath && it.animPreviewPath !== "")
-            return wallpapers.pathToFileUrl(it.animPreviewPath)
+            return wallpapers.pathToFileUrl(it.animPreviewPath) + _revSuffix(it)
         // Steam Workshop WE items: upgrade to local 1440px HD if installed, else 3x-enhanced 768px WebP, else live Steam GIF!
         if (it.kind === "we_workshop") {
             const inst = wallpapers.findInstalledWeByWorkshopId(it.wsId)
             if (inst && inst.animPreviewPath && inst.animPreviewPath !== "")
-                return wallpapers.pathToFileUrl(inst.animPreviewPath)
+                return wallpapers.pathToFileUrl(inst.animPreviewPath) + _revSuffix(inst)
             const enhAnim = wallpapers.wsEnhancedAnimForId(it.wsId)
             if (enhAnim !== "")
                 return wallpapers.pathToFileUrl(enhAnim)

@@ -37,7 +37,9 @@ param(
     [string]$SetGlobalSettings = "",
     [string]$SetAutostart = "",
     [string]$SetStatic = "",
-    [string]$ScanMtimes = ""
+    [string]$ScanMtimes = "",
+    [string]$GenFile = "",
+    [int64]$Gen = 0
 )
 
 $ErrorActionPreference = "SilentlyContinue"
@@ -458,13 +460,34 @@ function Get-WeHdPreviewInfo([string]$ProjectDir) {
         $cdir = Join-Path $env:LOCALAPPDATA "YASB\data\Wallpapers\we_hd_previews"
         $ext = Join-Path $cdir ($key + "_ext.jpg")
         $anim = Join-Path $cdir ($key + "_anim.webp")
+        $metaPath = Join-Path $cdir ($key + "_meta.json")
         $hasExt = (Test-Path -LiteralPath $ext) -and (Get-Item -LiteralPath $ext).Length -gt 5000
         $hasAnim = (Test-Path -LiteralPath $anim) -and (Get-Item -LiteralPath $anim).Length -gt 8000
+        $quality = "extracted"
+        $metaOk = $false
+        $needsUpgrade = $true
+        if (Test-Path -LiteralPath $metaPath) {
+            try {
+                $m = [System.IO.File]::ReadAllText($metaPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+                if ($m -and $m.quality) {
+                    $quality = [string]$m.quality
+                    $metaOk = $true
+                    $failRecent = $false
+                    if ($m.liveFailTs) {
+                        $nowEpoch = ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+                        if (($nowEpoch - [double]$m.liveFailTs) -lt 300) { $failRecent = $true }
+                    }
+                    $needsUpgrade = ($quality -eq "fallback" -and -not $failRecent)
+                }
+            } catch {}
+        }
         if ($hasExt) {
             return @{
-                Path     = $ext
-                AnimPath = if ($hasAnim) { $anim } else { "" }
-                Quality  = "extracted"
+                Path         = $ext
+                AnimPath     = if ($hasAnim) { $anim } else { "" }
+                Quality      = $quality
+                MetaOk       = $metaOk
+                NeedsUpgrade = $needsUpgrade
             }
         }
     } catch {}
@@ -790,7 +813,7 @@ function Read-WeProject([string]$ProjectDir, [string]$SourceKind) {
     $gifPreviewPath = if ($rawPreview -and $rawPreview.ToLowerInvariant().EndsWith(".gif")) { $rawPreview } else { "" }
     $animPreviewPath = if ($hdInfo -and $hdInfo.AnimPath) { $hdInfo.AnimPath } elseif (-not ($hdInfo -and $hdInfo.Path) -and $gifPreviewPath) { $gifPreviewPath } else { "" }
     $previewQuality = if ($hdInfo -and $hdInfo.Quality) { $hdInfo.Quality } elseif ($previewPath.ToLowerInvariant().EndsWith(".gif")) { "gif" } else { "original" }
-    $needsHdPreview = ($previewQuality -eq "gif") -or (($SourceKind -ne "default") -and (-not ($hdInfo -and $hdInfo.Path) -or -not ($hdInfo -and $hdInfo.AnimPath)))
+    $needsHdPreview = ($previewQuality -eq "gif") -or (($SourceKind -ne "default") -and (-not ($hdInfo -and $hdInfo.Path) -or -not ($hdInfo -and $hdInfo.AnimPath) -or ($hdInfo -and $hdInfo.NeedsUpgrade)))
 
     $tags = @()
     if ($meta.tags) {
@@ -1363,7 +1386,8 @@ if ($Close) {
                 } else {
                     & $we.Exe -control stop 2>$null
                 }
-                Start-Sleep -Milliseconds 320
+                $pollMs = if ($attempt -eq 1) { 100 } elseif ($attempt -eq 2) { 180 } else { 280 }
+                Start-Sleep -Milliseconds $pollMs
                 if (-not (Test-WeDesktopWindowActive)) { break }
             }
             $stillActive = [bool](Test-WeDesktopWindowActive)
@@ -1373,24 +1397,32 @@ if ($Close) {
     # AFTER WE's live window is gone so WE can never leave a stale backdrop behind!
     $staticOk = $false
     $staticFallback = $false
+    $staticSkipped = $false
     $appliedStaticPath = ""
     $closeDesktopLayout = $null
     if (-not $stillActive -and $SetStatic -ne "") {
-        $stTarget = Normalize-FullPath $SetStatic
+        if ($Gen -gt 0 -and $GenFile -ne "" -and (Test-Path -LiteralPath $GenFile)) {
+            try {
+                $curGen = [int64](([System.IO.File]::ReadAllText($GenFile, [System.Text.Encoding]::UTF8)).Trim())
+                if ($curGen -ne $Gen) { $staticSkipped = $true }
+            } catch {}
+        }
+        $stTarget = if ($staticSkipped) { "" } else { Normalize-FullPath $SetStatic }
         if ($stTarget -and (Test-Path -LiteralPath $stTarget -PathType Leaf)) {
             $fastBridge = Ensure-SteamBridgeExe
             if ($fastBridge -and (Test-Path -LiteralPath $fastBridge)) {
-                $stRaw = if ($we.Exe) {
-                    (& $fastBridge --we-exe $we.Exe set-static $stTarget 2>$null)
-                } else {
-                    (& $fastBridge set-static $stTarget 2>$null)
-                }
+                $stArgs = @()
+                if ($we.Exe) { $stArgs += @("--we-exe", $we.Exe) }
+                if ($Gen -gt 0 -and $GenFile -ne "") { $stArgs += @("--gen-file", $GenFile, "--gen", "$Gen") }
+                $stArgs += @("set-static", $stTarget)
+                $stRaw = & $fastBridge @stArgs 2>$null
                 if ($stRaw) {
                     try {
                         $stObj = ($stRaw -join "`n") | ConvertFrom-Json
                         if ($stObj) {
                             $staticOk = [bool]$stObj.ok
                             $staticFallback = [bool]$stObj.fallback
+                            if ($stObj.superseded) { $staticSkipped = $true }
                             if ($stObj.appliedPath) { $appliedStaticPath = [string]$stObj.appliedPath }
                             if ($stObj.desktopLayout) { $closeDesktopLayout = $stObj.desktopLayout }
                         }
@@ -1430,6 +1462,7 @@ public static class YasbStaticWallpaper {
         stillActive    = $stillActive
         staticOk       = $staticOk
         staticFallback = $staticFallback
+        staticSkipped  = $staticSkipped
         appliedPath    = $appliedStaticPath
     }
     if ($null -ne $closeDesktopLayout) {

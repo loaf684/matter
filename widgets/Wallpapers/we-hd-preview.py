@@ -231,15 +231,38 @@ def _is_we_tray_running() -> bool:
         return False
 
 
-def _is_lowres_square_anim(anim_path: str) -> bool:
+def _is_lowres_anim(anim_path: str) -> bool:
     if not anim_path or not os.path.isfile(anim_path):
         return False
     try:
         with Image.open(anim_path) as im:
             w, h = im.size
-            return w == h and w <= 768
+            return max(w, h) <= 768
     except Exception:
         return False
+
+
+def _read_cache_meta(meta_path: str) -> dict:
+    if not meta_path or not os.path.isfile(meta_path):
+        return {}
+    try:
+        with open(meta_path, "r", encoding="utf-8", errors="replace") as f:
+            obj = json.load(f)
+            return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_cache_meta(meta_path: str, data: dict) -> None:
+    tmp = _unique_tmp(meta_path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=True)
+        os.replace(tmp, meta_path)
+    except Exception:
+        pass
+    finally:
+        _cleanup_tmp(tmp)
 
 
 def _cloak_render_hwnd(hwnd: int, w: int, h: int):
@@ -302,16 +325,28 @@ def _filter_clean_frames(raw_bgrs: list, target_n: int = 24) -> list:
     dists = np.mean(np.abs(thumbs - ref), axis=(1, 2, 3))
     med_d = float(np.median(dists))
     mad_d = float(np.median(np.abs(dists - med_d)))
-    # Reject partial-pass frames (missing foreground character, grey GPU blocks, etc.)
+    # Reject partial-pass frames (missing foreground character, black/grey D3D11 tile blocks, etc.)
     dist_limit = med_d + max(2.2, 2.8 * mad_d)
+    means = np.mean(thumbs, axis=(1, 2, 3))
+    med_m = float(np.median(means))
+    mad_m = float(np.median(np.abs(means - med_m)))
+    mean_limit = max(3.5, 4.0 * mad_m)
+    stds = np.std(thumbs, axis=(1, 2, 3))
+    med_s = float(np.median(stds))
+    mad_s = float(np.median(np.abs(stds - med_s)))
+    std_limit = max(3.0, 4.0 * mad_s)
 
-    # Also check bottom 8% strip std vs median bottom strip std to catch partial grey tile rows
+    # Also check bottom 8% strip std vs median bottom strip std to catch partial grey/black tile rows
     bot_stds = np.array([float(f[-max(6, f.shape[0] // 12):, :, :].std()) for f in raw_bgrs], dtype=np.float32)
     med_bot_std = float(np.median(bot_stds))
 
     kept_idx = []
     for i in range(len(raw_bgrs)):
         if dists[i] > dist_limit:
+            continue
+        if abs(float(means[i]) - med_m) > mean_limit:
+            continue
+        if abs(float(stds[i]) - med_s) > std_limit:
             continue
         if med_bot_std > 12.0 and bot_stds[i] < med_bot_std * 0.45:
             continue
@@ -368,6 +403,7 @@ def render_we_live_window(
     cap_w: int = 1920,
     cap_h: int = 1080,
     anim_max_dim: int = 1280,
+    err_out: list | None = None,
 ):
     """
     Render an installed Wallpaper Engine scene/web/application inside Wallpaper Engine's
@@ -426,7 +462,7 @@ def render_we_live_window(
 
             msg = wintypes.MSG()
             t_find = time.time()
-            while time.time() - t_find < 4.0:
+            while time.time() - t_find < 8.0:
                 while user32.PeekMessageW(ctypes.byref(msg), 0, 0, 0, 1):
                     user32.TranslateMessage(ctypes.byref(msg))
                     user32.DispatchMessageW(ctypes.byref(msg))
@@ -441,6 +477,8 @@ def render_we_live_window(
 
             hwnd = found_box[0]
             if not hwnd:
+                if err_out is not None:
+                    err_out.append("hwnd_timeout")
                 return False, "", ""
 
             # Re-assert LWA_ALPHA=0 while pumping WinEvent messages for 250ms in case WE adjusts styles on DX11 init
@@ -463,14 +501,18 @@ def render_we_live_window(
             except Exception:
                 pass
 
-            # Wait up to 4.5s for the scene's shaders/textures to finish loading and settle
+            # Wait up to 15s for heavy cold-disk scenes (e.g. 250MB+ scene.pkg) to decode textures/shaders
             rect = wintypes.RECT()
             ready_bgr = None
             t_wait = time.time()
-            while time.time() - t_wait < 4.5:
+            while time.time() - t_wait < 15.0:
                 user32.GetClientRect(hwnd, ctypes.byref(rect))
-                rw = max(1, rect.right - rect.left)
-                rh = max(1, rect.bottom - rect.top)
+                rw = rect.right - rect.left
+                rh = rect.bottom - rect.top
+                if rw < 320 or rh < 180:
+                    _cloak_render_hwnd(hwnd, cap_w, cap_h)
+                    time.sleep(0.1)
+                    continue
                 fr = _grab_hwnd_bgr(hwnd, rw, rh)
                 if fr is not None and float(fr.std()) > 5.0:
                     ready_bgr = fr
@@ -478,6 +520,8 @@ def render_we_live_window(
                 time.sleep(0.1)
 
             if ready_bgr is None:
+                if err_out is not None:
+                    err_out.append("ready_timeout")
                 return False, "", ""
 
             # Let intro animations (curtains, ice reveal, shader warm-up) open cleanly before capture
@@ -490,7 +534,7 @@ def render_we_live_window(
             raw_bgrs = []
             target_candidates = max(n_frames + 16, 40)
             interval = 0.072
-            for _ in range(target_candidates + 12):
+            for _ in range(target_candidates + 16):
                 if len(raw_bgrs) >= target_candidates:
                     break
                 t0 = time.perf_counter()
@@ -502,7 +546,20 @@ def render_we_live_window(
                     time.sleep(rem)
 
             clean_bgrs = _filter_clean_frames(raw_bgrs, target_n=n_frames)
+            if len(clean_bgrs) < 8:
+                # One brief top-up grab pass for scenes with transient D3D11 mid-draw bursts
+                for _ in range(20):
+                    t0 = time.perf_counter()
+                    fr = _grab_hwnd_bgr(hwnd, rw, rh)
+                    if fr is not None and fr.size > 0 and float(fr.std()) >= 3.5:
+                        raw_bgrs.append(fr)
+                    rem = interval - (time.perf_counter() - t0)
+                    if rem > 0.002:
+                        time.sleep(rem)
+                clean_bgrs = _filter_clean_frames(raw_bgrs, target_n=n_frames)
             if not clean_bgrs:
+                if err_out is not None:
+                    err_out.append("no_clean_frames")
                 return False, "", ""
 
             # Pick the cleanest mid-sequence frame for the 1920px HD still
@@ -548,7 +605,9 @@ def render_we_live_window(
                     _cleanup_tmp(tmp)
 
             return (saved_ext != "" and saved_anim != ""), saved_ext, saved_anim
-        except Exception:
+        except Exception as ex:
+            if err_out is not None:
+                err_out.append(str(ex))
             return False, "", ""
         finally:
             if hook_handle:
@@ -1784,6 +1843,9 @@ def extract_one_project(project_dir: str, force: bool = False, we_exe: str = "",
     cdir = cache_dir()
     ext_path = os.path.join(cdir, key + "_ext.jpg")
     anim_path = os.path.join(cdir, key + "_anim.webp")
+    meta_path = os.path.join(cdir, key + "_meta.json")
+    cache_meta = _read_cache_meta(meta_path)
+    prev_quality = str(cache_meta.get("quality") or "")
     pmt = payload_mtime(pdir, meta)
 
     wtype = str(meta.get("type") or "").strip().lower()
@@ -1801,20 +1863,27 @@ def extract_one_project(project_dir: str, force: bool = False, we_exe: str = "",
 
     has_ext = os.path.isfile(ext_path) and os.path.getsize(ext_path) > 5000 and os.path.getmtime(ext_path) >= pmt
     has_anim = os.path.isfile(anim_path) and os.path.getsize(anim_path) > 8000 and os.path.getmtime(anim_path) >= pmt
-    # Automatically upgrade blurry square GIF-upscaled scene caches (<=768x768) to true 1920x1080/1280x720 HD!
-    if can_invisible_live and has_anim and _is_lowres_square_anim(anim_path):
-        has_anim = False
-        has_ext = False
+    has_live_hd_cache = has_ext and has_anim and prev_quality == "live_hd"
+    is_lowres = has_anim and _is_lowres_anim(anim_path)
+    recent_live_fail = (time.time() - float(cache_meta.get("liveFailTs") or 0)) < 300.0
+    # Upgrade blurry GIF-upscaled (<=768px) or fallback scene caches to true 1920x1080/1280x720 live_hd!
+    needs_live_upgrade = (
+        can_invisible_live
+        and (((is_lowres or prev_quality == "fallback") and not recent_live_fail) or not has_ext or not has_anim)
+    )
     can_anim = is_video or is_web or can_invisible_live or (local_gif != "")
 
     # 100% ZERO-POPUP cache check (covers video, web, scene, app!)
-    if not force and has_ext and (has_anim or not can_anim):
+    if not force and has_ext and (has_anim or not can_anim) and not needs_live_upgrade:
+        eff_q = prev_quality or ("extracted" if is_video else ("headless" if is_web else ("fallback" if is_lowres else "live_hd")))
+        if not cache_meta:
+            _write_cache_meta(meta_path, {"quality": eff_q, "pmt": pmt, "ts": time.time()})
         return {
             "ok": True,
             "dir": pdir,
             "path": ext_path,
             "animPath": anim_path if has_anim else "",
-            "quality": "extracted",
+            "quality": eff_q,
             "cached": True,
         }
 
@@ -1834,6 +1903,7 @@ def extract_one_project(project_dir: str, force: bool = False, we_exe: str = "",
         if bgr is not None and max(bgr.shape[0], bgr.shape[1]) >= 480:
             dims = save_jpeg_atomic(ext_path, bgr, is_bgr=True, max_dim=2560, quality=93) if (force or not has_ext) else (2560, 1440)
             if dims:
+                _write_cache_meta(meta_path, {"quality": "extracted", "pmt": pmt, "ts": time.time()})
                 return {
                     "ok": True,
                     "dir": pdir,
@@ -1854,6 +1924,7 @@ def extract_one_project(project_dir: str, force: bool = False, we_exe: str = "",
             anim_out_path=anim_path,
         )
         if ok_web and web_ext and web_anim:
+            _write_cache_meta(meta_path, {"quality": "headless", "pmt": pmt, "ts": time.time()})
             return {
                 "ok": True,
                 "dir": pdir,
@@ -1867,27 +1938,41 @@ def extract_one_project(project_dir: str, force: bool = False, we_exe: str = "",
     #    (true 1920x1080 still + 1280x720 24f animated WebP with rigged 2D puppets, particles & clocks,
     #    ZERO popup window!), falling back to file-only scene.pkg composite if WE tray isn't running!
     if is_scene_like:
+        live_errs = []
         if can_invisible_live:
-            ok_live, live_ext, live_anim = render_we_live_window(
-                pj,
-                ext_out_path=ext_path,
-                anim_out_path=anim_path,
-                we_exe=resolved_we,
-                keep_open=False,
-                n_frames=24,
-                cap_w=1920,
-                cap_h=1080,
-                anim_max_dim=1280,
-            )
-            if ok_live and live_ext and live_anim:
-                return {
-                    "ok": True,
-                    "dir": pdir,
-                    "path": live_ext,
-                    "animPath": live_anim,
-                    "quality": "live_hd",
-                    "cached": False,
-                }
+            for _attempt in range(2):
+                ok_live, live_ext, live_anim = render_we_live_window(
+                    pj,
+                    ext_out_path=ext_path,
+                    anim_out_path=anim_path,
+                    we_exe=resolved_we,
+                    keep_open=False,
+                    n_frames=24,
+                    cap_w=1920,
+                    cap_h=1080,
+                    anim_max_dim=1280,
+                    err_out=live_errs,
+                )
+                if ok_live and live_ext and live_anim:
+                    _write_cache_meta(meta_path, {"quality": "live_hd", "pmt": pmt, "ts": time.time()})
+                    return {
+                        "ok": True,
+                        "dir": pdir,
+                        "path": live_ext,
+                        "animPath": live_anim,
+                        "quality": "live_hd",
+                        "cached": False,
+                    }
+        # Never clobber a valid existing live_hd cache with a lower-quality fallback!
+        if has_live_hd_cache:
+            return {
+                "ok": True,
+                "dir": pdir,
+                "path": ext_path,
+                "animPath": anim_path,
+                "quality": "live_hd",
+                "cached": True,
+            }
         im = extract_scene_image(pdir, anim_out_path="" if has_anim else anim_path) if (force or not has_ext) else None
         if im is not None and max(im.width, im.height) >= 640 and im.width * im.height >= 300_000:
             save_jpeg_atomic(ext_path, im, is_bgr=False, max_dim=1920, quality=92)
@@ -1898,12 +1983,17 @@ def extract_one_project(project_dir: str, force: bool = False, we_exe: str = "",
             if got:
                 has_anim = True
         if has_ext:
+            meta_obj = {"quality": "fallback", "pmt": pmt, "ts": time.time()}
+            if live_errs:
+                meta_obj["liveFailTs"] = time.time()
+                meta_obj["error"] = live_errs[-1]
+            _write_cache_meta(meta_path, meta_obj)
             return {
                 "ok": True,
                 "dir": pdir,
                 "path": ext_path,
                 "animPath": anim_path if has_anim else "",
-                "quality": "extracted",
+                "quality": "fallback",
                 "cached": False,
             }
 
@@ -1918,12 +2008,13 @@ def extract_one_project(project_dir: str, force: bool = False, we_exe: str = "",
         if got:
             has_anim = True
     if has_ext or has_anim:
+        _write_cache_meta(meta_path, {"quality": "fallback", "pmt": pmt, "ts": time.time()})
         return {
             "ok": True,
             "dir": pdir,
             "path": ext_path if has_ext else "",
             "animPath": anim_path if has_anim else "",
-            "quality": "extracted",
+            "quality": "fallback",
             "cached": False,
         }
 
