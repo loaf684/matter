@@ -101,9 +101,6 @@ Item {
         if (it.hdPreviewPath && it.hdPreviewPath !== "")
             return wallpapers.pathToFileUrl(it.hdPreviewPath)
         if (it.kind === "we_workshop") {
-            const inst = wallpapers.findInstalledWeByWorkshopId(it.wsId)
-            if (inst && inst.previewPath)
-                return wallpapers.pathToFileUrl(inst.previewPath) + _revSuffix(inst)
             const enhStill = wallpapers.wsEnhancedStillForId(it.wsId)
             if (enhStill !== "")
                 return wallpapers.pathToFileUrl(enhStill)
@@ -125,9 +122,6 @@ Item {
         if (it.hdPreviewPath && it.hdPreviewPath !== "")
             return wallpapers.pathToFileUrl(it.hdPreviewPath)
         if (it.kind === "we_workshop") {
-            const inst = wallpapers.findInstalledWeByWorkshopId(it.wsId)
-            if (inst && inst.previewPath)
-                return wallpapers.pathToFileUrl(inst.previewPath) + _revSuffix(inst)
             const enhStill = wallpapers.wsEnhancedStillForId(it.wsId)
             if (enhStill !== "")
                 return wallpapers.pathToFileUrl(enhStill)
@@ -153,11 +147,8 @@ Item {
         // Installed WE items: play real 1440px HD animated WebP (_anim.webp)
         if (it.animPreviewPath && it.animPreviewPath !== "")
             return wallpapers.pathToFileUrl(it.animPreviewPath) + _revSuffix(it)
-        // Steam Workshop WE items: upgrade to local 1440px HD if installed, else 3x-enhanced 768px WebP, else live Steam GIF!
+        // Steam Workshop items always play the Workshop's own preview (never the installed HD preview)
         if (it.kind === "we_workshop") {
-            const inst = wallpapers.findInstalledWeByWorkshopId(it.wsId)
-            if (inst && inst.animPreviewPath && inst.animPreviewPath !== "")
-                return wallpapers.pathToFileUrl(inst.animPreviewPath) + _revSuffix(inst)
             const enhAnim = wallpapers.wsEnhancedAnimForId(it.wsId)
             if (enhAnim !== "")
                 return wallpapers.pathToFileUrl(enhAnim)

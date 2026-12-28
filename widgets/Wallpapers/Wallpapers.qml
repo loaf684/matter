@@ -110,7 +110,8 @@ Item {
     property string activeTransition: settings.transition
     property int activeTransitionDuration: settings.transitionDuration
     property string viewMode: "slices" // Desktop preview style: "slices" | "carousel" | "radial" | "hex" | "wall" | "mosaic" | "coverflow"
-    property string desktopSource: "all" // "all" (Auto Combined) | "we" | "we_workshop" | "favorites" | "gallery" | "wallhaven"
+    property var desktopSources: ["gallery", "we", "favorites", "wallhaven", "we_workshop"]
+    readonly property var desktopSourceOptions: ["gallery", "we", "favorites", "wallhaven", "we_workshop"]
     property int sliceSkew: 28
     property bool sliceRoundCorners: true
     property string slicePreset: "M" // "XS" | "S" | "M" | "L" | "XL"
@@ -1046,10 +1047,38 @@ Item {
                 hexRadius = Math.max(74, Math.min(155, Math.round(parsed.hexRadius)))
             if (typeof parsed.hexArc === "boolean")
                 hexArc = parsed.hexArc
-            if (parsed.desktopSource === "all" || parsed.desktopSource === "we" || parsed.desktopSource === "we_workshop"
-                || parsed.desktopSource === "favorites" || parsed.desktopSource === "gallery" || parsed.desktopSource === "wallhaven")
-                desktopSource = parsed.desktopSource
+            if (Array.isArray(parsed.desktopSources)) {
+                const picked = desktopSourceOptions.filter(id => parsed.desktopSources.indexOf(id) >= 0)
+                if (picked.length > 0)
+                    desktopSources = picked
+            } else if (parsed.desktopSource === "all") {
+                desktopSources = desktopSourceOptions.slice()
+            } else if (desktopSourceOptions.indexOf(parsed.desktopSource) >= 0) {
+                desktopSources = [parsed.desktopSource]
+            }
         } catch (e) {}
+    }
+
+    function desktopSourcesAllOn() {
+        return desktopSourceOptions.every(id => desktopSources.indexOf(id) >= 0)
+    }
+
+    function selectAllDesktopSources() {
+        desktopSources = desktopSourceOptions.slice()
+        saveFolders()
+    }
+
+    function toggleDesktopSource(id) {
+        if (desktopSourceOptions.indexOf(id) < 0)
+            return
+        if (desktopSources.indexOf(id) >= 0) {
+            if (desktopSources.length <= 1)
+                return
+            desktopSources = desktopSourceOptions.filter(x => x !== id && desktopSources.indexOf(x) >= 0)
+        } else {
+            desktopSources = desktopSourceOptions.filter(x => x === id || desktopSources.indexOf(x) >= 0)
+        }
+        saveFolders()
     }
 
     function saveFolders() {
@@ -1061,7 +1090,7 @@ Item {
             transition: activeTransition,
             transitionDuration: activeTransitionDuration,
             viewMode: viewMode,
-            desktopSource: desktopSource,
+            desktopSources: desktopSources,
             sliceSkew: sliceSkew,
             sliceRoundCorners: sliceRoundCorners,
             slicePreset: slicePreset,
@@ -3312,8 +3341,6 @@ Item {
         const url = String(item.fullUrl || "").trim()
         if (wid === "" || url === "")
             return
-        if (findInstalledWeByWorkshopId(wid) !== null)
-            return
         if (wsEnhancedAnimForId(wid) !== "" || wsEnhancedStillForId(wid) !== "")
             return
         wsEnhanceTimer.pendingWsId = wid
@@ -3329,11 +3356,8 @@ Item {
         const localAnim = weAnimPathOf(item)
         if (localAnim !== "")
             return pathToFileUrl(localAnim) + revQ
-        // Steam Workshop WE items: upgrade to local 1440px HD if installed, else 3x-enhanced 768px WebP, else live Steam GIF!
+        // Steam Workshop items always show the Workshop's own preview (never the installed HD preview)
         if (item.kind === "we_workshop") {
-            const inst = findInstalledWeByWorkshopId(item.wsId || "")
-            if (inst && inst.animPreviewPath && inst.animPreviewPath !== "")
-                return pathToFileUrl(inst.animPreviewPath) + ((inst.previewRev && inst.previewRev > 0) ? ("?v=" + inst.previewRev) : "")
             const enhAnim = wsEnhancedAnimForId(item.wsId || "")
             if (enhAnim !== "")
                 return pathToFileUrl(enhAnim)
@@ -10476,8 +10500,18 @@ Item {
                                                     && window.selectedItem !== null
                                                     && (window.selectedItem.kind === "wallhaven" || window.selectedItem.kind === "we_workshop")
                                                     && heroWhFull.status !== Image.Ready
-                                                source: (heroMediaWrap.heroActive && window.selectedItem !== null && (window.selectedItem.kind === "wallhaven" || window.selectedItem.kind === "we_workshop"))
-                                                    ? (window.selectedItem.thumbUrl || "") : ""
+                                                source: {
+                                                    if (!(heroMediaWrap.heroActive && window.selectedItem !== null && (window.selectedItem.kind === "wallhaven" || window.selectedItem.kind === "we_workshop")))
+                                                        return ""
+                                                    if (window.selectedItem.kind === "we_workshop") {
+                                                        void wallpapers.wsEnhRev
+                                                        const enh = wallpapers.wsEnhancedStillForId(window.selectedItem.wsId || "")
+                                                        if (enh !== "")
+                                                            return wallpapers.pathToFileUrl(enh)
+                                                        return window.selectedItem.thumbUrl || window.selectedItem.fullUrl || ""
+                                                    }
+                                                    return window.selectedItem.thumbUrl || ""
+                                                }
                                                 fillMode: Image.PreserveAspectFit
                                                 smooth: true
                                                 asynchronous: true
@@ -16928,12 +16962,12 @@ Item {
                                                 // Default Desktop Collection (auto-combined respects your exact Wallhaven & Workshop filters!)
                                                 ColumnLayout {
                                                     Layout.fillWidth: true; spacing: 6
-                                                    Text { text: qsTr("Desktop preview collection (Auto combines Gallery + Installed WE + Hot 30 Wallhaven + Trending 30 WE 7d using your current filters)"); color: wallpapers.settings.secondaryTextColor; font: wallpapers.settings.popupMicroFont; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                                                    Text { text: qsTr("Desktop preview sources (combine any checked collections in Desktop Quick Preview using your current filters)"); color: wallpapers.settings.secondaryTextColor; font: wallpapers.settings.popupMicroFont; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                                                     Flow {
                                                         Layout.fillWidth: true; spacing: 6
                                                         Repeater {
                                                             model: [
-                                                                { id: "all", label: qsTr("Auto Combined") },
+                                                                { id: "all", label: qsTr("All") },
                                                                 { id: "we", label: qsTr("Installed WE") },
                                                                 { id: "favorites", label: qsTr("Favorites") },
                                                                 { id: "gallery", label: qsTr("Gallery") },
@@ -16942,12 +16976,14 @@ Item {
                                                             ]
                                                             delegate: Rectangle {
                                                                 id: dSrcOpt; required property var modelData
-                                                                readonly property bool on: wallpapers.desktopSource === modelData.id
+                                                                readonly property bool on: modelData.id === "all"
+                                                                    ? wallpapers.desktopSourcesAllOn()
+                                                                    : wallpapers.desktopSources.indexOf(modelData.id) >= 0
                                                                 height: 28; width: dSrcTxt.implicitWidth + 16; radius: 7
                                                                 color: on ? wallpapers.settings.accentColor : dSrcH.containsMouse ? wallpapers.settings.hoverColor : wallpapers.settings.cardColor
                                                                 border.width: on ? 0 : 1; border.color: wallpapers.settings.cardBorderColor
                                                                 Text { id: dSrcTxt; anchors.centerIn: parent; text: dSrcOpt.modelData.label; color: dSrcOpt.on ? wallpapers.settings.textOnAccentColor : wallpapers.settings.textColor; font: wallpapers.settings.popupMicroFont }
-                                                                MouseArea { id: dSrcH; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: { wallpapers.desktopSource = dSrcOpt.modelData.id; wallpapers.saveFolders() } }
+                                                                MouseArea { id: dSrcH; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: { if (dSrcOpt.modelData.id === "all") wallpapers.selectAllDesktopSources(); else wallpapers.toggleDesktopSource(dSrcOpt.modelData.id) } }
                                                             }
                                                         }
                                                     }
@@ -18409,12 +18445,20 @@ Item {
                         anchors.fill: parent
                         anchors.margins: 24
                         visible: window.fullScreenPreview && window.selectedItem !== null
-                        source: !visible ? ""
-                            : window.selectedItem.kind === "wallhaven"
-                                ? (window.selectedItem.fullUrl || window.selectedItem.thumbUrl || "")
-                                : window.selectedItem.kind === "we_workshop"
-                                    ? (window.selectedItem.thumbUrl || "")
-                                    : wallpapers.pathToFileUrl(window.selectedItem.hdPreviewPath || window.selectedItem.previewPath || window.selectedItem.path)
+                        source: {
+                            if (!visible)
+                                return ""
+                            if (window.selectedItem.kind === "wallhaven")
+                                return window.selectedItem.fullUrl || window.selectedItem.thumbUrl || ""
+                            if (window.selectedItem.kind === "we_workshop") {
+                                void wallpapers.wsEnhRev
+                                const enh = wallpapers.wsEnhancedStillForId(window.selectedItem.wsId || "")
+                                if (enh !== "")
+                                    return wallpapers.pathToFileUrl(enh)
+                                return window.selectedItem.thumbUrl || window.selectedItem.fullUrl || ""
+                            }
+                            return wallpapers.pathToFileUrl(window.selectedItem.hdPreviewPath || window.selectedItem.previewPath || window.selectedItem.path)
+                        }
                         sourceSize: Qt.size(window.previewMaxDim, window.previewMaxDim)
                         fillMode: Image.PreserveAspectFit
                         smooth: true

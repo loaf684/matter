@@ -41,12 +41,15 @@ Window {
         void wallpapers.galleryThumbCacheRev
         void wallpapers.hiddenMap
         void wallpapers.favoriteMap
-        void wallpapers.desktopSource
+        void wallpapers.favoriteCanonMap
+        void wallpapers.favoriteWhMap
+        void wallpapers.desktopSources
         void wallpapers.desktopWhHotItems
         void wallpapers.desktopWeTrendItems
 
         const hidden = wallpapers.hiddenMap || {}
-        const src = wallpapers.desktopSource || "all"
+        const picked = Array.isArray(wallpapers.desktopSources) ? wallpapers.desktopSources : []
+        const srcs = picked.length > 0 ? picked : wallpapers.desktopSourceOptions
 
         const buildLocal = () => {
             const arr = []
@@ -114,35 +117,64 @@ Window {
             return out
         }
 
-        if (src === "gallery")
-            return buildLocal()
-        if (src === "we")
-            return buildWe()
-        if (src === "wallhaven")
-            return filterHidden(wallpapers.desktopWhHotItems || [])
-        if (src === "we_workshop")
-            return filterHidden(wallpapers.desktopWeTrendItems || [])
-
         const localArr = buildLocal()
         const weArr = buildWe()
         const whHot = filterHidden(wallpapers.desktopWhHotItems || [])
         const weTrend = filterHidden(wallpapers.desktopWeTrendItems || [])
 
-        if (src === "favorites") {
-            const favs = []
+        const favs = []
+        if (srcs.indexOf("favorites") >= 0) {
             const seenF = {}
-            const tryFav = it => {
-                if (!it || !wallpapers.isFavoriteItem(it)) return
-                const k = String(wallpapers.canonicalFavKeyForItem(it) || it.id || "").toLowerCase()
+            const pushFav = (it, key) => {
+                if (!it) return
+                const k = String(key || wallpapers.canonicalFavKeyForItem(it) || it.id || it.norm || "").toLowerCase()
                 if (k !== "" && seenF[k]) return
                 if (k !== "") seenF[k] = true
                 favs.push(it)
             }
-            for (const it of weArr) tryFav(it)
-            for (const it of localArr) tryFav(it)
-            for (const it of whHot) tryFav(it)
-            for (const it of weTrend) tryFav(it)
-            return favs
+            // Installed Wallpaper Engine favorites first (live HD preview)
+            for (const it of weArr) {
+                if (wallpapers.isFavoriteItem(it))
+                    pushFav(it, wallpapers.canonicalFavKeyForItem(it) || it.norm)
+            }
+            // Wallhaven + unsubscribed Steam Workshop favorites from persisted snapshots
+            const snaps = wallpapers.favoriteWhMap || {}
+            for (const k in snaps) {
+                const s = snaps[k]
+                if (!s || !s.id || !wallpapers.isFavoriteItem(s))
+                    continue
+                const canon = wallpapers.canonicalFavKeyForItem(s)
+                if (s.kind === "we_workshop") {
+                    const wsId = String(s.wsId || "")
+                    if (wsId === "") continue
+                    const norm = "wews:" + wsId.toLowerCase()
+                    if (hidden[norm] || hidden[canon]) continue
+                    pushFav({
+                        kind: "we_workshop",
+                        id: "wews:" + wsId,
+                        wsId: wsId,
+                        norm: norm,
+                        title: s.title || ("Workshop #" + wsId),
+                        description: s.description || "",
+                        thumbUrl: s.thumbUrl || s.fullUrl || "",
+                        fullUrl: s.fullUrl || s.thumbUrl || "",
+                        url: s.url || ("https://steamcommunity.com/sharedfiles/filedetails/?id=" + wsId),
+                        weType: (s.weType || "scene").toLowerCase(),
+                        resolution: s.resolution || "",
+                        tags: Array.isArray(s.tags) ? s.tags : [],
+                        previewIsGif: false
+                    }, canon || norm)
+                } else if (s.kind === "wallhaven") {
+                    const norm = String(s.norm || ("wh:" + String(s.whId || "").toLowerCase()))
+                    if (hidden[norm] || hidden[canon]) continue
+                    pushFav(s, canon || norm)
+                }
+            }
+            // Local Gallery favorites
+            for (const it of localArr) {
+                if (wallpapers.isFavoriteItem(it))
+                    pushFav(it, wallpapers.canonicalFavKeyForItem(it) || it.norm)
+            }
         }
 
         const out = []
@@ -157,10 +189,11 @@ Window {
                 out.push(it)
             }
         }
-        push(localArr)
-        push(weArr)
-        push(whHot)
-        push(weTrend)
+        if (srcs.indexOf("gallery") >= 0) push(localArr)
+        if (srcs.indexOf("we") >= 0) push(weArr)
+        push(favs)
+        if (srcs.indexOf("wallhaven") >= 0) push(whHot)
+        if (srcs.indexOf("we_workshop") >= 0) push(weTrend)
         return out
     }
 
