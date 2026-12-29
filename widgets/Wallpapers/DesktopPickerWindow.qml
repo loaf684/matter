@@ -200,7 +200,18 @@ Window {
     readonly property int safeIndex: desktopItems.length > 0 ? Math.max(0, Math.min(desktopItems.length - 1, selectedIndex)) : -1
     readonly property var selectedItem: (safeIndex >= 0 && safeIndex < desktopItems.length) ? desktopItems[safeIndex] : null
 
-    onSelectedItemChanged: desktopLiveSyncTimer.restart()
+    onSelectedItemChanged: {
+        desktopLiveRectTimer.stop()
+        const normSel = (selectedItem && selectedItem.kind === "we" && selectedItem.path)
+            ? wallpapers.normalizePath(selectedItem.path)
+            : ""
+        if (wallpapers.livePreviewOwner === "desktop" && wallpapers.livePreviewProjectPath !== normSel)
+            wallpapers.hideLiveWePreview("desktop", false)
+        if (visible && !closing && reveal >= 0.92 && pureDesktopViews.focusedGeomReady)
+            desktopLiveSyncTimer.restart()
+        else
+            desktopLiveSyncTimer.stop()
+    }
 
     function syncDesktopLivePreview(rectOnly: bool) {
         const canShow = visible && !closing && reveal >= 0.92 && !dCtxMenu.open
@@ -218,10 +229,12 @@ Window {
         }
         geom.anchorTitle = "MatterDesktopPreview"
         const normProj = wallpapers.normalizePath(selectedItem.path)
-        if (rectOnly && wallpapers.livePreviewOwner === "desktop" && wallpapers.livePreviewProjectPath === normProj)
-            wallpapers.updateLiveWeRect("desktop", geom)
-        else
-            wallpapers.showLiveWePreview("desktop", selectedItem, geom)
+        if (rectOnly) {
+            if (wallpapers.livePreviewOwner === "desktop" && wallpapers.livePreviewProjectPath === normProj)
+                wallpapers.updateLiveWeRect("desktop", geom)
+            return
+        }
+        wallpapers.showLiveWePreview("desktop", selectedItem, geom)
     }
 
     function prewarmDesktopIdx(idx: int) {

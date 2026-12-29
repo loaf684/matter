@@ -146,6 +146,10 @@ def _get_win32():
         user32.EnumChildWindows.restype = wintypes.BOOL
         user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
         user32.EnumWindows.restype = wintypes.BOOL
+        user32.GetParent.argtypes = [wintypes.HWND]
+        user32.GetParent.restype = wintypes.HWND
+        user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+        user32.FindWindowExW.restype = wintypes.HWND
         user32.GetDC.argtypes = [wintypes.HWND]
         user32.GetDC.restype = wintypes.HDC
         user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
@@ -2354,14 +2358,13 @@ def cmd_prepare(
     return result
 
 
-def _try_printwindow_wpe():
-    """Capture Wallpaper Engine's live child HWND directly (zero YASB bar / zero app windows!)."""
+def _find_active_wpe_hwnd():
+    """Return (hwnd, left, top, w, h) for active desktop Wallpaper Engine child window, or None."""
     try:
         import ctypes
         import ctypes.wintypes as wintypes
-        from PIL import Image
 
-        user32, gdi32, _, _, WNDENUMPROC = _get_win32()
+        user32, _, _, _, WNDENUMPROC = _get_win32()
         try:
             user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
         except Exception:
@@ -2382,7 +2385,7 @@ def _try_printwindow_wpe():
                 w = rect.right - rect.left
                 h = rect.bottom - rect.top
                 if w >= 640 and h >= 360:
-                    found.append((w * h, int(hwnd), w, h))
+                    found.append((w * h, int(hwnd), rect.left, rect.top, w, h))
             return True
 
         child_cb = WNDENUMPROC(check_child)
@@ -2398,7 +2401,27 @@ def _try_printwindow_wpe():
         if not found:
             return None
         found.sort(reverse=True)
-        _, hwnd, w, h = found[0]
+        _, hwnd, left, top, w, h = found[0]
+        return (hwnd, left, top, w, h)
+    except Exception:
+        return None
+
+
+def _printwindow_hwnd_to_pil(hwnd, crop_box=None):
+    """Capture an HWND with PrintWindow(PW_RENDERFULLCONTENT) and reject solid-black failures."""
+    try:
+        import ctypes
+        import ctypes.wintypes as wintypes
+        from PIL import Image
+
+        user32, gdi32, _, _, _ = _get_win32()
+        rect = wintypes.RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return None
+        w = rect.right - rect.left
+        h = rect.bottom - rect.top
+        if w < 16 or h < 16 or w > 8192 or h > 8192:
+            return None
 
         hwnd_dc = user32.GetDC(hwnd)
         if not hwnd_dc:
@@ -2460,12 +2483,78 @@ def _try_printwindow_wpe():
         if not ok or lines == 0 or buf is None:
             return None
         im = Image.frombuffer("RGBA", (w, h), bytes(buf), "raw", "BGRA", 0, 1).convert("RGB")
-        # Quick non-black check on tiny thumbnail
+        if crop_box is not None:
+            x0, y0, x1, y1 = crop_box
+            x0 = max(0, min(w - 1, x0))
+            y0 = max(0, min(h - 1, y0))
+            x1 = max(x0 + 1, min(w, x1))
+            y1 = max(y0 + 1, min(h, y1))
+            if (x0, y0, x1, y1) != (0, 0, w, h):
+                im = im.crop((x0, y0, x1, y1))
         probe = im.resize((24, 14), Image.Resampling.BOX).tobytes()
         avg = sum(probe) / float(max(1, len(probe)))
-        if avg <= 6.0:
+        if avg <= 4.0:
             return None
         return im
+    except Exception:
+        return None
+
+
+def _try_printwindow_wpe(wpe_info=None):
+    """Capture Wallpaper Engine's live desktop frame (zero YASB bar / zero desktop icons!).
+    On Windows 11 24H2+, PrintWindow on child WPEDesktop* windows returns black, whereas
+    their parent WorkerW (behind SHELLDLL_DefView) and CEF's `Intermediate D3D Window` work cleanly.
+    """
+    try:
+        import ctypes
+        import ctypes.wintypes as wintypes
+
+        info = wpe_info if wpe_info is not None else _find_active_wpe_hwnd()
+        if not info:
+            return None
+        wpe_hwnd, wpe_l, wpe_t, wpe_w, wpe_h = info
+        user32, _, _, _, WNDENUMPROC = _get_win32()
+
+        candidates = []
+        par = user32.GetParent(wpe_hwnd)
+        if par:
+            p_cls = ctypes.create_unicode_buffer(64)
+            user32.GetClassNameW(par, p_cls, 64)
+            if p_cls.value == "WorkerW" and not user32.FindWindowExW(par, 0, "SHELLDLL_DefView", None):
+                prect = wintypes.RECT()
+                crop_box = None
+                if user32.GetWindowRect(par, ctypes.byref(prect)):
+                    pw = prect.right - prect.left
+                    ph = prect.bottom - prect.top
+                    rx = wpe_l - prect.left
+                    ry = wpe_t - prect.top
+                    if rx > 0 or ry > 0 or wpe_w < pw or wpe_h < ph:
+                        crop_box = (rx, ry, rx + wpe_w, ry + wpe_h)
+                candidates.append((int(par), crop_box))
+
+        d3d_children = []
+
+        def find_d3d(ch, _lp):
+            if not user32.IsWindowVisible(ch):
+                return True
+            cc = ctypes.create_unicode_buffer(64)
+            user32.GetClassNameW(ch, cc, 64)
+            if cc.value == "Intermediate D3D Window":
+                d3d_children.append(int(ch))
+                return False
+            return True
+
+        user32.EnumChildWindows(wpe_hwnd, WNDENUMPROC(find_d3d), 0)
+        for ch in d3d_children:
+            candidates.append((ch, None))
+
+        candidates.append((wpe_hwnd, None))
+
+        for cand_hwnd, crop_box in candidates:
+            im = _printwindow_hwnd_to_pil(cand_hwnd, crop_box=crop_box)
+            if im is not None:
+                return im
+        return None
     except Exception:
         return None
 
@@ -2555,7 +2644,7 @@ def _build_color_grid_pil(
     return {"cols": cols, "rows": rows, "colors": colors}
 
 
-def cmd_capture(out_path: str, bbox_str: str = "") -> dict:
+def cmd_capture(out_path: str, bbox_str: str = "", no_static: bool = False) -> dict:
     from PIL import Image, ImageGrab
 
     try:
@@ -2566,14 +2655,15 @@ def cmd_capture(out_path: str, bbox_str: str = "") -> dict:
             if len(parts) == 4 and parts[2] > 0 and parts[3] > 0:
                 bbox = (parts[0], parts[1], parts[0] + parts[2], parts[1] + parts[3])
 
-        # 1) Prefer direct WPELiveWallpaper capture when WE is active (zero YASB bar, zero open apps!)
-        # 2) Otherwise read Windows' real static wallpaper directly from Registry / TranscodedWallpaper!
-        #    Only fall back to ImageGrab if neither exists (eliminates YASB top bar & open-window ghosts!).
+        # 1) Prefer direct WPELiveWallpaper / parent WorkerW capture when WE is active (zero YASB bar, zero open apps!)
+        # 2) Only read Windows' Registry / TranscodedWallpaper static file when WE is NOT active (and no_static is False) —
+        #    otherwise a PrintWindow hiccup on WE would show the stale last static wallpaper instead of the live WE frame!
+        wpe_info = _find_active_wpe_hwnd()
         source_kind = ""
-        img = _try_printwindow_wpe()
+        img = _try_printwindow_wpe(wpe_info) if wpe_info is not None else None
         if img is not None:
             source_kind = "wpe"
-        else:
+        elif not no_static and wpe_info is None:
             img = _try_windows_static_wallpaper()
             if img is not None:
                 source_kind = "static"
@@ -2970,7 +3060,8 @@ def cmd_serve(token: str, idle_sec: int = 90) -> None:
                 if parsed.path == "/capture":
                     out_path = str(body.get("outPath") or "")
                     bbox_str = str(body.get("bbox") or "")
-                    out = cmd_capture(out_path, bbox_str=bbox_str)
+                    no_static = bool(body.get("noStatic"))
+                    out = cmd_capture(out_path, bbox_str=bbox_str, no_static=no_static)
                     if isinstance(out, dict) and "desktopLayout" not in out:
                         out["desktopLayout"] = get_desktop_layout()
                     self._send_json(200, out)
@@ -3063,6 +3154,7 @@ def main():
     parser.add_argument("--grid-only", action="store_true", help="Fast 24x14 colorGrid only (skips segmentation for Sand modes)")
     parser.add_argument("--capture", default="", help="Capture current screen to JPEG path + colorGrid")
     parser.add_argument("--bbox", default="", help="Optional x,y,w,h physical screen bbox for --capture")
+    parser.add_argument("--no-static", action="store_true", help="Do not fall back to Registry static wallpaper during --capture")
     parser.add_argument("--grid", default="", help="Standalone 24x14 colorGrid extraction for an image")
     parser.add_argument("--worker-start", action="store_true", help="Ensure persistent warm GPU worker is running")
     parser.add_argument("--worker-stop", action="store_true", help="Shut down persistent warm GPU worker")
@@ -3096,7 +3188,7 @@ def main():
                 async_archive=False,
             )
         elif args.capture:
-            res = cmd_capture(args.capture, bbox_str=args.bbox)
+            res = cmd_capture(args.capture, bbox_str=args.bbox, no_static=bool(args.no_static))
         elif args.grid:
             res = cmd_grid(args.grid, target_aspect=max(0.5, min(4.0, args.aspect)))
         else:

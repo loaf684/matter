@@ -2132,8 +2132,8 @@ Item {
         const dir = cleanDirPath(whCacheDir)
         if (dir === "" || whCacheCleanProc.running)
             return
-        // Never delete temp wallpapers while a download, prep, static commit (in-flight or queued), or transition overlay is using them!
-        if (whDownloadProc.running || staticSetProc.running || staticSetProc.queuedPath !== "" || weCloseProc.running || pendingTransitionJob !== null || subjectPrepProc.running || subjectPrewarmBusy || transitionOverlay.active) {
+        // Never delete temp wallpapers while a download, prep, static commit (in-flight or queued), live apply, or transition overlay is using them!
+        if (whDownloadProc.running || staticSetProc.running || staticSetProc.queuedPath !== "" || weCloseProc.running || pendingTransitionJob !== null || pendingLiveApplyJob !== null || subjectPrepProc.running || subjectPrewarmBusy || transitionOverlay.active) {
             pendingWhCacheClean = true
             return
         }
@@ -2622,7 +2622,7 @@ Item {
         }))
     }
 
-    function postSubjectWorkerCapture(outPath: string, bboxStr: string, onOk: var, onErr: var) {
+    function postSubjectWorkerCapture(outPath: string, bboxStr: string, noStatic: bool, onOk: var, onErr: var) {
         const xhr = new XMLHttpRequest()
         let settled = false
         const guardTimer = subjectXhrTimerComp.createObject(wallpapers, {
@@ -2673,7 +2673,7 @@ Item {
         }
         if (guardTimer)
             guardTimer.start()
-        xhr.send(JSON.stringify({ outPath: outPath, bbox: bboxStr || "" }))
+        xhr.send(JSON.stringify({ outPath: outPath, bbox: bboxStr || "", noStatic: !!noStatic }))
     }
 
     function buildSubjectPrepCmd(script: string, imgPath: string, forActiveJob: bool, isAnimated: bool, titleText: string, tagsText: string, oldPath: string, gridOnly: bool, mode: string): var {
@@ -2969,8 +2969,9 @@ Item {
 
         const jobId = ++transitionJobSeq
         const commitToken = waitForCommit ? (++activeCommitToken) : 0
+        const fromLiveWe = weActive || (weRunning && intentKind === "we")
         let staticOldFile = ""
-        if (!weActive) {
+        if (!fromLiveWe) {
             if (wasOverlayOpaque && overlayOutPath !== "" && FileStore.exists(overlayOutPath)) {
                 staticOldFile = overlayOutPath
             } else if (settledStaticImagePath !== "" && FileStore.exists(settledStaticImagePath)) {
@@ -2988,7 +2989,7 @@ Item {
         const fitM = (desktopWallpaperLayout && desktopWallpaperLayout.fitMode) ? String(desktopWallpaperLayout.fitMode) : "fill"
         const needOrigPixels = (fitM === "center" || fitM === "tile")
         // When switching FROM an active live WE wallpaper, capture the 100% live running desktop frame
-        // instead of showing a stale baked/workshop preview!
+        // instead of showing the stale last static wallpaper or baked preview!
         const directOldPath = hasValidStaticOld
             ? ((!needOrigPixels && galleryHdThumbForPath(staticOldFile)) || staticOldFile)
             : ""
@@ -2999,6 +3000,7 @@ Item {
             newPath: cleanNew,
             oldPath: directOldPath,
             oldIsStatic: hasValidStaticOld,
+            fromLiveWe: fromLiveWe,
             oldColorGrid: null,
             title: titleText || "",
             tags: tagsText || "",
@@ -3019,7 +3021,14 @@ Item {
         }
         captureToggle = (captureToggle + 1) % 2
         const capPath = dataStore.file(`transition_old_${captureToggle}.jpg`)
-        if (weActive) {
+        // Drop any cached colorGrid/dimensions for the recycled capture slot so Sand/dims stay fresh
+        const normCap = normalizePath(capPath)
+        if (subjectCache[normCap]) {
+            const cleaned = Object.assign({}, subjectCache)
+            delete cleaned[normCap]
+            subjectCache = cleaned
+        }
+        if (fromLiveWe) {
             captureLiveDesktopWe(capPath, (okCap) => {
                 if (!pendingTransitionJob || pendingTransitionJob.id !== jobId)
                     return
@@ -3029,11 +3038,13 @@ Item {
                     continueTransitionAfterOld(jobId)
                     return
                 }
-                desktopCaptureDelayTimer.scriptPath = script
-                desktopCaptureDelayTimer.capPath = capPath
-                desktopCaptureDelayTimer.jobId = jobId
-                desktopCaptureDelayTimer.interval = wasOpen ? 90 : 16
-                desktopCaptureDelayTimer.restart()
+        desktopCaptureDelayTimer.scriptPath = script
+        desktopCaptureDelayTimer.capPath = capPath
+        desktopCaptureDelayTimer.jobId = jobId
+        desktopCaptureDelayTimer.noStatic = true
+        desktopCaptureDelayTimer.forLiveApply = false
+        desktopCaptureDelayTimer.interval = wasOpen ? 90 : 16
+        desktopCaptureDelayTimer.restart()
             })
             return
         }
@@ -3049,6 +3060,8 @@ Item {
         desktopCaptureDelayTimer.scriptPath = script
         desktopCaptureDelayTimer.capPath = capPath
         desktopCaptureDelayTimer.jobId = jobId
+        desktopCaptureDelayTimer.noStatic = false
+        desktopCaptureDelayTimer.forLiveApply = false
         desktopCaptureDelayTimer.interval = wasOpen ? 120 : 16
         desktopCaptureDelayTimer.restart()
     }
@@ -3338,38 +3351,47 @@ Item {
             if (typeof onDone === "function") onDone(false)
             return
         }
+        const runCliFallback = () => {
+            if (weSteamBridgePath !== "" && FileStore.exists(weSteamBridgePath) && !weLiveCapProc.running) {
+                weLiveCapProc.doneCallback = onDone
+                weLiveCapProc.command = [weSteamBridgePath, "capture-desktop-we", outPath]
+                weLiveCapProc.run()
+                return
+            }
+            if (typeof onDone === "function")
+                onDone(false)
+        }
         if (liveHostPort > 0 && liveHostToken !== "") {
             let settled = false
             const guard = subjectXhrTimerComp.createObject(wallpapers, { interval: 1400 })
-            const finish = (okVal) => {
+            const finish = (okVal, allowFallback) => {
                 if (settled) return
                 settled = true
                 if (guard) {
                     guard.stop()
                     guard.destroy()
                 }
-                if (typeof onDone === "function")
-                    onDone(!!okVal)
+                if (okVal) {
+                    if (typeof onDone === "function")
+                        onDone(true)
+                } else if (allowFallback) {
+                    runCliFallback()
+                } else if (typeof onDone === "function") {
+                    onDone(false)
+                }
             }
             if (guard) {
-                guard.timedOut.connect(() => finish(false))
+                guard.timedOut.connect(() => finish(false, true))
                 guard.start()
             }
             _postLiveHost("/capture-desktop", { outPath: outPath, maxDim: 2560 }, d => {
-                finish(!!(d && d.ok))
+                finish(!!(d && d.ok), !(d && d.ok))
             }, () => {
-                finish(false)
+                finish(false, true)
             })
             return
         }
-        if (weSteamBridgePath !== "" && FileStore.exists(weSteamBridgePath) && !weLiveCapProc.running) {
-            weLiveCapProc.doneCallback = onDone
-            weLiveCapProc.command = [weSteamBridgePath, "capture-desktop-we", outPath]
-            weLiveCapProc.run()
-            return
-        }
-        if (typeof onDone === "function")
-            onDone(false)
+        runCliFallback()
     }
 
     function beginLiveWeHoldAndApply(jobId: int) {
@@ -3424,7 +3446,7 @@ Item {
         }
     }
 
-    function startLiveWeTransition(item: var, screen: int, tagsStr: string) {
+    function startLiveWeTransition(item: var, screen: int, tagsStr: string, fromLiveWeFlag: var) {
         const projPath = item ? (item.path || item.projectPath || "") : ""
         if (!item || projPath === "")
             return
@@ -3456,8 +3478,9 @@ Item {
             opened.dismissImmediate()
 
         const jobId = ++transitionJobSeq
+        const fromLiveWe = (typeof fromLiveWeFlag === "boolean") ? fromLiveWeFlag : weActive
         let staticOldFile = ""
-        if (!weActive) {
+        if (!fromLiveWe) {
             if (wasOverlayOpaque && overlayOutPath !== "" && FileStore.exists(overlayOutPath)) {
                 staticOldFile = overlayOutPath
             } else if (settledStaticImagePath !== "" && FileStore.exists(settledStaticImagePath)) {
@@ -3490,6 +3513,7 @@ Item {
             metaKind: kindLabel ? (`LIVE · ${String(kindLabel).toUpperCase()}`) : "LIVE",
             oldPath: directOldPath,
             oldIsStatic: hasValidStaticOld,
+            fromLiveWe: fromLiveWe,
             oldColorGrid: null,
             stage: "capturing"
         }
@@ -3500,16 +3524,55 @@ Item {
             return
         }
 
-        // Switching Live WE A -> Live WE B: grab a 10ms 100% live frame of WPELiveWallpaper right now!
         captureToggle = (captureToggle + 1) % 2
         const capPath = dataStore.file(`transition_old_${captureToggle}.jpg`)
+        const normLiveCap = normalizePath(capPath)
+        if (subjectCache[normLiveCap]) {
+            const cleaned = Object.assign({}, subjectCache)
+            delete cleaned[normLiveCap]
+            subjectCache = cleaned
+        }
+        const script = widgetFile("subject-cutout.py")
+        const wasOpen = pickerVis || galVis
+
+        if (!fromLiveWe) {
+            // Static -> Live when the static wallpaper path is unknown or deleted (e.g. external wallpaper or
+            // cleaned temp file): capture via subject-cutout.py (Registry / TranscodedWallpaper / ImageGrab)!
+            if (script !== "" && !desktopCaptureProc.running) {
+                desktopCaptureDelayTimer.scriptPath = script
+                desktopCaptureDelayTimer.capPath = capPath
+                desktopCaptureDelayTimer.jobId = jobId
+                desktopCaptureDelayTimer.noStatic = false
+                desktopCaptureDelayTimer.forLiveApply = true
+                desktopCaptureDelayTimer.interval = wasOpen ? 100 : 16
+                desktopCaptureDelayTimer.restart()
+                return
+            }
+            beginLiveWeHoldAndApply(jobId)
+            return
+        }
+
+        // Switching Live WE A -> Live WE B: grab a 10ms 100% live frame of WPELiveWallpaper right now!
         captureLiveDesktopWe(capPath, (okCap) => {
             if (!pendingLiveApplyJob || pendingLiveApplyJob.id !== jobId)
                 return
             if (okCap && FileStore.exists(capPath)) {
                 pendingLiveApplyJob.oldPath = capPath
                 pendingLiveApplyJob.oldIsStatic = false
-            } else if (weActivePreviewPath !== "" && FileStore.exists(weActivePreviewPath)) {
+                beginLiveWeHoldAndApply(jobId)
+                return
+            }
+            if (script !== "" && !desktopCaptureProc.running) {
+                desktopCaptureDelayTimer.scriptPath = script
+                desktopCaptureDelayTimer.capPath = capPath
+                desktopCaptureDelayTimer.jobId = jobId
+                desktopCaptureDelayTimer.noStatic = true
+                desktopCaptureDelayTimer.forLiveApply = true
+                desktopCaptureDelayTimer.interval = wasOpen ? 90 : 16
+                desktopCaptureDelayTimer.restart()
+                return
+            }
+            if (weActivePreviewPath !== "" && FileStore.exists(weActivePreviewPath)) {
                 pendingLiveApplyJob.oldPath = weActivePreviewPath
                 pendingLiveApplyJob.oldIsStatic = false
             }
@@ -4065,6 +4128,10 @@ Item {
             pendingWeApply = { item: item, screen: screen, commitToken: commitToken || 0, direct: true }
             return
         }
+        const oldFrameHint = (commitToken > 0 && pendingLiveApplyJob && pendingLiveApplyJob.id === commitToken
+            && pendingLiveApplyJob.oldPath && FileStore.exists(pendingLiveApplyJob.oldPath))
+            ? String(pendingLiveApplyJob.oldPath)
+            : ""
         let args = []
         if (useBridge) {
             args = [weSteamBridgePath]
@@ -4079,6 +4146,8 @@ Item {
                 args.push("--muted")
             if (resolvedPreview !== "")
                 args.push("--preview", resolvedPreview)
+            if (oldFrameHint !== "")
+                args.push("--old-frame", oldFrameHint)
             const snapDir = dataStore.file("we_hd_previews")
             if (snapDir !== "")
                 args.push("--snap-dir", snapDir)
@@ -4099,6 +4168,10 @@ Item {
                 args.push("-Muted")
             if (resolvedPreview !== "")
                 args.push("-Preview", resolvedPreview)
+            if (oldFrameHint !== "")
+                args.push("-OldFrame", oldFrameHint)
+            if (staticSetGenPath !== "" && gen > 0)
+                args.push("-GenFile", staticSetGenPath, "-Gen", `${gen}`)
         }
 
         if (!forcePsFallback) {
@@ -4138,6 +4211,8 @@ Item {
         if (screen < 0 && weWsAutoApplyId !== "" && wid !== weWsAutoApplyId)
             weWsAutoApplyId = ""
         const resolvedPreview = resolveWePreviewPath(projPath, item.previewPath || "")
+        // Snapshot whether we are currently showing a live WE wallpaper BEFORE saveLastIntent mutates intentKind to "we"!
+        const prevFromLiveWe = weActive || (weRunning && intentKind === "we")
         weClosePreviewAfterApply = closePreviewOnApply
         if (screen < 0) {
             saveLastIntent("we", projPath)
@@ -4163,7 +4238,7 @@ Item {
             } catch (e) {}
         }
         if (screen < 0 && activeTransition !== "") {
-            startLiveWeTransition(item, screen, tagsStr)
+            startLiveWeTransition(item, screen, tagsStr, prevFromLiveWe)
             return
         }
         hideLiveWePreview("", false)
@@ -6107,14 +6182,18 @@ Item {
         property string scriptPath: ""
         property string capPath: ""
         property int jobId: -1
+        property bool noStatic: false
+        property bool forLiveApply: false
 
         interval: 130
         repeat: false
         onTriggered: {
-            if (!wallpapers.pendingTransitionJob || wallpapers.pendingTransitionJob.id !== jobId || scriptPath === "" || capPath === "")
+            const targetJob = forLiveApply ? wallpapers.pendingLiveApplyJob : wallpapers.pendingTransitionJob
+            if (!targetJob || targetJob.id !== jobId || scriptPath === "" || capPath === "")
                 return
             desktopCaptureProc.outPath = capPath
             desktopCaptureProc.jobId = jobId
+            desktopCaptureProc.forLiveApply = forLiveApply
             const scr = wallpapers.Screen
             let bboxStr = ""
             if (scr && scr.width > 0 && scr.height > 0) {
@@ -6127,12 +6206,16 @@ Item {
             }
             const capJid = jobId
             const capOut = capPath
+            const skipStatic = noStatic
+            const isLiveTarget = forLiveApply
             const runCliCap = () => {
                 const cmd = ["python", "-B", scriptPath, "--capture", capOut]
                 if (bboxStr !== "") {
                     cmd.push("--bbox")
                     cmd.push(bboxStr)
                 }
+                if (skipStatic)
+                    cmd.push("--no-static")
                 desktopCaptureProc.command = cmd
                 desktopCaptureProc.run()
             }
@@ -6140,22 +6223,30 @@ Item {
                 wallpapers.postSubjectWorkerCapture(
                     capOut,
                     bboxStr,
+                    skipStatic,
                     d => {
                         if (d && d.desktopLayout && typeof d.desktopLayout === "object")
                             wallpapers.desktopWallpaperLayout = d.desktopLayout
-                        if (wallpapers.pendingTransitionJob && wallpapers.pendingTransitionJob.id === capJid) {
+                        const curJob = isLiveTarget ? wallpapers.pendingLiveApplyJob : wallpapers.pendingTransitionJob
+                        if (curJob && curJob.id === capJid) {
                             if (d && d.ok && capOut !== "") {
-                                wallpapers.pendingTransitionJob.oldPath = capOut
-                                wallpapers.pendingTransitionJob.oldIsStatic = !!d.isStatic
+                                curJob.oldPath = capOut
+                                curJob.oldIsStatic = !!d.isStatic
                                 if (d.width > 0 && d.height > 0) {
                                     const copy = Object.assign({}, wallpapers.subjectCache)
                                     copy[wallpapers.normalizePath(capOut)] = Object.assign({}, copy[wallpapers.normalizePath(capOut)] || {}, { width: d.width, height: d.height, colorGrid: d.colorGrid || null })
                                     wallpapers.subjectCache = copy
                                 }
                                 if (d.colorGrid)
-                                    wallpapers.pendingTransitionJob.oldColorGrid = d.colorGrid
+                                    curJob.oldColorGrid = d.colorGrid
+                            } else if (curJob.fromLiveWe && wallpapers.weActivePreviewPath !== "" && FileStore.exists(wallpapers.weActivePreviewPath)) {
+                                curJob.oldPath = wallpapers.weActivePreviewPath
+                                curJob.oldIsStatic = false
                             }
-                            wallpapers.continueTransitionAfterOld(capJid)
+                            if (isLiveTarget)
+                                wallpapers.beginLiveWeHoldAndApply(capJid)
+                            else
+                                wallpapers.continueTransitionAfterOld(capJid)
                         }
                     },
                     runCliCap
@@ -6171,34 +6262,55 @@ Item {
 
         property string outPath: ""
         property int jobId: -1
+        property bool forLiveApply: false
 
         format: "json"
         timeout: 6000
         onFailed: {
             const jid = jobId
+            const isLiveTarget = forLiveApply
             jobId = -1
-            if (wallpapers.pendingTransitionJob && wallpapers.pendingTransitionJob.id === jid)
-                wallpapers.continueTransitionAfterOld(jid)
+            forLiveApply = false
+            const curJob = isLiveTarget ? wallpapers.pendingLiveApplyJob : wallpapers.pendingTransitionJob
+            if (curJob && curJob.id === jid) {
+                if (curJob.fromLiveWe && wallpapers.weActivePreviewPath !== "" && FileStore.exists(wallpapers.weActivePreviewPath)) {
+                    curJob.oldPath = wallpapers.weActivePreviewPath
+                    curJob.oldIsStatic = false
+                }
+                if (isLiveTarget)
+                    wallpapers.beginLiveWeHoldAndApply(jid)
+                else
+                    wallpapers.continueTransitionAfterOld(jid)
+            }
         }
         onFinished: {
             const d = desktopCaptureProc.data
             const jid = jobId
+            const isLiveTarget = forLiveApply
             jobId = -1
+            forLiveApply = false
             if (d && d.desktopLayout && typeof d.desktopLayout === "object")
                 wallpapers.desktopWallpaperLayout = d.desktopLayout
-            if (wallpapers.pendingTransitionJob && wallpapers.pendingTransitionJob.id === jid) {
+            const curJob = isLiveTarget ? wallpapers.pendingLiveApplyJob : wallpapers.pendingTransitionJob
+            if (curJob && curJob.id === jid) {
                 if (d && d.ok && outPath !== "") {
-                    wallpapers.pendingTransitionJob.oldPath = outPath
-                    wallpapers.pendingTransitionJob.oldIsStatic = !!d.isStatic
+                    curJob.oldPath = outPath
+                    curJob.oldIsStatic = !!d.isStatic
                     if (d.width > 0 && d.height > 0) {
                         const copy = Object.assign({}, wallpapers.subjectCache)
                         copy[wallpapers.normalizePath(outPath)] = Object.assign({}, copy[wallpapers.normalizePath(outPath)] || {}, { width: d.width, height: d.height, colorGrid: d.colorGrid || null })
                         wallpapers.subjectCache = copy
                     }
                     if (d.colorGrid)
-                        wallpapers.pendingTransitionJob.oldColorGrid = d.colorGrid
+                        curJob.oldColorGrid = d.colorGrid
+                } else if (curJob.fromLiveWe && wallpapers.weActivePreviewPath !== "" && FileStore.exists(wallpapers.weActivePreviewPath)) {
+                    curJob.oldPath = wallpapers.weActivePreviewPath
+                    curJob.oldIsStatic = false
                 }
-                wallpapers.continueTransitionAfterOld(jid)
+                if (isLiveTarget)
+                    wallpapers.beginLiveWeHoldAndApply(jid)
+                else
+                    wallpapers.continueTransitionAfterOld(jid)
             }
         }
     }
@@ -6320,7 +6432,7 @@ Item {
             const d = weScanProc.data
             if (!d || typeof d !== "object")
                 return
-            const switchInFlight = weApplyProc.running || weCloseProc.running || staticSetProc.running || wallpapers.pendingTransitionJob !== null || transitionOverlay.active
+            const switchInFlight = weApplyProc.running || weCloseProc.running || staticSetProc.running || wallpapers.pendingTransitionJob !== null || wallpapers.pendingLiveApplyJob !== null || transitionOverlay.active
             wallpapers.weInstalled = !!d.installed
             if (!switchInFlight) {
                 wallpapers.weRunning = !!d.running
@@ -6609,6 +6721,7 @@ Item {
             if (d && d.desktopLayout && typeof d.desktopLayout === "object")
                 wallpapers.desktopWallpaperLayout = d.desktopLayout
             if (d && d.fallback && !wasFb && tItem && !wallpapers.pendingWeClose && !wallpapers.pendingWeApply) {
+                transitionOverlay.refreshLiveHoldTimeout()
                 wallpapers.execWeApplyProcImpl(tItem, tScreen, tok, true)
                 return
             }

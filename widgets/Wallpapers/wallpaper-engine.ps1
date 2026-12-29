@@ -29,6 +29,7 @@ param(
     [int]$Monitor = -1,
     [int]$ScreenCount = 1,
     [string]$Preview = "",
+    [string]$OldFrame = "",
     [switch]$RunMatugen,
     [switch]$Paused,
     [switch]$Muted,
@@ -1921,10 +1922,28 @@ if ($Apply) {
     }
     & $sendOpen
 
+    $testDirMatch = {
+        param($info)
+        if (-not $info) { return $false }
+        $cands = New-Object System.Collections.Generic.List[string]
+        if ($info.ActiveDir) { $cands.Add($info.ActiveDir.TrimEnd('\', '/').ToLowerInvariant()) }
+        if ($info.Monitors) {
+            foreach ($v in $info.Monitors.Values) {
+                if ($v) { $cands.Add(([string]$v).TrimEnd('\', '/').ToLowerInvariant()) }
+            }
+        }
+        $pref = "$targetDir\"
+        foreach ($c in $cands) {
+            if ($c -eq $targetDir -or $c.StartsWith($pref)) { return $true }
+        }
+        return $false
+    }
+
     # Wait up to ~4.5s for WE to accept openWallpaper (config.json points to $targetDir) AND display its live window,
     # retrying cleanly if WE dropped an early command as reentrant, and sending `-control play` ONLY if WE updated config
     # while still stopped!
-    $accepted = ($prevDir -eq $targetDir)
+    $sameTarget = & $testDirMatch $prevActiveInfo
+    $accepted = $sameTarget
     $retries = 0
     $played = $false
     $isWinActive = $false
@@ -1932,8 +1951,7 @@ if ($Apply) {
         Start-Sleep -Milliseconds 125
         if (-not $accepted) {
             $nowInfo = Get-ActiveWeFromConfig $we.ConfigPath
-            $nowDir = if ($nowInfo -and $nowInfo.ActiveDir) { $nowInfo.ActiveDir.TrimEnd('\', '/').ToLowerInvariant() } else { "" }
-            if ($nowDir -eq $targetDir) {
+            if (& $testDirMatch $nowInfo) {
                 $accepted = $true
             } elseif (-not $played -and $wait -eq 10 -and -not (Test-WeDesktopWindowActive)) {
                 # WE ignored openWallpaper while stopped: wake it cleanly, let it settle, then re-send openWallpaper
@@ -1961,7 +1979,7 @@ if ($Apply) {
         }
     }
 
-    # Resolve target project metadata (type + preview) BEFORE settling so mute/pause run first
+    # Resolve target project metadata (type + preview) BEFORE settling so mute runs first
     $dir = Split-Path -Parent $target
     $metaType = ""
     $metaDecl = ""
@@ -1972,19 +1990,36 @@ if ($Apply) {
     } catch {}
     $extraMs = if ($metaType -eq "web" -or $metaType -eq "application") { 250 } else { 0 }
 
-    # Send mute/pause BEFORE settle so the user never hears a pop or sees an unpaused frame when overlay fades
+    # Send mute BEFORE settle to avoid audio pops, but defer pause until AFTER frame 1 renders!
     if ($Muted) {
         & $we.Exe -control mute 2>$null
     }
-    if ($Paused) {
-        & $we.Exe -control pause 2>$null
-    }
 
-    # Wait until WE finishes its FULL internal WPEUIFadeWindow crossfade & DWM swaps frames
-    # BEHIND our opaque TransitionOverlay (eliminates Live-to-Live previous-wallpaper flicker!)
+    # Wait until WE finishes its FULL internal crossfade AND renders its first real non-placeholder live frame
+    # BEHIND our opaque TransitionOverlay (eliminates static->static wipes & blank CEF pops!).
+    $settleFrameReady = $false
+    $settleSuperseded = $false
     if ($bridgeExe -and (Test-Path -LiteralPath $bridgeExe)) {
         try {
-            [void](& $bridgeExe wait-we-settle --fade-ms $weFadeMs --was-active $(if ($wasActive) { 1 } else { 0 }) --before-hwnd $beforeHwnd --extra-ms $extraMs 2>$null)
+            $settleArgs = @(
+                "wait-we-settle",
+                "--fade-ms", "$weFadeMs",
+                "--was-active", $(if ($wasActive) { "1" } else { "0" }),
+                "--before-hwnd", "$beforeHwnd",
+                "--extra-ms", "$extraMs",
+                "--same-target", $(if ($sameTarget) { "1" } else { "0" })
+            )
+            if ($metaType) { $settleArgs += @("--type", $metaType) }
+            if ($OldFrame -and (Test-Path -LiteralPath $OldFrame)) { $settleArgs += @("--old-frame", $OldFrame) }
+            if ($GenFile -and $Gen -gt 0) { $settleArgs += @("--gen-file", $GenFile, "--gen", "$Gen") }
+            $settleRaw = & $bridgeExe @settleArgs 2>$null
+            if ($settleRaw) {
+                $settleObj = ($settleRaw -join "`n") | ConvertFrom-Json
+                if ($settleObj) {
+                    $settleFrameReady = [bool]$settleObj.frameReady
+                    $settleSuperseded = [bool]$settleObj.superseded
+                }
+            }
         } catch {
             $fallbackMs = if ($weFadeMs -gt 0) { $weFadeMs + 750 + $extraMs } else { 680 + $extraMs }
             Start-Sleep -Milliseconds $fallbackMs
@@ -1994,9 +2029,37 @@ if ($Apply) {
         Start-Sleep -Milliseconds $fallbackMs
     }
 
-    # Resolve HD preview first for Matugen
+    if ($Paused -and -not $settleSuperseded) {
+        & $we.Exe -control pause 2>$null
+    }
+
+    # Capture HD live still when missing and frameReady succeeded
+    $liveSnapPath = ""
     $hdForApply = Get-WeHdPreviewInfo $dir
-    $previewToUse = if ($hdForApply -and $hdForApply.Path) {
+    if (-not $settleSuperseded -and $settleFrameReady -and (-not $hdForApply -or -not $hdForApply.Path) -and $bridgeExe -and (Test-Path -LiteralPath $bridgeExe)) {
+        try {
+            $cdir = Join-Path $env:LOCALAPPDATA "YASB\data\Wallpapers\we_hd_previews"
+            if (-not (Test-Path -LiteralPath $cdir)) { New-Item -ItemType Directory -Path $cdir -Force | Out-Null }
+            $normKeyDir = $dir.TrimEnd('\', '/').ToLowerInvariant()
+            $md5 = [System.Security.Cryptography.MD5]::Create()
+            $hashBytes = $md5.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($normKeyDir))
+            $md5.Dispose()
+            $key16 = ([System.BitConverter]::ToString($hashBytes, 0, 8) -replace '-', '').ToLowerInvariant()
+            $dstSnap = Join-Path $cdir "${key16}_ext.jpg"
+            $capRaw = & $bridgeExe --max-dim 1920 capture-desktop-we $dstSnap 2>$null
+            if ($capRaw) {
+                $capObj = ($capRaw -join "`n") | ConvertFrom-Json
+                if ($capObj -and $capObj.ok -and $capObj.std -ge 18.0 -and $capObj.mean -ge 10.0 -and (Test-Path -LiteralPath $dstSnap)) {
+                    $liveSnapPath = $dstSnap
+                }
+            }
+        } catch {}
+    }
+
+    # Resolve HD preview first for Matugen
+    $previewToUse = if ($liveSnapPath -and (Test-Path -LiteralPath $liveSnapPath)) {
+        $liveSnapPath
+    } elseif ($hdForApply -and $hdForApply.Path) {
         $hdForApply.Path
     } elseif ($Preview -and (Test-Path -LiteralPath $Preview)) {
         Normalize-FullPath $Preview
@@ -2005,7 +2068,7 @@ if ($Apply) {
     }
 
     $matugenRan = $false
-    if ($RunMatugen -and $previewToUse -and (Test-Path -LiteralPath $previewToUse)) {
+    if (-not $settleSuperseded -and $RunMatugen -and $previewToUse -and (Test-Path -LiteralPath $previewToUse)) {
         $matugenScript = Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) "themes\matugen.ps1"
         if (Test-Path -LiteralPath $matugenScript) {
             & $matugenScript -Image $previewToUse
@@ -2014,9 +2077,12 @@ if ($Apply) {
     }
 
     $applyOut = @{
-        ok                = $true
+        ok                = (-not $settleSuperseded)
+        superseded        = $settleSuperseded
+        frameReady        = $settleFrameReady
         activeProjectPath = $target
         previewPath       = $previewToUse
+        liveSnapPath      = $liveSnapPath
         matugenRan        = $matugenRan
     }
     if ($null -ne $applyDesktopLayout) {

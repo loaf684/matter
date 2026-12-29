@@ -647,6 +647,11 @@ Window {
         finishFade.restart()
     }
 
+    function refreshLiveHoldTimeout() {
+        if (overlay.active && overlay.awaitingLiveCommit)
+            liveHoldTimeoutTimer.restart()
+    }
+
     function notifyCommitDone(token: int) {
         if (overlay.waitForCommit && token !== overlay.commitToken)
             return
@@ -856,7 +861,7 @@ Window {
 
     Timer {
         id: liveHoldTimeoutTimer
-        interval: 14000
+        interval: 24000
         repeat: false
         onTriggered: {
             if (overlay.awaitingLiveCommit)
