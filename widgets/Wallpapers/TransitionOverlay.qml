@@ -2192,9 +2192,13 @@ Window {
                         ? (eased * 90.0)
                         : (flipped ? ((eased - 1.0) * 180.0) : (eased * 180.0))
 
-                    x: Math.floor(index * slatW); y: 0
-                    width: Math.ceil(slatW) + 1; height: stage.height
-                    clip: true
+                    readonly property int slatX: Math.floor(index * slatW)
+                    readonly property int slatEnd: index === 11
+                        ? Math.ceil(stage.width)
+                        : Math.min(Math.ceil(stage.width), Math.floor((index + 1) * slatW) + 1)
+
+                    x: slatX; y: 0
+                    width: Math.max(1, slatEnd - slatX); height: stage.height
                     visible: !overlay.liveReveal || eased < 0.992
 
                     transform: Rotation {
@@ -2205,8 +2209,8 @@ Window {
 
                     ShaderEffectSource {
                         anchors.fill: parent
-                        sourceItem: overlay.liveReveal ? oldLiveTex : (slat.flipped ? newGpuWrap : oldGpuWrap)
-                        sourceRect: Qt.rect(slat.x, 0, slat.width, stage.height)
+                        sourceItem: overlay.liveReveal ? oldGpuWrap : (slat.flipped ? newGpuWrap : oldGpuWrap)
+                        sourceRect: Qt.rect(slat.x, 0, Math.min(slat.width, Math.max(1, stage.width - slat.x)), stage.height)
                         live: true
                         hideSource: false
                     }
@@ -2491,8 +2495,8 @@ Window {
 
                     ShaderEffectSource {
                         anchors.fill: parent
-                        sourceItem: overlay.liveReveal ? oldLiveTex : newGpuWrap
-                        sourceRect: Qt.rect(0, gBand.y, gBand.width, gBand.height)
+                        sourceItem: overlay.liveReveal ? oldGpuWrap : newGpuWrap
+                        sourceRect: Qt.rect(0, gBand.y, stage.width, Math.min(gBand.height, Math.max(1, stage.height - gBand.y)))
                         live: true
                         hideSource: false
                         scale: 1.0 + Math.abs(gBand.shiftPx) / Math.max(1, stage.width) * 2.1
@@ -2532,8 +2536,13 @@ Window {
 
                     ShaderEffectSource {
                         anchors.fill: parent
-                        sourceItem: overlay.liveReveal ? oldLiveTex : newGpuWrap
-                        sourceRect: Qt.rect(wStrip.x, wStrip.y, wStrip.width, wStrip.height)
+                        sourceItem: overlay.liveReveal ? oldGpuWrap : newGpuWrap
+                        sourceRect: Qt.rect(
+                            wStrip.x,
+                            wStrip.y,
+                            Math.min(wStrip.width, Math.max(1, stage.width - wStrip.x)),
+                            Math.min(wStrip.height, Math.max(1, stage.height - wStrip.y))
+                        )
                         live: true
                         hideSource: false
                         scale: wStrip.isCross ? (1.0 + 0.14 * warpStage.bell) : (1.0 + 0.10 * warpStage.bell)

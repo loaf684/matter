@@ -242,6 +242,9 @@ Item {
     }
     readonly property bool outputExpandable: audio.devices.length > 1 || audio.apps.length > 0
     readonly property bool micExpandable: mic.devices.length > 1
+    readonly property string sleepHotkey: (theme && typeof theme.sleepScreenHotkey === "string")
+        ? theme.sleepScreenHotkey.trim()
+        : "ctrl+alt+d"
 
     property bool nightOn: false
     property int nightIntensity: 40
@@ -310,6 +313,34 @@ Item {
             return
         nightProc.command = ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", path, "-Query"]
         nightProc.run()
+    }
+
+    function formatHotkey(keys: string): string {
+        if (!keys)
+            return ""
+        return keys.split("+").map(part => {
+            const p = part.trim()
+            if (p === "")
+                return ""
+            const low = p.toLowerCase()
+            if (low === "ctrl" || low === "control") return "Ctrl"
+            if (low === "alt") return "Alt"
+            if (low === "shift") return "Shift"
+            if (low === "win" || low === "super" || low === "meta") return "Win"
+            if (low.length <= 2) return low.toUpperCase()
+            return low.charAt(0).toUpperCase() + low.slice(1)
+        }).filter(Boolean).join("+")
+    }
+
+    function sleepScreen() {
+        const path = widgetFile("sleep-screen.ps1")
+        const launcher = widgetFile("gamma.vbs")
+        if (path === "" || launcher === "" || sleepProc.running)
+            return
+        if (popup.visible)
+            popup.close()
+        sleepProc.command = ["wscript", "//B", launcher, path]
+        sleepProc.run()
     }
 
     function shortMode(id: string): string {
@@ -426,6 +457,25 @@ Item {
                 panel.pendingGamma = null
                 panel.applyGamma(pending)
             }
+        }
+    }
+
+    Process {
+        id: sleepProc
+
+        timeout: 12000
+        onFailed: console.warn("sleep-screen.ps1", sleepProc.error)
+    }
+
+    // Global Sleep Screen hotkey (customizable in Matter Settings -> Bar Widgets)
+    Instantiator {
+        model: panel.sleepHotkey !== "" ? [panel.sleepHotkey] : []
+
+        delegate: Hotkey {
+            required property string modelData
+            keys: modelData
+            screen: "active"
+            onActivated: panel.sleepScreen()
         }
     }
 
@@ -704,6 +754,100 @@ Item {
                                 color: panel.nightOn ? panel.settings.secondaryTextColor : panel.settings.tertiaryTextColor
                                 font: panel.settings.popupSmallFont
                             }
+                        }
+                    }
+
+                    Rectangle {
+                        width: parent.width
+                        height: 1
+                        color: panel.settings.dividerColor
+                    }
+
+                    // Sleep Screen (turn off display without sleeping the PC)
+                    Rectangle {
+                        width: parent.width
+                        height: 34
+                        radius: 8
+                        color: sleepHover.containsMouse ? panel.settings.hoverColor : "transparent"
+
+                        Behavior on color {
+                            ColorAnimation { duration: 130; easing.type: Easing.OutCubic }
+                        }
+
+                        Row {
+                            anchors.left: parent.left
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 8
+
+                            Item {
+                                width: 28
+                                height: 28
+                                anchors.verticalCenter: parent.verticalCenter
+
+                                Label {
+                                    anchors.centerIn: parent
+                                    text: panel.theme.icons.screenOff
+                                    color: sleepHover.containsMouse ? panel.settings.accentColor : panel.settings.secondaryTextColor
+                                    font: panel.settings.iconFont
+
+                                    Behavior on color {
+                                        ColorAnimation { duration: 140; easing.type: Easing.OutCubic }
+                                    }
+                                }
+                            }
+
+                            Label {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: qsTr("Sleep Screen")
+                                color: sleepHover.containsMouse ? panel.settings.textColor : panel.settings.secondaryTextColor
+                                font: panel.settings.popupSmallFont
+
+                                Behavior on color {
+                                    ColorAnimation { duration: 140; easing.type: Easing.OutCubic }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            anchors.right: parent.right
+                            anchors.rightMargin: 4
+                            anchors.verticalCenter: parent.verticalCenter
+                            visible: panel.sleepHotkey !== ""
+                            width: sleepKeyLabel.implicitWidth + 12
+                            height: 20
+                            radius: 6
+                            color: sleepHover.containsMouse
+                                ? Qt.alpha(panel.settings.accentColor, 0.16)
+                                : Qt.alpha(panel.settings.textColor, 0.07)
+
+                            Behavior on color {
+                                ColorAnimation { duration: 130; easing.type: Easing.OutCubic }
+                            }
+
+                            Label {
+                                id: sleepKeyLabel
+
+                                anchors.centerIn: parent
+                                text: panel.formatHotkey(panel.sleepHotkey)
+                                color: sleepHover.containsMouse ? panel.settings.accentColor : panel.settings.tertiaryTextColor
+                                font.family: panel.settings.popupMicroFont.family
+                                font.pixelSize: 10
+                                font.weight: 600
+                                font.variableAxes: panel.settings.popupMicroFont.variableAxes
+
+                                Behavior on color {
+                                    ColorAnimation { duration: 130; easing.type: Easing.OutCubic }
+                                }
+                            }
+                        }
+
+                        MouseArea {
+                            id: sleepHover
+
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: panel.sleepScreen()
                         }
                     }
                 }

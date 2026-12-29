@@ -78,6 +78,9 @@ namespace WeSteamBridge
         [DllImport("user32.dll")]
         private static extern bool IsIconic(IntPtr hWnd);
 
+        [DllImport("user32.dll")]
+        private static extern bool IsZoomed(IntPtr hWnd);
+
         [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
         private static extern int GetWindowLongW(IntPtr hWnd, int nIndex);
 
@@ -86,6 +89,12 @@ namespace WeSteamBridge
 
         [DllImport("user32.dll")]
         private static extern IntPtr MonitorFromWindow(IntPtr hWnd, uint dwFlags);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetLayeredWindowAttributes(IntPtr hWnd, out uint pcrKey, out byte pbAlpha, out uint pdwFlags);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MONITORINFO lpmi);
@@ -146,6 +155,15 @@ namespace WeSteamBridge
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
+
+        private const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+        private const int DWMWA_CLOAKED = 14;
 
         [DllImport("user32.dll", EntryPoint = "SetWindowLongW")]
         private static extern int SetWindowLongW(IntPtr hWnd, int nIndex, int dwNewLong);
@@ -746,12 +764,194 @@ namespace WeSteamBridge
             Console.WriteLine(sb.ToString());
         }
 
+        private static bool IsWindowCloaked(IntPtr hwnd)
+        {
+            int cloaked = 0;
+            try
+            {
+                if (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out cloaked, 4) == 0 && cloaked != 0)
+                    return true;
+            }
+            catch { }
+            return false;
+        }
+
+        private static bool GetVisualWindowRect(IntPtr hwnd, out RECT visRc)
+        {
+            visRc = new RECT();
+            try
+            {
+                if (DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out visRc, Marshal.SizeOf(typeof(RECT))) == 0
+                    && visRc.Right > visRc.Left && visRc.Bottom > visRc.Top)
+                    return true;
+            }
+            catch { }
+            return GetWindowRect(hwnd, out visRc) && visRc.Right > visRc.Left && visRc.Bottom > visRc.Top;
+        }
+
+        private static bool IsTaskSwitcherClass(string cls)
+        {
+            return cls == "XamlExplorerHostIslandWindow"
+                || cls == "MultitaskingViewFrame"
+                || cls == "TaskSwitcherWnd"
+                || cls == "TaskSwitcherOverlayWnd"
+                || cls == "ForegroundStaging";
+        }
+
+        private static bool IsIgnoredFullscreenShellClass(string cls)
+        {
+            return cls == "Progman"
+                || cls == "WorkerW"
+                || cls == "Shell_TrayWnd"
+                || cls == "Shell_SecondaryTrayWnd"
+                || cls == "Windows.UI.Core.CoreWindow"
+                || cls == "TopLevelWindowForOverflowXamlIsland"
+                || cls == "Xaml_WindowedPopupClass"
+                || cls == "NotifyIconOverflowWindow"
+                || cls == "EdgeUiInputTopWndClass"
+                || cls == "TaskListThumbnailWnd"
+                || cls == "Shell_Dim"
+                || cls == "DummyDWMListenerWindow"
+                || cls == "MSCTFIME UI"
+                || cls == "IME"
+                || cls == "CicMarshalWndClass"
+                || cls.StartsWith("WPE", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsIgnoredFullscreenProcess(IntPtr hwnd)
+        {
+            uint pid = 0;
+            GetWindowThreadProcessId(hwnd, out pid);
+            if (pid == 0) return false;
+            try
+            {
+                using (var proc = Process.GetProcessById((int)pid))
+                {
+                    string pn = proc.ProcessName ?? "";
+                    return pn.Equals("yasb", StringComparison.OrdinalIgnoreCase)
+                        || pn.Equals("yasb_themes", StringComparison.OrdinalIgnoreCase)
+                        || pn.Equals("wallpaper64", StringComparison.OrdinalIgnoreCase)
+                        || pn.Equals("wallpaper32", StringComparison.OrdinalIgnoreCase)
+                        || pn.Equals("TextInputHost", StringComparison.OrdinalIgnoreCase)
+                        || pn.Equals("SearchHost", StringComparison.OrdinalIgnoreCase)
+                        || pn.Equals("StartMenuExperienceHost", StringComparison.OrdinalIgnoreCase)
+                        || pn.Equals("ShellExperienceHost", StringComparison.OrdinalIgnoreCase)
+                        || pn.Equals("LockApp", StringComparison.OrdinalIgnoreCase)
+                        || pn.Equals("NVIDIA Overlay", StringComparison.OrdinalIgnoreCase)
+                        || pn.Equals("NVIDIA Share", StringComparison.OrdinalIgnoreCase);
+                }
+            }
+            catch { return false; }
+        }
+
+        private static bool IsNonAppOverlayWindow(IntPtr hwnd)
+        {
+            const int GWL_EXSTYLE = -20;
+            const int WS_EX_TRANSPARENT = 0x00000020;
+            const int WS_EX_TOOLWINDOW = 0x00000080;
+            const int WS_EX_APPWINDOW = 0x00040000;
+            const int WS_EX_LAYERED = 0x00080000;
+            const uint LWA_ALPHA = 0x00000002;
+            int ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            if ((ex & WS_EX_LAYERED) != 0)
+            {
+                // Click-through layered overlays (FPS counters, HUDs, TransitionOverlay)
+                if ((ex & WS_EX_TRANSPARENT) != 0)
+                    return true;
+                uint key;
+                byte alpha;
+                uint flags;
+                if (GetLayeredWindowAttributes(hwnd, out key, out alpha, out flags)
+                    && (flags & LWA_ALPHA) != 0 && alpha == 0)
+                    return true;
+            }
+            if ((ex & WS_EX_TOOLWINDOW) != 0 && (ex & WS_EX_APPWINDOW) == 0)
+                return true;
+            return false;
+        }
+
+        private static bool IsFullscreenOnMonitor(IntPtr hwnd, RECT visRc, RECT mr, RECT wr, out bool hasCaption)
+        {
+            const int GWL_STYLE = -16;
+            const int WS_CAPTION = 0x00C00000;
+            hasCaption = false;
+            bool coversMon = visRc.Left <= mr.Left + 2
+                && visRc.Top <= mr.Top + 2
+                && visRc.Right >= mr.Right - 2
+                && visRc.Bottom >= mr.Bottom - 2;
+            if (!coversMon)
+                return false;
+            int style = GetWindowLongW(hwnd, GWL_STYLE);
+            hasCaption = (style & WS_CAPTION) == WS_CAPTION;
+            bool workEqualsMon = mr.Left == wr.Left && mr.Top == wr.Top && mr.Right == wr.Right && mr.Bottom == wr.Bottom;
+            // Fullscreen / borderless covers full rcMonitor without standard titlebar,
+            // OR covers full rcMonitor when work area is smaller (taskbar / reserved bar),
+            // OR covers full rcMonitor without being a normal maximized captioned window.
+            return !hasCaption || !workEqualsMon || !IsZoomed(hwnd);
+        }
+
+        private static bool IsMaximizedOnMonitor(IntPtr hwnd, RECT visRc, RECT wr)
+        {
+            bool coversWork = visRc.Left <= wr.Left + 8
+                && visRc.Top <= wr.Top + 8
+                && visRc.Right >= wr.Right - 8
+                && visRc.Bottom >= wr.Bottom - 8;
+            return IsZoomed(hwnd) || coversWork;
+        }
+
+        private static bool RectIntersectsTarget(RECT mr, int reqX, int reqY, int reqW, int reqH, IntPtr fallbackMon, IntPtr winMon)
+        {
+            if (reqW > 0 && reqH > 0)
+            {
+                int ix0 = Math.Max(mr.Left, reqX);
+                int iy0 = Math.Max(mr.Top, reqY);
+                int ix1 = Math.Min(mr.Right, reqX + reqW);
+                int iy1 = Math.Min(mr.Bottom, reqY + reqH);
+                if (ix1 > ix0 && iy1 > iy0)
+                    return true;
+                if (fallbackMon != IntPtr.Zero)
+                    return winMon == fallbackMon;
+                return false;
+            }
+            if (fallbackMon != IntPtr.Zero)
+                return winMon == fallbackMon;
+            return true;
+        }
+
         private static void RunIsFullscreen(int reqX, int reqY, int reqW, int reqH)
         {
             try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
             bool isFs = false;
+            bool isMax = false;
             string reason = "";
             string fgClass = "";
+
+            // Resolve cursor monitor as fallback (for bare invocations or mixed-DPI virtual coordinate skew)
+            IntPtr fallbackMon = IntPtr.Zero;
+            try
+            {
+                bool reqMatchedAnyMon = false;
+                if (reqW > 0 && reqH > 0)
+                {
+                    EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (IntPtr hm, IntPtr hdc, ref RECT r, IntPtr data) =>
+                    {
+                        int ix0 = Math.Max(r.Left, reqX);
+                        int iy0 = Math.Max(r.Top, reqY);
+                        int ix1 = Math.Min(r.Right, reqX + reqW);
+                        int iy1 = Math.Min(r.Bottom, reqY + reqH);
+                        if (ix1 > ix0 && iy1 > iy0) { reqMatchedAnyMon = true; return false; }
+                        return true;
+                    }, IntPtr.Zero);
+                }
+                if (!reqMatchedAnyMon)
+                {
+                    POINT cp;
+                    if (GetCursorPos(out cp))
+                        fallbackMon = MonitorFromPoint(cp, 2); // MONITOR_DEFAULTTONEAREST
+                }
+            }
+            catch { }
+
             try
             {
                 int quns = 0;
@@ -767,92 +967,58 @@ namespace WeSteamBridge
             }
             catch { }
 
+            // Suppress while Alt is physically held (Alt+Tab initiation / preview before switcher activates)
+            if (!isFs)
+            {
+                try
+                {
+                    const int VK_MENU = 0x12;
+                    if ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0)
+                    {
+                        isFs = true;
+                        reason = "alt_held";
+                    }
+                }
+                catch { }
+            }
+
+            // Check foreground window first (Alt+Tab switcher or focused fullscreen/borderless app)
             if (!isFs)
             {
                 try
                 {
                     IntPtr fg = GetForegroundWindow();
-                    if (fg != IntPtr.Zero && IsWindow(fg) && IsWindowVisible(fg) && !IsIconic(fg))
+                    if (fg != IntPtr.Zero && IsWindow(fg) && IsWindowVisible(fg) && !IsIconic(fg) && !IsWindowCloaked(fg))
                     {
                         var cls = new StringBuilder(128);
                         GetClassNameW(fg, cls, cls.Capacity);
                         fgClass = cls.ToString();
 
-                        // Ignore Windows desktop, taskbar, shell flyouts, and Wallpaper Engine layers
-                        bool isShell = fgClass == "Progman"
-                            || fgClass == "WorkerW"
-                            || fgClass == "Shell_TrayWnd"
-                            || fgClass == "Shell_SecondaryTrayWnd"
-                            || fgClass == "Windows.UI.Core.CoreWindow"
-                            || fgClass == "TopLevelWindowForOverflowXamlIsland"
-                            || fgClass == "Xaml_WindowedPopupClass"
-                            || fgClass == "NotifyIconOverflowWindow"
-                            || fgClass.StartsWith("WPE", StringComparison.OrdinalIgnoreCase);
-
-                        if (!isShell)
+                        if (IsTaskSwitcherClass(fgClass))
                         {
-                            uint fgPid = 0;
-                            GetWindowThreadProcessId(fg, out fgPid);
-                            bool isOwn = false;
-                            if (fgPid > 0)
+                            isFs = true;
+                            reason = "alt_tab_switcher";
+                        }
+                        else if (!IsIgnoredFullscreenShellClass(fgClass) && !IsIgnoredFullscreenProcess(fg) && !IsNonAppOverlayWindow(fg))
+                        {
+                            RECT visRc;
+                            if (GetVisualWindowRect(fg, out visRc))
                             {
-                                try
+                                IntPtr hMon = MonitorFromWindow(fg, 2); // MONITOR_DEFAULTTONEAREST
+                                var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+                                if (hMon != IntPtr.Zero && GetMonitorInfoW(hMon, ref mi)
+                                    && RectIntersectsTarget(mi.rcMonitor, reqX, reqY, reqW, reqH, fallbackMon, hMon))
                                 {
-                                    using (var proc = Process.GetProcessById((int)fgPid))
+                                    bool hasCaption;
+                                    if (IsFullscreenOnMonitor(fg, visRc, mi.rcMonitor, mi.rcWork, out hasCaption))
                                     {
-                                        string pn = proc.ProcessName ?? "";
-                                        if (pn.Equals("yasb", StringComparison.OrdinalIgnoreCase)
-                                            || pn.Equals("yasb_themes", StringComparison.OrdinalIgnoreCase)
-                                            || pn.Equals("wallpaper64", StringComparison.OrdinalIgnoreCase)
-                                            || pn.Equals("wallpaper32", StringComparison.OrdinalIgnoreCase))
-                                            isOwn = true;
+                                        isFs = true;
+                                        reason = hasCaption ? "fullscreen_cover" : "borderless_fullscreen";
                                     }
-                                }
-                                catch { }
-                            }
-
-                            if (!isOwn)
-                            {
-                                RECT rc;
-                                if (GetWindowRect(fg, out rc))
-                                {
-                                    IntPtr hMon = MonitorFromWindow(fg, 2); // MONITOR_DEFAULTTONEAREST
-                                    var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
-                                    if (hMon != IntPtr.Zero && GetMonitorInfoW(hMon, ref mi))
+                                    else if (IsMaximizedOnMonitor(fg, visRc, mi.rcWork))
                                     {
-                                        RECT mr = mi.rcMonitor;
-                                        bool sameScreen = true;
-                                        if (reqW > 0 && reqH > 0)
-                                        {
-                                            // Check that fg's monitor intersects the requested trigger screen
-                                            int ix0 = Math.Max(mr.Left, reqX);
-                                            int iy0 = Math.Max(mr.Top, reqY);
-                                            int ix1 = Math.Min(mr.Right, reqX + reqW);
-                                            int iy1 = Math.Min(mr.Bottom, reqY + reqH);
-                                            sameScreen = (ix1 > ix0 && iy1 > iy0);
-                                        }
-                                        if (sameScreen)
-                                        {
-                                            bool coversMon = rc.Left <= mr.Left + 2
-                                                && rc.Top <= mr.Top + 2
-                                                && rc.Right >= mr.Right - 2
-                                                && rc.Bottom >= mr.Bottom - 2;
-                                            if (coversMon)
-                                            {
-                                                const int GWL_STYLE = -16;
-                                                const int WS_CAPTION = 0x00C00000;
-                                                int style = GetWindowLongW(fg, GWL_STYLE);
-                                                bool hasCaption = (style & WS_CAPTION) == WS_CAPTION;
-                                                bool coversWithoutTaskbar = mr.Bottom == mi.rcWork.Bottom && mr.Right == mi.rcWork.Right && mr.Top == mi.rcWork.Top && mr.Left == mi.rcWork.Left;
-                                                // Fullscreen / borderless covers full rcMonitor without standard titlebar,
-                                                // OR covers full rcMonitor even when taskbar is visible (rcWork smaller than rcMonitor).
-                                                if (!hasCaption || !coversWithoutTaskbar)
-                                                {
-                                                    isFs = true;
-                                                    reason = hasCaption ? "fullscreen_cover" : "borderless_fullscreen";
-                                                }
-                                            }
-                                        }
+                                        isMax = true;
+                                        reason = IsZoomed(fg) ? "maximized" : "workarea_cover";
                                     }
                                 }
                             }
@@ -862,8 +1028,83 @@ namespace WeSteamBridge
                 catch { }
             }
 
-            var sb = new StringBuilder(160);
+            // Walk visible Z-order top-to-bottom on target monitor:
+            // catches visible Alt+Tab switchers, unfocused borderless fullscreen windows, and visible maximized windows
+            // (e.g. after clicking the top bar, taskbar, a small floating dialog, or focusing another monitor).
+            // Stops at the desktop icon layer (SHELLDLL_DefView) so Win+D (Show Desktop) still allows right-edge hover.
+            if (!isFs && !isMax)
+            {
+                try
+                {
+                    var clsBuf = new StringBuilder(128);
+                    EnumWindows((IntPtr hwnd, IntPtr lParam) =>
+                    {
+                        if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || IsWindowCloaked(hwnd))
+                            return true;
+
+                        RECT visRc;
+                        if (!GetVisualWindowRect(hwnd, out visRc))
+                            return true;
+                        int w = visRc.Right - visRc.Left;
+                        int h = visRc.Bottom - visRc.Top;
+                        if (w < 32 || h < 32)
+                            return true;
+
+                        clsBuf.Clear();
+                        GetClassNameW(hwnd, clsBuf, clsBuf.Capacity);
+                        string cls = clsBuf.ToString();
+
+                        if (IsTaskSwitcherClass(cls))
+                        {
+                            isFs = true;
+                            reason = "alt_tab_switcher";
+                            fgClass = cls;
+                            return false;
+                        }
+
+                        // Reaching the desktop shell icon layer means the desktop is shown above any windows below it (e.g. Win+D)
+                        if ((cls == "Progman" || cls == "WorkerW")
+                            && FindWindowExW(hwnd, IntPtr.Zero, "SHELLDLL_DefView", null) != IntPtr.Zero)
+                            return false;
+
+                        if (IsIgnoredFullscreenShellClass(cls) || IsIgnoredFullscreenProcess(hwnd) || IsNonAppOverlayWindow(hwnd))
+                            return true;
+
+                        IntPtr hMon = MonitorFromWindow(hwnd, 2); // MONITOR_DEFAULTTONEAREST
+                        var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+                        if (hMon == IntPtr.Zero || !GetMonitorInfoW(hMon, ref mi))
+                            return true;
+                        if (!RectIntersectsTarget(mi.rcMonitor, reqX, reqY, reqW, reqH, fallbackMon, hMon))
+                            return true;
+
+                        bool hasCaption;
+                        if (IsFullscreenOnMonitor(hwnd, visRc, mi.rcMonitor, mi.rcWork, out hasCaption))
+                        {
+                            isFs = true;
+                            reason = hasCaption ? "fullscreen_cover_unfocused" : "borderless_fullscreen_unfocused";
+                            fgClass = cls;
+                            return false;
+                        }
+
+                        if (IsMaximizedOnMonitor(hwnd, visRc, mi.rcWork))
+                        {
+                            isMax = true;
+                            reason = IsZoomed(hwnd) ? "maximized_unfocused" : "workarea_cover_unfocused";
+                            fgClass = cls;
+                            return false;
+                        }
+
+                        return true;
+                    }, IntPtr.Zero);
+                }
+                catch { }
+            }
+
+            bool blocked = isFs || isMax;
+            var sb = new StringBuilder(200);
             sb.Append("{\"ok\":true,\"fullscreen\":").Append(isFs ? "true" : "false")
+              .Append(",\"maximized\":").Append(isMax ? "true" : "false")
+              .Append(",\"blocked\":").Append(blocked ? "true" : "false")
               .Append(",\"reason\":"); AppendJsonString(sb, reason);
             sb.Append(",\"className\":"); AppendJsonString(sb, fgClass);
             sb.Append('}');

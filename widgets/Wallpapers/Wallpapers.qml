@@ -109,6 +109,8 @@ Item {
     property int localMtimeRev: 0
     property string activeTransition: settings.transition
     property int activeTransitionDuration: settings.transitionDuration
+    property var randomTransitionGroups: []
+    property string lastRandomTransition: ""
     property string viewMode: "slices" // Desktop preview style: "slices" | "carousel" | "radial" | "hex" | "wall" | "mosaic" | "coverflow"
     property var desktopSources: ["gallery", "we", "favorites", "wallhaven", "we_workshop"]
     readonly property var desktopSourceOptions: ["gallery", "we", "favorites", "wallhaven", "we_workshop"]
@@ -136,20 +138,10 @@ Item {
     property int staticSetGen: 0
     property bool suppressNativeTransition: false
 
-    // Native Wallpaper Engine on-focus preview host (we-steam-bridge.exe live-host)
+    // Lightweight background live-host daemon for 10ms live desktop capture (no MatterLivePreview window spawned)
     property int liveHostPort: 0
     property string liveHostToken: ""
     property bool liveHostStarting: false
-    property var pendingLiveReq: null
-    property string livePreviewProjectPath: ""
-    property bool livePreviewReady: false
-    property string livePreviewOwner: ""
-    property int livePreviewSeq: 0
-    property double livePreviewSwitchingUntil: 0
-    property bool liveRectInFlight: false
-    property var queuedLiveRect: null
-    property string livePreviewTitle: ""
-    property string livePreviewTags: ""
     property bool pendingWhCacheClean: false
     property string pendingMatugenImagePath: ""
     property bool pendingWeHdExtract: false
@@ -252,6 +244,7 @@ Item {
     property int galleryThumbCacheRev: 0
     property int weAnimCacheRev: 0
     property var wePathProbeCache: ({})
+    property var galleryThumbProbeCache: ({})
     property bool galleryCachePrunedOnce: false
     property bool weCachePrunedOnce: false
     // Live Windows desktop wallpaper placement config (HKCU\Control Panel\Desktop + Colors + physical monitors)
@@ -1054,6 +1047,19 @@ Item {
                 activeTransition = parsed.transition
             if (typeof parsed.transitionDuration === "number")
                 activeTransitionDuration = Math.max(0, Math.min(3200, Math.round(parsed.transitionDuration)))
+            if (Array.isArray(parsed.randomTransitionGroups)) {
+                const validGroups = ["subject", "sand", "cinematic", "organic", "geometric"]
+                const seenG = {}
+                const pickedG = []
+                for (let i = 0; i < parsed.randomTransitionGroups.length; i++) {
+                    const gid = String(parsed.randomTransitionGroups[i] || "")
+                    if (validGroups.indexOf(gid) >= 0 && !seenG[gid]) {
+                        seenG[gid] = true
+                        pickedG.push(gid)
+                    }
+                }
+                randomTransitionGroups = pickedG
+            }
             if (parsed.viewMode === "slices" || parsed.viewMode === "carousel"
                 || parsed.viewMode === "radial" || parsed.viewMode === "hex"
                 || parsed.viewMode === "wall" || parsed.viewMode === "mosaic"
@@ -1114,6 +1120,7 @@ Item {
             closePreviewOnApply: closePreviewOnApply,
             transition: activeTransition,
             transitionDuration: activeTransitionDuration,
+            randomTransitionGroups: randomTransitionGroups,
             viewMode: viewMode,
             desktopSources: desktopSources,
             sliceSkew: sliceSkew,
@@ -2155,7 +2162,10 @@ Item {
 
     readonly property var transitionGroups: [
         {
+            id: "subject",
+            shortLabel: qsTr("Subject-Aware & Studio"),
             title: qsTr("Subject-Aware & Studio (skwd-paper)"),
+            randomizable: true,
             items: [
                 { id: "subject-scan", label: qsTr("Subject Scan") },
                 { id: "photo-cutout", label: qsTr("Photo Cutout") },
@@ -2167,7 +2177,10 @@ Item {
             ]
         },
         {
+            id: "sand",
+            shortLabel: qsTr("Sand Particle Effects"),
             title: qsTr("Sand Particle Effects (all 9 skwd-paper styles)"),
+            randomizable: true,
             items: [
                 { id: "sand-bloom", label: qsTr("Sand Bloom") },
                 { id: "sand-maelstrom", label: qsTr("Sand Maelstrom") },
@@ -2181,7 +2194,10 @@ Item {
             ]
         },
         {
+            id: "cinematic",
+            shortLabel: qsTr("Cinematic & Glitch"),
             title: qsTr("Cinematic & Glitch Shaders"),
+            randomizable: true,
             items: [
                 { id: "chromatic-bloom", label: qsTr("Chromatic Bloom") },
                 { id: "overexposure", label: qsTr("Overexposure") },
@@ -2196,7 +2212,10 @@ Item {
             ]
         },
         {
+            id: "organic",
+            shortLabel: qsTr("Organic & Liquid"),
             title: qsTr("Organic & Liquid Shaders"),
+            randomizable: true,
             items: [
                 { id: "voronoi-shatter", label: qsTr("Voronoi Shatter") },
                 { id: "ink-splash", label: qsTr("Ink Splash") },
@@ -2210,7 +2229,10 @@ Item {
             ]
         },
         {
+            id: "geometric",
+            shortLabel: qsTr("Geometric & Classic"),
             title: qsTr("Geometric & Classic Shaders"),
+            randomizable: true,
             items: [
                 { id: "crossfade", label: qsTr("Crossfade") },
                 { id: "fadecolor", label: qsTr("Fade Color") },
@@ -2235,10 +2257,11 @@ Item {
             ]
         },
         {
-            title: qsTr("Smart Auto, Random & Native YASB"),
+            id: "native",
+            shortLabel: qsTr("Native YASB & Off"),
+            title: qsTr("Native YASB & Off"),
+            randomizable: false,
             items: [
-                { id: "auto", label: qsTr("Smart Auto") },
-                { id: "random", label: qsTr("Random") },
                 { id: "sweep", label: qsTr("Sweep (Native)") },
                 { id: "zoom", label: qsTr("Zoom (Native)") },
                 { id: "hyperspeed", label: qsTr("Hyperspeed (Native)") },
@@ -2253,9 +2276,88 @@ Item {
         return true
     }
 
+    function randomTransitionPool(): var {
+        const picked = Array.isArray(randomTransitionGroups) ? randomTransitionGroups : []
+        const filterOn = picked.length > 0
+        const pool = []
+        for (let g = 0; g < transitionGroups.length; g++) {
+            const grp = transitionGroups[g]
+            if (!grp || !grp.randomizable)
+                continue
+            if (filterOn && picked.indexOf(grp.id) < 0)
+                continue
+            const items = grp.items || []
+            for (let i = 0; i < items.length; i++)
+                pool.push(items[i].id)
+        }
+        return pool
+    }
+
+    function isRandomGroupSelected(groupId: string): bool {
+        return activeTransition === "random"
+            && Array.isArray(randomTransitionGroups)
+            && randomTransitionGroups.indexOf(groupId) >= 0
+    }
+
+    function toggleRandomTransitionGroup(groupId: string) {
+        let valid = false
+        for (let g = 0; g < transitionGroups.length; g++) {
+            if (transitionGroups[g].id === groupId && transitionGroups[g].randomizable) {
+                valid = true
+                break
+            }
+        }
+        if (!valid)
+            return
+        let next = []
+        if (activeTransition !== "random") {
+            next = [groupId]
+        } else {
+            const cur = Array.isArray(randomTransitionGroups) ? randomTransitionGroups : []
+            if (cur.indexOf(groupId) >= 0) {
+                next = cur.filter(x => x !== groupId)
+            } else {
+                for (let g = 0; g < transitionGroups.length; g++) {
+                    const gid = transitionGroups[g].id
+                    if (!transitionGroups[g].randomizable)
+                        continue
+                    if (gid === groupId || cur.indexOf(gid) >= 0)
+                        next.push(gid)
+                }
+            }
+        }
+        randomTransitionGroups = next
+        activeTransition = "random"
+        if (activeTransitionDuration < 500)
+            activeTransitionDuration = 900
+        saveFolders()
+        showToast(qsTr("Transition: %1").arg(transitionLabel("random")))
+    }
+
+    function selectAllRandomTransitions() {
+        randomTransitionGroups = []
+        activeTransition = "random"
+        if (activeTransitionDuration < 500)
+            activeTransitionDuration = 900
+        saveFolders()
+        showToast(qsTr("Transition: %1").arg(transitionLabel("random")))
+    }
+
     function transitionNeedsSubject(mode: string): bool {
         return mode === "auto" || mode === "subject-scan" || mode === "photo-cutout" || mode === "subject-pop"
             || mode === "drawing" || mode === "sketch" || mode === "edge-transition" || mode === "iris"
+    }
+
+    function transitionPoolNeedsSubject(mode: string): bool {
+        if (mode === "random") {
+            const pool = randomTransitionPool()
+            for (let i = 0; i < pool.length; i++) {
+                if (transitionNeedsSubject(pool[i]))
+                    return true
+            }
+            return false
+        }
+        return transitionNeedsSubject(mode)
     }
 
     function transitionNeedsPrep(mode: string, imgPath: string): bool {
@@ -2269,21 +2371,46 @@ Item {
         return false
     }
 
+    function transitionPoolNeedsPrep(mode: string, imgPath: string): bool {
+        if (mode === "random") {
+            const pool = randomTransitionPool()
+            for (let i = 0; i < pool.length; i++) {
+                if (transitionNeedsPrep(pool[i], imgPath))
+                    return true
+            }
+            return false
+        }
+        return transitionNeedsPrep(mode, imgPath)
+    }
+
     function resolveFancyMode(id: string): string {
         if (id !== "random")
             return id
-        const pool = []
-        for (let g = 0; g < transitionGroups.length - 1; g++) {
-            const items = transitionGroups[g].items
-            for (let i = 0; i < items.length; i++)
-                pool.push(items[i].id)
+        const pool = randomTransitionPool()
+        if (pool.length === 0)
+            return "subject-scan"
+        let candidates = pool
+        if (pool.length > 1 && lastRandomTransition !== "") {
+            const filtered = pool.filter(x => x !== lastRandomTransition)
+            if (filtered.length > 0)
+                candidates = filtered
         }
-        return pool[Math.floor(Math.random() * pool.length)]
+        const chosen = candidates[Math.floor(Math.random() * candidates.length)]
+        lastRandomTransition = chosen
+        return chosen
     }
 
     function modeNeedsSketch(mode: string): bool {
         const m = String(mode || "").toLowerCase()
-        return m === "" || m === "auto" || m === "random" || m === "drawing" || m === "sketch" || m === "edge-transition"
+        if (m === "random") {
+            const pool = randomTransitionPool()
+            for (let i = 0; i < pool.length; i++) {
+                if (pool[i] === "drawing" || pool[i] === "sketch" || pool[i] === "edge-transition")
+                    return true
+            }
+            return false
+        }
+        return m === "" || m === "auto" || m === "drawing" || m === "sketch" || m === "edge-transition"
     }
 
     function loadSubjectDiskIndex(force: bool) {
@@ -2395,7 +2522,7 @@ Item {
             return
         if (!isAnimated && !isFancyTransition(activeTransition))
             return
-        if (activeTransition !== "random" && !transitionNeedsPrep(activeTransition, clean))
+        if (!transitionPoolNeedsSubject(activeTransition) && !clean.toLowerCase().endsWith(".gif"))
             return
         if (!FileStore.exists(clean))
             return
@@ -2423,7 +2550,7 @@ Item {
             return
         if (!isFancyTransition(activeTransition))
             return
-        if (activeTransition !== "random" && !transitionNeedsSubject(activeTransition))
+        if (!transitionPoolNeedsSubject(activeTransition))
             return
         ensureSubjectWorker(false)
         const n = itemsList.length
@@ -2881,6 +3008,29 @@ Item {
     function transitionLabel(id: string): string {
         const legacy = { "subject-pop": "photo-cutout", "slats": "slat-turn", "sketch": "drawing", "fade": "crossfade", "sand": "sand-bloom" }
         const norm = legacy[id] || id
+        if (norm === "auto")
+            return qsTr("Smart Auto")
+        if (norm === "random") {
+            const picked = Array.isArray(randomTransitionGroups) ? randomTransitionGroups : []
+            const randGrps = []
+            let totalRandGrps = 0
+            let poolCount = 0
+            for (let g = 0; g < transitionGroups.length; g++) {
+                const grp = transitionGroups[g]
+                if (!grp || !grp.randomizable)
+                    continue
+                totalRandGrps++
+                if (picked.indexOf(grp.id) >= 0) {
+                    randGrps.push(grp)
+                    poolCount += (grp.items ? grp.items.length : 0)
+                }
+            }
+            if (randGrps.length === 0 || randGrps.length === totalRandGrps)
+                return qsTr("Random (All Styles)")
+            if (randGrps.length === 1)
+                return qsTr("Random · %1 (%2)").arg(randGrps[0].shortLabel).arg(poolCount)
+            return qsTr("Random · %1 Styles (%2)").arg(randGrps.length).arg(poolCount)
+        }
         for (let g = 0; g < transitionGroups.length; g++) {
             const items = transitionGroups[g].items
             for (let i = 0; i < items.length; i++) {
@@ -2936,9 +3086,7 @@ Item {
             return
         }
 
-        // Stop pending capture/cleanup, hide live preview (alpha=0 offscreen without sending closeWallpaper IPC
-        // that would race apply-we/closeWeWallpaper), discard superseded jobs, and preempt in-flight settles.
-        hideLiveWePreview("", false)
+        // Stop pending capture/cleanup, discard superseded jobs, and preempt in-flight settles.
         whCacheCleanTimer.stop()
         desktopCaptureDelayTimer.stop()
         pendingCommitFn = null
@@ -3066,7 +3214,7 @@ Item {
         desktopCaptureDelayTimer.restart()
     }
 
-    // ── Native LiveHost Client (on-focus WE rendering + 10ms live desktop capture) ──
+    // ── Lightweight LiveHost Client (10ms live desktop capture for transitions) ──
 
     function ensureLiveHost(ignoreDiskState: bool) {
         if (liveHostPort > 0 && liveHostToken !== "")
@@ -3098,14 +3246,6 @@ Item {
         args.push("--state-file", stPath, "live-host-start")
         liveHostStartProc.command = args
         liveHostStartProc.run()
-    }
-
-    function _liveSnapPathForProject(projPath: string): string {
-        const dir = cleanDirPath(folderDirOf(projPath || ""))
-        if (dir === "")
-            return ""
-        const key = String(Qt.md5(dir.toLowerCase())).slice(0, 16)
-        return dataStore.file("we_hd_previews\\" + key + "_ext.jpg")
     }
 
     function _updateWeItemStillPath(projDir: string, snapPath: string) {
@@ -3171,180 +3311,6 @@ Item {
             if (typeof onErr === "function") onErr()
         }
         xhr.send(JSON.stringify(payloadObj || {}))
-    }
-
-    function _pollLiveHostStatus() {
-        if (livePreviewProjectPath === "" || livePreviewReady || liveHostPort <= 0 || liveHostToken === "") {
-            liveStatusPollTimer.stop()
-            return
-        }
-        const expectedSeq = livePreviewSeq
-        const expectedProj = livePreviewProjectPath
-        const xhr = new XMLHttpRequest()
-        xhr.open("GET", "http://127.0.0.1:" + liveHostPort + "/status?t=" + encodeURIComponent(liveHostToken))
-        xhr.onreadystatechange = function() {
-            if (xhr.readyState !== XMLHttpRequest.DONE)
-                return
-            if (xhr.status !== 200) {
-                if (xhr.status === 0 || xhr.status === 403) {
-                    liveHostPort = 0
-                    liveHostToken = ""
-                    liveStatusPollTimer.stop()
-                }
-                return
-            }
-            try {
-                const d = JSON.parse(xhr.responseText || "{}")
-                if (livePreviewProjectPath !== expectedProj || livePreviewSeq !== expectedSeq)
-                    return
-                if (d && d.ready && d.visible) {
-                    livePreviewReady = true
-                    liveStatusPollTimer.stop()
-                    if (d.snapReady && d.snapPath && FileStore.exists(d.snapPath)) {
-                        _updateWeItemStillPath(folderDirOf(expectedProj), d.snapPath)
-                        scheduleSubjectPrewarm(d.snapPath, true, livePreviewTitle, livePreviewTags)
-                    }
-                } else if (d && d.error && d.error !== "") {
-                    liveStatusPollTimer.stop()
-                }
-            } catch (e) {}
-        }
-        xhr.send()
-    }
-
-    function showLiveWePreview(owner: string, item: var, geom: var) {
-        if (!item || item.kind !== "we") {
-            hideLiveWePreview(owner, false)
-            return
-        }
-        const projPath = String(item.path || item.projectPath || "").trim()
-        if (projPath === "" || !FileStore.exists(projPath) || !weInstalled || !weRunning) {
-            hideLiveWePreview(owner, false)
-            return
-        }
-        if (!geom || geom.w < 32 || geom.h < 32) {
-            hideLiveWePreview(owner, false)
-            return
-        }
-        const normProj = normalizePath(projPath)
-        const snapPath = _liveSnapPathForProject(projPath)
-        const payload = {
-            projectPath: projPath,
-            x: Math.round(geom.x),
-            y: Math.round(geom.y),
-            w: Math.round(geom.w),
-            h: Math.round(geom.h),
-            radius: Math.max(0, Math.round(geom.radius || 0)),
-            anchorTitle: String(geom.anchorTitle || ""),
-            aboveAnchor: geom.aboveAnchor !== false,
-            alpha: (typeof geom.alpha === "number") ? Math.max(0, Math.min(255, Math.round(geom.alpha))) : 255,
-            snapPath: snapPath
-        }
-        if (Array.isArray(geom.poly) && geom.poly.length >= 3)
-            payload.poly = geom.poly
-        if (Array.isArray(geom.excludeCircle) && geom.excludeCircle.length === 3)
-            payload.excludeCircle = geom.excludeCircle
-
-        livePreviewOwner = owner
-        livePreviewTitle = String(item.title || "")
-        livePreviewTags = Array.isArray(item.tags) ? item.tags.join(",") : ""
-        if (livePreviewProjectPath !== normProj) {
-            livePreviewProjectPath = normProj
-            livePreviewReady = false
-            livePreviewSwitchingUntil = Date.now() + 900
-        }
-
-        if (liveHostPort <= 0 || liveHostToken === "") {
-            pendingLiveReq = { owner: owner, normProj: normProj, payload: payload }
-            ensureLiveHost(false)
-            return
-        }
-
-        pendingLiveReq = null
-        _postLiveHost("/show", payload, d => {
-            if (livePreviewOwner !== owner || livePreviewProjectPath !== normProj)
-                return
-            if (d && d.ok) {
-                livePreviewSeq = Number(d.seq || 0)
-                if (d.ready) {
-                    livePreviewReady = true
-                    liveStatusPollTimer.stop()
-                    if (d.snapReady && d.snapPath && FileStore.exists(d.snapPath)) {
-                        _updateWeItemStillPath(folderDirOf(projPath), d.snapPath)
-                        scheduleSubjectPrewarm(d.snapPath, true, livePreviewTitle, livePreviewTags)
-                    }
-                } else {
-                    livePreviewReady = false
-                    liveStatusPollTimer.restart()
-                }
-            }
-        }, () => {
-            if (livePreviewOwner === owner && livePreviewProjectPath === normProj) {
-                pendingLiveReq = { owner: owner, normProj: normProj, payload: payload }
-                ensureLiveHost(true)
-            }
-        })
-    }
-
-    function updateLiveWeRect(owner: string, geom: var) {
-        if (livePreviewOwner !== owner || livePreviewProjectPath === "" || liveHostPort <= 0 || liveHostToken === "")
-            return
-        if (!geom || geom.w < 32 || geom.h < 32)
-            return
-        const payload = {
-            x: Math.round(geom.x),
-            y: Math.round(geom.y),
-            w: Math.round(geom.w),
-            h: Math.round(geom.h),
-            radius: Math.max(0, Math.round(geom.radius || 0)),
-            anchorTitle: String(geom.anchorTitle || ""),
-            aboveAnchor: geom.aboveAnchor !== false
-        }
-        if (typeof geom.alpha === "number")
-            payload.alpha = Math.max(0, Math.min(255, Math.round(geom.alpha)))
-        if (Array.isArray(geom.poly) && geom.poly.length >= 3)
-            payload.poly = geom.poly
-        else
-            payload.poly = []
-        if (Array.isArray(geom.excludeCircle) && geom.excludeCircle.length === 3)
-            payload.excludeCircle = geom.excludeCircle
-        else
-            payload.excludeCircle = []
-
-        if (liveRectInFlight) {
-            queuedLiveRect = { owner: owner, payload: payload }
-            return
-        }
-        liveRectInFlight = true
-        _postLiveHost("/rect", payload, () => {
-            liveRectInFlight = false
-            const q = queuedLiveRect
-            queuedLiveRect = null
-            if (q && q.owner === livePreviewOwner && livePreviewProjectPath !== "")
-                updateLiveWeRect(q.owner, q.payload)
-        }, () => {
-            liveRectInFlight = false
-            queuedLiveRect = null
-        })
-    }
-
-    function hideLiveWePreview(owner: string, closeNow: bool) {
-        if (!closeNow && owner !== "" && livePreviewOwner !== "" && livePreviewOwner !== owner)
-            return
-        liveStatusPollTimer.stop()
-        pendingLiveReq = null
-        queuedLiveRect = null
-        livePreviewReady = false
-        livePreviewProjectPath = ""
-        livePreviewOwner = ""
-        if (liveHostPort > 0 && liveHostToken !== "")
-            _postLiveHost(closeNow ? "/close" : "/hide", {}, null, null)
-    }
-
-    function closeLiveWePreviewIfHidden() {
-        if (livePreviewProjectPath !== "" || liveHostPort <= 0 || liveHostToken === "")
-            return
-        _postLiveHost("/close-if-hidden", {}, null, null)
     }
 
     function captureLiveDesktopWe(outPath: string, onDone: var) {
@@ -3451,8 +3417,6 @@ Item {
         const projPath = item ? (item.path || item.projectPath || "") : ""
         if (!item || projPath === "")
             return
-        // Hide offscreen (no closeWallpaper IPC) so apply-we never races closeWallpaper inside wallpaper64.exe!
-        hideLiveWePreview("", false)
         whCacheCleanTimer.stop()
         desktopCaptureDelayTimer.stop()
         pendingCommitFn = null
@@ -3687,7 +3651,6 @@ Item {
                 transitionOverlay.notifyCommitDone(commitToken)
             return false
         }
-        hideLiveWePreview("", false)
         if (screen < 0)
             weWsAutoApplyId = ""
         const normFile = normalizePath(filePath)
@@ -3762,8 +3725,6 @@ Item {
         }
         if (commitToken > 0 && !startedWeClose)
             transitionOverlay.notifyCommitDone(commitToken)
-        if (ok && !startedWeClose)
-            closeLiveWePreviewIfHidden()
         return ok
     }
 
@@ -4007,8 +3968,7 @@ Item {
         if (!pendingWeHdExtract || weHdExtractProc.running)
             return
         if (weApplyProc.running || weCloseProc.running || transitionOverlay.active
-            || pendingLiveApplyJob !== null || pendingTransitionJob !== null
-            || livePreviewProjectPath !== "")
+            || pendingLiveApplyJob !== null || pendingTransitionJob !== null)
             return
         pendingWeHdExtract = false
         triggerWeHdBatchExtract()
@@ -4017,7 +3977,7 @@ Item {
     function triggerWeHdBatchExtract() {
         if (weHdExtractProc.running)
             return
-        if (weApplyProc.running || weCloseProc.running || transitionOverlay.active || livePreviewProjectPath !== "") {
+        if (weApplyProc.running || weCloseProc.running || transitionOverlay.active) {
             pendingWeHdExtract = true
             return
         }
@@ -4068,18 +4028,28 @@ Item {
         const norm = normalizePath(imgPath || "")
         if (norm === "")
             return ""
+        const ck = "f:" + norm
+        if (galleryThumbProbeCache.hasOwnProperty(ck))
+            return galleryThumbProbeCache[ck]
         const key = String(Qt.md5(norm)).slice(0, 16)
         const fast = dataStore.file("gallery_thumbs\\" + key + "_fast.jpg")
-        return FileStore.exists(fast) ? fast : ""
+        const res = FileStore.exists(fast) ? fast : ""
+        galleryThumbProbeCache[ck] = res
+        return res
     }
 
     function galleryHdThumbForPath(imgPath: string): string {
         const norm = normalizePath(imgPath || "")
         if (norm === "")
             return ""
+        const ck = "h:" + norm
+        if (galleryThumbProbeCache.hasOwnProperty(ck))
+            return galleryThumbProbeCache[ck]
         const key = String(Qt.md5(norm)).slice(0, 16)
         const hd = dataStore.file("gallery_thumbs\\" + key + "_hd.jpg")
-        return FileStore.exists(hd) ? hd : ""
+        const res = FileStore.exists(hd) ? hd : ""
+        galleryThumbProbeCache[ck] = res
+        return res
     }
 
     function triggerGalleryThumbWarm() {
@@ -4258,7 +4228,6 @@ Item {
             startLiveWeTransition(item, screen, tagsStr, prevFromLiveWe)
             return
         }
-        hideLiveWePreview("", false)
         execWeApplyProc(item, screen, 0)
     }
 
@@ -5522,6 +5491,7 @@ Item {
         triggerGalleryThumbWarm()
         syncCurrentPalette()
         Qt.callLater(createEdgeTrigger)
+        desktopPickerBootWarmTimer.restart()
     }
 
     function desktopWhFilterSig(): string {
@@ -5689,9 +5659,11 @@ Item {
     }
 
     function ensureDesktopFeeds() {
-        if (desktopWhHotItems.length === 0 || desktopWhHotSig !== desktopWhFilterSig())
+        const picked = Array.isArray(desktopSources) ? desktopSources : []
+        const srcs = picked.length > 0 ? picked : desktopSourceOptions
+        if (srcs.indexOf("wallhaven") >= 0 && (desktopWhHotItems.length === 0 || desktopWhHotSig !== desktopWhFilterSig()))
             fetchDesktopWhHot()
-        if (desktopWeTrendItems.length === 0 || desktopWeTrendSig !== desktopWeFilterSig())
+        if (srcs.indexOf("we_workshop") >= 0 && (desktopWeTrendItems.length === 0 || desktopWeTrendSig !== desktopWeFilterSig()))
             fetchDesktopWeTrend()
     }
 
@@ -5787,28 +5759,70 @@ Item {
             opened.openSettingsSection(settingsSection || "bar")
     }
 
+    Timer {
+        id: desktopOpenRefreshTimer
+        interval: 260
+        repeat: false
+        onTriggered: {
+            const nowMs = Date.now()
+            const picked = Array.isArray(wallpapers.desktopSources) ? wallpapers.desktopSources : []
+            const srcs = picked.length > 0 ? picked : wallpapers.desktopSourceOptions
+            const needLocal = srcs.indexOf("gallery") >= 0 || srcs.indexOf("favorites") >= 0
+            const needWe = srcs.indexOf("we") >= 0 || srcs.indexOf("favorites") >= 0 || srcs.indexOf("we_workshop") >= 0
+            if (needLocal && (library.images.length === 0 || nowMs - wallpapers.lastLocalMtimeMs > 15000)) {
+                library.refresh()
+                wallpapers.refreshLocalMtimes()
+            }
+            if (needWe && (wallpapers.weItems.length === 0 || nowMs - wallpapers.lastWeScanMs > 15000))
+                wallpapers.scanWallpaperEngine()
+            wallpapers.ensureDesktopFeeds()
+        }
+    }
+
+    Timer {
+        id: desktopPickerBootWarmTimer
+        interval: 2500
+        repeat: false
+        onTriggered: wallpapers.prewarmDesktopPicker()
+    }
+
+    function prewarmDesktopPicker() {
+        if (desktopPicker)
+            return
+        const screen = wallpapers.Screen
+        if (!screen || screen.width <= 0)
+            return
+        const dRect = computeDesktopScreenRect(screen)
+        desktopPicker = desktopPickerComp.createObject(null, {
+            wallpapers: wallpapers,
+            library: library,
+            screenName: screen.name,
+            screenArea: dRect,
+            autoPresent: false,
+            visible: false
+        }) as DesktopPickerWindow
+    }
+
     // Dedicated ZERO-BLUR transparent Desktop Quick Preview (right-edge hover & Ctrl+Alt+W)
     function openDesktopPicker() {
         if (galleryVisible && opened)
             opened.dismiss()
-        library.refresh()
-        scanWallpaperEngine()
-        refreshLocalMtimes()
-        ensureDesktopFeeds()
         const screen = wallpapers.Screen
         const dRect = computeDesktopScreenRect(screen)
         if (desktopPicker) {
             desktopPicker.screenName = screen.name
             desktopPicker.screenArea = dRect
             desktopPicker.present()
-            return
+        } else {
+            desktopPicker = desktopPickerComp.createObject(null, {
+                wallpapers: wallpapers,
+                library: library,
+                screenName: screen.name,
+                screenArea: dRect,
+                autoPresent: true
+            }) as DesktopPickerWindow
         }
-        desktopPicker = desktopPickerComp.createObject(null, {
-            wallpapers: wallpapers,
-            library: library,
-            screenName: screen.name,
-            screenArea: dRect
-        }) as DesktopPickerWindow
+        desktopOpenRefreshTimer.restart()
     }
 
     // Full boxed Wallpapers Manager window (Ctrl+Alt+M or Control Center -> Wallpapers)
@@ -5974,7 +5988,6 @@ Item {
                 transitionOverlay.notifyCommitDone(tok)
             if (ok)
                 wallpapers.finalizeStaticApply(p, tmp, dis, autoOff, !ranLib)
-            wallpapers.closeLiveWePreviewIfHidden()
         }
 
         function drainQueuedStaticSet() {
@@ -6063,7 +6076,6 @@ Item {
                 wallpapers.pendingWeHdExtract = false
                 wallpapers.triggerWeHdBatchExtract()
             }
-            wallpapers.closeLiveWePreviewIfHidden()
             wallpapers.drainSubjectPrewarmQueue()
         }
     }
@@ -6075,7 +6087,6 @@ Item {
         timeout: 6000
         onFailed: {
             wallpapers.liveHostStarting = false
-            wallpapers.pendingLiveReq = null
         }
         onFinished: {
             wallpapers.liveHostStarting = false
@@ -6083,40 +6094,8 @@ Item {
             if (d && d.ok && d.port > 0 && d.token) {
                 wallpapers.liveHostPort = Number(d.port)
                 wallpapers.liveHostToken = String(d.token)
-                const req = wallpapers.pendingLiveReq
-                wallpapers.pendingLiveReq = null
-                if (req && req.owner === wallpapers.livePreviewOwner && req.normProj === wallpapers.livePreviewProjectPath) {
-                    wallpapers._postLiveHost("/show", req.payload, r => {
-                        if (wallpapers.livePreviewOwner !== req.owner || wallpapers.livePreviewProjectPath !== req.normProj)
-                            return
-                        if (r && r.ok) {
-                            wallpapers.livePreviewSeq = Number(r.seq || 0)
-                            if (r.ready) {
-                                wallpapers.livePreviewReady = true
-                                liveStatusPollTimer.stop()
-                                if (r.snapReady && r.snapPath && FileStore.exists(r.snapPath)) {
-                                    wallpapers._updateWeItemStillPath(wallpapers.folderDirOf(req.payload.projectPath || ""), r.snapPath)
-                                    wallpapers.scheduleSubjectPrewarm(r.snapPath, true, wallpapers.livePreviewTitle, wallpapers.livePreviewTags)
-                                }
-                            } else {
-                                wallpapers.livePreviewReady = false
-                                liveStatusPollTimer.restart()
-                            }
-                        }
-                    }, null)
-                }
-            } else {
-                wallpapers.pendingLiveReq = null
             }
         }
-    }
-
-    Timer {
-        id: liveStatusPollTimer
-
-        interval: 45
-        repeat: true
-        onTriggered: wallpapers._pollLiveHostStatus()
     }
 
     Process {
@@ -6450,8 +6429,24 @@ Item {
         onFinished: {
             const d = localMtimeProc.data
             if (d && d.ok && d.mtimes && typeof d.mtimes === "object") {
-                wallpapers.localMtimeMap = d.mtimes
-                wallpapers.localMtimeRev++
+                const prev = wallpapers.localMtimeMap || {}
+                const next = d.mtimes
+                const pk = Object.keys(prev)
+                const nk = Object.keys(next)
+                let changed = pk.length !== nk.length
+                if (!changed) {
+                    for (let i = 0; i < nk.length; i++) {
+                        const k = nk[i]
+                        if (prev[k] !== next[k]) {
+                            changed = true
+                            break
+                        }
+                    }
+                }
+                if (changed) {
+                    wallpapers.localMtimeMap = next
+                    wallpapers.localMtimeRev++
+                }
             }
         }
     }
@@ -6669,8 +6664,10 @@ Item {
         timeout: 60000
         onFinished: {
             const d = galleryThumbProc.data
-            if (d && d.ok && d.count > 0)
+            if (d && d.ok && d.count > 0) {
+                wallpapers.galleryThumbProbeCache = ({})
                 wallpapers.galleryThumbCacheRev++
+            }
         }
     }
 
@@ -6813,8 +6810,6 @@ Item {
             } else {
                 wallpapers.weClosePreviewAfterApply = false
             }
-            if (!wallpapers.pendingWeApply && !wallpapers.pendingWeClose)
-                wallpapers.closeLiveWePreviewIfHidden()
             if (wallpapers.rescanAfterWeApply) {
                 wallpapers.rescanAfterWeApply = false
                 weRescanDelayTimer.restart()
@@ -6953,7 +6948,6 @@ Item {
                 if (wallpapers.intentKind === "static" && wallpapers.weGlobalSettings.autostart !== false)
                     wallpapers.setWeAutostart(false)
             }
-            wallpapers.closeLiveWePreviewIfHidden()
             if (stillUp && wallpapers.intentKind === "static" && wallpapers.weBootScanRetries < wallpapers.bootMaxRetries()) {
                 wallpapers.weBootScanRetries++
                 weBootRescanTimer.restart()
@@ -7696,18 +7690,57 @@ Item {
             && (wallpapers.Window.window?.visible ?? true)
 
         function beginHoverCharge() {
-            if (!pendingHover || fsBlocked)
+            if (!pendingHover || fsBlocked || !edgeHover.hovered)
                 return
             hoverOpenTimer.restart()
             chargeAnim.restart()
+            if (!wallpapers.desktopPicker)
+                Qt.callLater(wallpapers.prewarmDesktopPicker)
             if (wallpapers.isFancyTransition(wallpapers.activeTransition))
                 wallpapers.ensureSubjectWorker(false)
+        }
+
+        function runFsCheck(confirm: bool) {
+            const bridgePath = (wallpapers.weSteamBridgePath !== "" && FileStore.exists(wallpapers.weSteamBridgePath))
+                ? wallpapers.weSteamBridgePath
+                : wallpapers.dataStore.file("we-steam-bridge.exe")
+            if (bridgePath === "" || !FileStore.exists(bridgePath)) {
+                if (confirm) {
+                    if (pendingHover && edgeHover.hovered && !fsBlocked) {
+                        pendingHover = false
+                        hoverProgress = 0
+                        wallpapers.openGallery()
+                    }
+                } else {
+                    beginHoverCharge()
+                }
+                return
+            }
+            const s = triggerWin.targetScreen
+            const dpr = Math.max(1.0, (s && s.devicePixelRatio) ? s.devicePixelRatio : 1.0)
+            const rx = Math.round(((s && s.virtualX) ? s.virtualX : 0) * dpr)
+            const ry = Math.round(((s && s.virtualY) ? s.virtualY : 0) * dpr)
+            const rw = Math.round(((s && s.width) ? s.width : 0) * dpr)
+            const rh = Math.round(((s && s.height) ? s.height : 0) * dpr)
+            if (edgeFsProc.running) {
+                edgeFsProc.recheckQueued = true
+                edgeFsProc.queuedConfirm = confirm
+                return
+            }
+            edgeFsProc.confirmOpen = confirm
+            edgeFsProc.recheckQueued = false
+            edgeFsProc.queuedConfirm = false
+            edgeFsProc.command = [bridgePath, "is-fullscreen", "--x", `${rx}`, "--y", `${ry}`, "--w", `${rw}`, "--h", `${rh}`]
+            edgeFsProc.run()
         }
 
         onVisibleChanged: {
             if (!visible) {
                 pendingHover = false
                 fsBlocked = false
+                edgeFsProc.confirmOpen = false
+                edgeFsProc.recheckQueued = false
+                edgeFsProc.queuedConfirm = false
                 hoverOpenTimer.stop()
                 chargeAnim.stop()
                 hoverProgress = 0
@@ -7717,21 +7750,56 @@ Item {
         Process {
             id: edgeFsProc
 
+            property bool confirmOpen: false
+            property bool recheckQueued: false
+            property bool queuedConfirm: false
+
             format: "json"
             timeout: 2500
             onFailed: {
-                if (triggerWin.pendingHover)
+                const wasConfirm = confirmOpen
+                const needRecheck = recheckQueued
+                const nextConfirm = queuedConfirm
+                confirmOpen = false
+                recheckQueued = false
+                queuedConfirm = false
+                if (!triggerWin.pendingHover || !edgeHover.hovered)
+                    return
+                if (needRecheck) {
+                    triggerWin.runFsCheck(nextConfirm)
+                    return
+                }
+                if (wasConfirm) {
+                    triggerWin.pendingHover = false
+                    triggerWin.hoverProgress = 0
+                    wallpapers.openGallery()
+                } else {
                     triggerWin.beginHoverCharge()
+                }
             }
             onFinished: {
-                if (!triggerWin.pendingHover)
+                const wasConfirm = confirmOpen
+                const needRecheck = recheckQueued
+                const nextConfirm = queuedConfirm
+                confirmOpen = false
+                recheckQueued = false
+                queuedConfirm = false
+                if (!triggerWin.pendingHover || !edgeHover.hovered)
                     return
+                if (needRecheck) {
+                    triggerWin.runFsCheck(nextConfirm)
+                    return
+                }
                 const d = edgeFsProc.data
-                if (d && d.ok && d.fullscreen) {
+                if (d && d.ok && (d.blocked || d.fullscreen || d.maximized)) {
                     triggerWin.fsBlocked = true
                     hoverOpenTimer.stop()
                     chargeAnim.stop()
                     triggerWin.hoverProgress = 0
+                } else if (wasConfirm) {
+                    triggerWin.pendingHover = false
+                    triggerWin.hoverProgress = 0
+                    wallpapers.openGallery()
                 } else {
                     triggerWin.beginHoverCharge()
                 }
@@ -7743,10 +7811,10 @@ Item {
 
             interval: Math.max(200, wallpapers.hoverDelayMs)
             onTriggered: {
-                if (triggerWin.fsBlocked)
+                if (triggerWin.fsBlocked || !triggerWin.pendingHover || !edgeHover.hovered)
                     return
-                triggerWin.hoverProgress = 0
-                wallpapers.openGallery()
+                // Final check right before opening so Alt+Tab or a borderless app appearing mid-hover still suppresses it
+                triggerWin.runFsCheck(true)
             }
         }
 
@@ -7779,23 +7847,14 @@ Item {
                         triggerWin.indicatorY = Math.max(44, Math.min(triggerWin.height - 44, point.position.y))
                         triggerWin.pendingHover = true
                         triggerWin.fsBlocked = false
-                        // Suppress right-edge hover whenever a fullscreen or borderless app covers this monitor
-                        if (wallpapers.weSteamBridgePath !== "" && FileStore.exists(wallpapers.weSteamBridgePath)) {
-                            const s = triggerWin.targetScreen
-                            const dpr = Math.max(1.0, (s && s.devicePixelRatio) ? s.devicePixelRatio : 1.0)
-                            const rx = Math.round(((s && s.virtualX) ? s.virtualX : 0) * dpr)
-                            const ry = Math.round(((s && s.virtualY) ? s.virtualY : 0) * dpr)
-                            const rw = Math.round(((s && s.width) ? s.width : 0) * dpr)
-                            const rh = Math.round(((s && s.height) ? s.height : 0) * dpr)
-                            edgeFsProc.command = [wallpapers.weSteamBridgePath, "is-fullscreen", "--x", `${rx}`, "--y", `${ry}`, "--w", `${rw}`, "--h", `${rh}`]
-                            if (!edgeFsProc.running)
-                                edgeFsProc.run()
-                        } else {
-                            triggerWin.beginHoverCharge()
-                        }
+                        // Suppress right-edge hover whenever Alt+Tab or a fullscreen/borderless/maximized app covers this monitor
+                        triggerWin.runFsCheck(false)
                     } else {
                         triggerWin.pendingHover = false
                         triggerWin.fsBlocked = false
+                        edgeFsProc.confirmOpen = false
+                        edgeFsProc.recheckQueued = false
+                        edgeFsProc.queuedConfirm = false
                         hoverOpenTimer.stop()
                         chargeAnim.stop()
                         triggerWin.hoverProgress = 0
@@ -9015,7 +9074,6 @@ Item {
 
         onSelectedItemChanged: {
             weColorPickerKey = ""
-            galleryLiveSyncTimer.restart()
             if (selectedItem && selectedItem.kind === "wallhaven") {
                 if (!wallpapers.whDetailCache[selectedItem.whId])
                     whDetailTimer.restart()
@@ -9374,7 +9432,6 @@ Item {
         }
 
         onActiveTabChanged: {
-            galleryLiveSyncTimer.restart()
             if (navRestoring)
                 return
             saveTabState(lastTabKey)
@@ -10128,62 +10185,9 @@ Item {
             applyNavSnapshot(navHistory[navIndex])
         }
 
-        function syncGalleryLivePreview() {
-            const canShow = visible && !closing && reveal >= 0.92
-                && !isMediaTab && activeTab !== "styles"
-                && menu === null && openDropdown === "" && !weSettingsOpen && !pickingFolder
-                && selectedItem !== null && selectedItem.kind === "we"
-                && String(selectedItem.path || "") !== ""
-                && wallpapers.weInstalled && wallpapers.weRunning
-            if (!canShow) {
-                wallpapers.hideLiveWePreview("gallery", false)
-                wallpapers.hideLiveWePreview("gallery_fs", false)
-                return
-            }
-            const dpr = Math.max(1.0, Screen.devicePixelRatio || 1.0)
-            if (fullScreenPreview) {
-                const pt = fullScreenStage.mapToGlobal(24, 24)
-                const cw = Math.max(64, fullScreenStage.width - 48)
-                const ch = Math.max(64, fullScreenStage.height - 76)
-                const fitW = Math.min(cw, Math.round(ch * 16 / 9))
-                const fitH = Math.min(ch, Math.round(fitW * 9 / 16))
-                const ox = Math.round((cw - fitW) * 0.5)
-                const oy = Math.round((ch - fitH) * 0.5)
-                wallpapers.showLiveWePreview("gallery_fs", selectedItem, {
-                    x: Math.round((pt.x + ox) * dpr),
-                    y: Math.round((pt.y + oy) * dpr),
-                    w: Math.round(fitW * dpr),
-                    h: Math.round(fitH * dpr),
-                    radius: Math.round(10 * dpr),
-                    anchorTitle: "MatterWallpapersManager",
-                    aboveAnchor: true
-                })
-            } else {
-                const pt = heroMediaWrap.mapToGlobal(0, 0)
-                const cw = Math.max(64, heroMediaWrap.width)
-                const ch = Math.max(64, heroMediaWrap.height)
-                const fitW = Math.min(cw, Math.round(ch * 16 / 9))
-                const fitH = Math.min(ch, Math.round(fitW * 9 / 16))
-                const ox = Math.round((cw - fitW) * 0.5)
-                const oy = Math.round((ch - fitH) * 0.5)
-                wallpapers.showLiveWePreview("gallery", selectedItem, {
-                    x: Math.round((pt.x + ox) * dpr),
-                    y: Math.round((pt.y + oy) * dpr),
-                    w: Math.round(fitW * dpr),
-                    h: Math.round(fitH * dpr),
-                    radius: Math.round(8 * dpr),
-                    anchorTitle: "MatterWallpapersManager",
-                    aboveAnchor: true
-                })
-            }
-        }
-
         function dismiss() {
             if (closing || !visible)
                 return
-            galleryLiveSyncTimer.stop()
-            wallpapers.hideLiveWePreview("gallery", false)
-            wallpapers.hideLiveWePreview("gallery_fs", false)
             if (navCommitTimer.running)
                 commitNavSnapshot()
             saveTabState(lastTabKey)
@@ -10209,9 +10213,6 @@ Item {
         function dismissImmediate() {
             if (!visible)
                 return
-            galleryLiveSyncTimer.stop()
-            wallpapers.hideLiveWePreview("gallery", false)
-            wallpapers.hideLiveWePreview("gallery_fs", false)
             if (navCommitTimer.running)
                 commitNavSnapshot()
             saveTabState(lastTabKey)
@@ -10269,29 +10270,6 @@ Item {
             interval: 16
             repeat: false
             onTriggered: window.commitNavSnapshot()
-        }
-
-        Timer {
-            id: galleryLiveSyncTimer
-
-            interval: 240
-            repeat: false
-            onTriggered: window.syncGalleryLivePreview()
-        }
-
-        Timer {
-            id: galleryFocusRecoverTimer
-
-            interval: 130
-            repeat: false
-            onTriggered: {
-                if (window.visible && !window.closing && !window.active && !window.menu && !window.pickingFolder) {
-                    if (Date.now() < wallpapers.livePreviewSwitchingUntil + 220)
-                        window.requestActivate()
-                    else
-                        window.dismiss()
-                }
-            }
         }
 
         Timer {
@@ -10511,39 +10489,14 @@ Item {
                 applyPendingScrollRestore()
         }
 
-        onRevealChanged: if (reveal >= 0.92 && visible && !closing) galleryLiveSyncTimer.restart()
-        onFullScreenPreviewChanged: galleryLiveSyncTimer.restart()
-        onOpenDropdownChanged: galleryLiveSyncTimer.restart()
-        onWeSettingsOpenChanged: galleryLiveSyncTimer.restart()
-        onMenuChanged: galleryLiveSyncTimer.restart()
-        onPickingFolderChanged: galleryLiveSyncTimer.restart()
-        onXChanged: if (visible && !closing) galleryLiveSyncTimer.restart()
-        onYChanged: if (visible && !closing) galleryLiveSyncTimer.restart()
-        onWidthChanged: if (visible && !closing) galleryLiveSyncTimer.restart()
-        onHeightChanged: if (visible && !closing) galleryLiveSyncTimer.restart()
-
         onActiveChanged: {
-            if (visible && !closing && active && reveal >= 0.92) {
-                galleryLiveSyncTimer.restart()
-                return
-            }
-            if (visible && !closing && !active && !menu && !pickingFolder && Date.now() - openedAt > 420) {
-                if (Date.now() < wallpapers.livePreviewSwitchingUntil)
-                    galleryFocusRecoverTimer.restart()
-                else
-                    dismiss()
-            }
+            if (visible && !closing && !active && !menu && !pickingFolder && Date.now() - openedAt > 420)
+                dismiss()
         }
 
         onVisibleChanged: {
-            if (visible) {
-                galleryLiveSyncTimer.restart()
+            if (visible)
                 return
-            }
-            galleryLiveSyncTimer.stop()
-            galleryFocusRecoverTimer.stop()
-            wallpapers.hideLiveWePreview("gallery", false)
-            wallpapers.hideLiveWePreview("gallery_fs", false)
             closing = false
             mediaLightbox.stopVideo()
             menu?.close()
@@ -10551,10 +10504,6 @@ Item {
         }
 
         Component.onDestruction: {
-            galleryLiveSyncTimer.stop()
-            galleryFocusRecoverTimer.stop()
-            wallpapers.hideLiveWePreview("gallery", false)
-            wallpapers.hideLiveWePreview("gallery_fs", false)
             saveTabState(lastTabKey)
             scrollRestoreTimer.stop()
             navCommitTimer.stop()
@@ -10642,8 +10591,12 @@ Item {
                 if (window.visible && !window.closing) {
                     if (mediaLightbox.open && mediaLightbox.isPlayableMedia)
                         mediaLightbox.syncVideoPlayback()
-                    if (window.windowSurfaceMode === "manager" && wallpapers.isFancyTransition(wallpapers.activeTransition))
-                        wallpapers.ensureSubjectWorker(false)
+                    if (window.windowSurfaceMode === "manager") {
+                        if (wallpapers.weInstalled && wallpapers.weRunning)
+                            wallpapers.ensureLiveHost(false)
+                        if (wallpapers.isFancyTransition(wallpapers.activeTransition))
+                            wallpapers.ensureSubjectWorker(false)
+                    }
                 }
             }
         }
@@ -11406,8 +11359,6 @@ Item {
                                                 && !window.isMediaTab
                                             anchors.fill: parent
                                             anchors.margins: 3
-                                            onWidthChanged: if (heroActive) galleryLiveSyncTimer.restart()
-                                            onHeightChanged: if (heroActive) galleryLiveSyncTimer.restart()
 
                                             // Remote (Wallhaven & Steam Workshop) instant thumbnail base (hides once full-res loads)
                                             Image {
@@ -11440,14 +11391,14 @@ Item {
                                                 smooth: true
                                                 asynchronous: true
                                                 cache: true
-                                                opacity: status === Image.Ready ? 1 : 0
+                                                opacity: (status === Image.Ready && !heroAnimLoader.animShowing) ? 1 : 0
 
                                                 Behavior on opacity {
                                                     NumberAnimation { duration: 180; easing.type: Easing.OutCubic }
                                                 }
                                             }
 
-                                            // Local Static & Wallpaper Engine crisp HD static base (stays underneath native LiveHost while loading!)
+                                            // Local Static & Wallpaper Engine crisp HD static base
                                             Image {
                                                 id: heroLocalImg
 
@@ -11456,6 +11407,7 @@ Item {
                                                     && window.selectedItem !== null
                                                     && window.selectedItem.kind !== "wallhaven"
                                                     && window.selectedItem.kind !== "we_workshop"
+                                                opacity: (heroAnimLoader.animShowing && heroAnimLoader.item && heroAnimLoader.item.opacity >= 0.99) ? 0 : 1
                                                 source: {
                                                     if (!visible) return ""
                                                     const base = wallpapers.pathToFileUrl(window.selectedItem.hdPreviewPath || window.selectedItem.previewPath || window.selectedItem.path)
@@ -11468,31 +11420,29 @@ Item {
                                                 asynchronous: true
                                             }
 
-                                            // Animated preview loader for installed WE (_anim.webp, unloads once LiveHost takes over) and default Steam Workshop GIFs
+                                            // Animated preview loader for installed WE (_anim.webp) and default Steam Workshop GIFs
                                             Loader {
                                                 id: heroAnimLoader
                                                 anchors.fill: parent
-                                                readonly property bool nativeLiveReady: wallpapers.livePreviewOwner === "gallery"
-                                                    && wallpapers.livePreviewReady
-                                                    && window.selectedItem !== null
-                                                    && window.selectedItem.kind === "we"
-                                                    && wallpapers.normalizePath(window.selectedItem.path || "") === wallpapers.livePreviewProjectPath
                                                 readonly property bool allowAnim: heroMediaWrap.heroActive
                                                     && window.selectedItem !== null
                                                     && (window.selectedItem.kind === "we" || window.selectedItem.kind === "we_workshop")
                                                     && window.reveal >= 0.92
-                                                    && !nativeLiveReady
                                                 readonly property string animUrl: allowAnim ? wallpapers.weAnimUrlOf(window.selectedItem) : ""
+                                                readonly property bool animShowing: item !== null && item.status === AnimatedImage.Ready && (item.frameCount > 1 || item.hasAnimated)
                                                 active: allowAnim && animUrl !== ""
                                                 sourceComponent: AnimatedImage {
+                                                    property bool hasAnimated: false
                                                     anchors.fill: parent
                                                     source: heroAnimLoader.animUrl
                                                     fillMode: Image.PreserveAspectFit
-                                                    playing: heroAnimLoader.allowAnim && frameCount > 1
+                                                    playing: heroAnimLoader.allowAnim
                                                     smooth: true
                                                     asynchronous: true
-                                                    cache: window.selectedItem !== null && window.selectedItem.kind === "we_workshop"
-                                                    opacity: (status === AnimatedImage.Ready && frameCount > 1) ? 1 : 0
+                                                    cache: true
+                                                    onSourceChanged: hasAnimated = false
+                                                    onCurrentFrameChanged: if (currentFrame > 0) hasAnimated = true
+                                                    opacity: (status === AnimatedImage.Ready && (frameCount > 1 || hasAnimated)) ? 1 : 0
                                                     Behavior on opacity { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
                                                 }
                                             }
@@ -16484,7 +16434,8 @@ Item {
                                                     cornerRadius: wallpapers.settings.cornerRadius
                                                 }
 
-                                                // Animated preview ONLY on the selected WE / Workshop card (pauses while scrolling or rapidly changing selection)
+                                                // Animated preview: selected card only for Installed WE (heavy 720p WebP),
+                                                // all visible cards for Steam Workshop (tiny default Steam GIFs; static JPEGs allocate 0 FBOs).
                                                 Loader {
                                                     id: cardAnimGifLoader
                                                     anchors.fill: parent
@@ -16492,10 +16443,12 @@ Item {
                                                         && !window.closing
                                                         && !window.fullScreenPreview
                                                         && window.reveal >= 0.92
-                                                        && (cardCell.isWe || cardCell.isWeWs)
-                                                        && cardCell.selected
-                                                        && !thumbGrid.selAnimPaused
-                                                    readonly property string animUrl: allowPreview ? wallpapers.weAnimUrlOf(cardCell.itemData) : ""
+                                                        && (cardCell.isWeWs || (cardCell.isWe && cardCell.selected && !thumbGrid.selAnimPaused))
+                                                    readonly property string animUrl: !allowPreview
+                                                        ? ""
+                                                        : (cardCell.isWeWs
+                                                            ? String(cardCell.itemData.thumbUrl || cardCell.itemData.fullUrl || "")
+                                                            : wallpapers.weAnimUrlOf(cardCell.itemData))
                                                     active: allowPreview && animUrl !== ""
                                                     sourceComponent: Item {
                                                         id: gifCardRoot
@@ -16524,16 +16477,20 @@ Item {
                                                             && !thumbGrid.scrollPaused
                                                             && latchedUrl !== ""
                                                             && latchedUrl === cardAnimGifLoader.animUrl
+                                                        readonly property bool animReady: animActive
+                                                            && gifCardImg.status === AnimatedImage.Ready
+                                                            && (gifCardImg.frameCount > 1 || gifCardImg.hasAnimated)
 
                                                         Item {
                                                             id: gifCardWrap
                                                             anchors.fill: parent
                                                             visible: false
-                                                            layer.enabled: gifCardRoot.animActive
+                                                            layer.enabled: gifCardRoot.animReady
                                                             layer.smooth: true
                                                             layer.textureSize: Qt.size(gifCardRoot.texW, gifCardRoot.texH)
                                                             AnimatedImage {
                                                                 id: gifCardImg
+                                                                property bool hasAnimated: false
                                                                 anchors.fill: parent
                                                                 source: gifCardRoot.latchedUrl
                                                                 fillMode: Image.PreserveAspectCrop
@@ -16541,13 +16498,15 @@ Item {
                                                                 smooth: true
                                                                 asynchronous: true
                                                                 cache: true
+                                                                onSourceChanged: hasAnimated = false
+                                                                onCurrentFrameChanged: if (currentFrame > 0) hasAnimated = true
                                                             }
                                                         }
                                                         Item {
                                                             id: gifCardMask
                                                             anchors.fill: parent
                                                             visible: false
-                                                            layer.enabled: gifCardRoot.animActive
+                                                            layer.enabled: gifCardRoot.animReady
                                                             layer.smooth: true
                                                             layer.textureSize: Qt.size(gifCardRoot.texW, gifCardRoot.texH)
                                                             Shape {
@@ -16571,8 +16530,8 @@ Item {
                                                             maskSource: gifCardMask.layer.enabled ? gifCardMask : null
                                                             maskThresholdMin: 0.5
                                                             maskSpreadAtMin: 1.0
-                                                            opacity: (gifCardRoot.animActive && gifCardImg.status === AnimatedImage.Ready && gifCardImg.frameCount > 1) ? 1 : 0
-                                                            visible: gifCardRoot.animActive && gifCardWrap.layer.enabled && gifCardMask.layer.enabled && opacity > 0.004
+                                                            opacity: gifCardRoot.animReady ? 1 : 0
+                                                            visible: gifCardRoot.animReady && gifCardWrap.layer.enabled && gifCardMask.layer.enabled && opacity > 0.004
                                                             Behavior on opacity { enabled: gifCardRoot.animActive; NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
                                                         }
                                                     }
@@ -17775,6 +17734,88 @@ Item {
                                                 }
                                             }
                                         }
+
+                                        // Control Center & Shortcuts Card
+                                        Rectangle {
+                                            Layout.fillWidth: true
+                                            implicitHeight: ccCardCol.implicitHeight + 28
+                                            radius: 12
+                                            color: wallpapers.settings.cardColor
+                                            border.width: 1
+                                            border.color: wallpapers.settings.cardBorderColor
+
+                                            ColumnLayout {
+                                                id: ccCardCol
+                                                anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 14
+                                                spacing: 10
+
+                                                ColumnLayout {
+                                                    Layout.fillWidth: true; spacing: 2
+                                                    Text { text: qsTr("Control Center & Shortcuts"); color: wallpapers.settings.textColor; font: wallpapers.settings.popupTitleFont }
+                                                    Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; text: qsTr("Global shortcut to turn off the display (Sleep Screen) without putting the PC to sleep."); color: wallpapers.settings.secondaryTextColor; font: wallpapers.settings.popupMicroFont }
+                                                }
+
+                                                Flow {
+                                                    Layout.fillWidth: true; spacing: 6
+                                                    Repeater {
+                                                        model: [
+                                                            { keys: "ctrl+alt+d", label: "Ctrl+Alt+D" },
+                                                            { keys: "ctrl+alt+l", label: "Ctrl+Alt+L" },
+                                                            { keys: "ctrl+alt+p", label: "Ctrl+Alt+P" },
+                                                            { keys: "ctrl+alt+o", label: "Ctrl+Alt+O" },
+                                                            { keys: "", label: qsTr("Off") }
+                                                        ]
+                                                        delegate: Rectangle {
+                                                            id: ssOpt; required property var modelData
+                                                            readonly property bool on: (wallpapers.theme.sleepScreenHotkey || "") === modelData.keys
+                                                            height: 28; width: ssTxt.implicitWidth + 18; radius: 7
+                                                            color: on ? wallpapers.settings.accentColor : ssH.containsMouse ? wallpapers.settings.hoverColor : wallpapers.settings.cardColor
+                                                            border.width: on ? 0 : 1; border.color: wallpapers.settings.cardBorderColor
+                                                            Text { id: ssTxt; anchors.centerIn: parent; text: ssOpt.modelData.label; color: ssOpt.on ? wallpapers.settings.textOnAccentColor : wallpapers.settings.textColor; font: wallpapers.settings.popupMicroFont }
+                                                            MouseArea {
+                                                                id: ssH; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                                                onClicked: {
+                                                                    wallpapers.theme.setUniversal("sleepScreenHotkey", ssOpt.modelData.keys)
+                                                                    sleepKeyInput.text = ssOpt.modelData.keys
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
+                                                RowLayout {
+                                                    Layout.fillWidth: true; spacing: 8
+                                                    Text { Layout.preferredWidth: 110; text: qsTr("Custom hotkey"); color: wallpapers.settings.secondaryTextColor; font: wallpapers.settings.popupSmallFont }
+                                                    TextField {
+                                                        id: sleepKeyInput
+                                                        Layout.fillWidth: true
+                                                        implicitHeight: 30
+                                                        text: wallpapers.theme.sleepScreenHotkey || ""
+                                                        placeholderText: "e.g. ctrl+alt+d (empty to disable)"
+                                                        color: wallpapers.settings.textColor
+                                                        placeholderTextColor: wallpapers.settings.tertiaryTextColor
+                                                        font: wallpapers.settings.popupSmallFont
+                                                        background: Rectangle {
+                                                            radius: 7
+                                                            color: wallpapers.dark ? Qt.alpha("#000000", 0.24) : Qt.alpha("#000000", 0.05)
+                                                            border.width: 1
+                                                            border.color: sleepKeyInput.activeFocus ? wallpapers.settings.accentColor : wallpapers.settings.cardBorderColor
+                                                        }
+                                                        onAccepted: wallpapers.theme.setUniversal("sleepScreenHotkey", text.trim().toLowerCase())
+                                                    }
+                                                    ActionPill {
+                                                        implicitHeight: 30
+                                                        label: qsTr("Apply")
+                                                        onTapped: {
+                                                            const next = sleepKeyInput.text.trim().toLowerCase()
+                                                            sleepKeyInput.text = next
+                                                            wallpapers.theme.setUniversal("sleepScreenHotkey", next)
+                                                            wallpapers.showToast(next !== "" ? qsTr("Sleep Screen hotkey: %1").arg(next.toUpperCase()) : qsTr("Sleep Screen hotkey disabled"))
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
 
                                     // ═══════════════════════════════════════════════════
@@ -18273,8 +18314,15 @@ Item {
                                                     Layout.fillWidth: true
                                                     ColumnLayout {
                                                         Layout.fillWidth: true; spacing: 1
-                                                        Text { text: qsTr("Active Transition: %1").arg(wallpapers.transitionLabel(wallpapers.activeTransition)); color: wallpapers.settings.textColor; font: wallpapers.settings.popupTitleFont }
-                                                        Text { text: qsTr("Smart Auto analyzes each wallpaper (subject, colors, mood & lines) to pick the best-matching transition automatically."); color: wallpapers.settings.secondaryTextColor; font: wallpapers.settings.popupMicroFont; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                                                        Text {
+                                                            text: {
+                                                                void wallpapers.randomTransitionGroups
+                                                                return qsTr("Active Transition: %1").arg(wallpapers.transitionLabel(wallpapers.activeTransition))
+                                                            }
+                                                            color: wallpapers.settings.textColor
+                                                            font: wallpapers.settings.popupTitleFont
+                                                        }
+                                                        Text { text: qsTr("Smart Auto picks the best-matching transition per wallpaper. Random cycles all styles, or click any category header below to randomize only within selected style(s)."); color: wallpapers.settings.secondaryTextColor; font: wallpapers.settings.popupMicroFont; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                                                     }
                                                     ActionPill {
                                                         label: qsTr("Smart Auto")
@@ -18289,15 +18337,12 @@ Item {
                                                         }
                                                     }
                                                     ActionPill {
-                                                        label: qsTr("Random")
+                                                        readonly property bool allRandomOn: wallpapers.activeTransition === "random"
+                                                            && (!Array.isArray(wallpapers.randomTransitionGroups) || wallpapers.randomTransitionGroups.length === 0)
+                                                        label: qsTr("Random (All)")
+                                                        primary: allRandomOn
                                                         active: wallpapers.activeTransition === "random"
-                                                        onTapped: {
-                                                            wallpapers.activeTransition = "random"
-                                                            if (wallpapers.activeTransitionDuration < 500)
-                                                                wallpapers.activeTransitionDuration = 900
-                                                            wallpapers.saveFolders()
-                                                            wallpapers.showToast(qsTr("Transition: Random"))
-                                                        }
+                                                        onTapped: wallpapers.selectAllRandomTransitions()
                                                     }
                                                 }
 
@@ -18325,23 +18370,123 @@ Item {
                                             delegate: Rectangle {
                                                 id: trGroupCard
                                                 required property var modelData
+                                                readonly property bool isRandomGroup: !!modelData.randomizable
+                                                readonly property bool groupSelected: {
+                                                    void wallpapers.randomTransitionGroups
+                                                    return isRandomGroup && wallpapers.isRandomGroupSelected(modelData.id)
+                                                }
 
                                                 Layout.fillWidth: true
                                                 implicitHeight: trGrpCol.implicitHeight + 24
                                                 radius: 12
                                                 color: wallpapers.settings.cardColor
                                                 border.width: 1
-                                                border.color: wallpapers.settings.cardBorderColor
+                                                border.color: groupSelected
+                                                    ? Qt.alpha(wallpapers.settings.accentColor, 0.55)
+                                                    : wallpapers.settings.cardBorderColor
+
+                                                Behavior on border.color {
+                                                    ColorAnimation { duration: 130; easing.type: Easing.OutCubic }
+                                                }
 
                                                 ColumnLayout {
                                                     id: trGrpCol
                                                     anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 12
                                                     spacing: 8
 
-                                                    Text {
-                                                        text: trGroupCard.modelData.title
-                                                        color: wallpapers.settings.secondaryTextColor
-                                                        font: wallpapers.settings.popupSmallFont
+                                                    Rectangle {
+                                                        Layout.fillWidth: true
+                                                        implicitHeight: 28
+                                                        radius: 8
+                                                        color: trGroupCard.isRandomGroup && trGrpHdrHover.containsMouse
+                                                            ? wallpapers.settings.hoverColor
+                                                            : "transparent"
+
+                                                        Behavior on color {
+                                                            ColorAnimation { duration: 120; easing.type: Easing.OutCubic }
+                                                        }
+
+                                                        RowLayout {
+                                                            anchors.fill: parent
+                                                            anchors.leftMargin: trGroupCard.isRandomGroup ? 4 : 0
+                                                            anchors.rightMargin: 2
+                                                            spacing: 8
+
+                                                            Text {
+                                                                Layout.fillWidth: true
+                                                                elide: Text.ElideRight
+                                                                text: trGroupCard.modelData.title
+                                                                color: trGroupCard.groupSelected
+                                                                    ? wallpapers.settings.accentColor
+                                                                    : (trGroupCard.isRandomGroup && trGrpHdrHover.containsMouse
+                                                                        ? wallpapers.settings.textColor
+                                                                        : wallpapers.settings.secondaryTextColor)
+                                                                font: wallpapers.settings.popupSmallFont
+
+                                                                Behavior on color {
+                                                                    ColorAnimation { duration: 120; easing.type: Easing.OutCubic }
+                                                                }
+                                                            }
+
+                                                            Rectangle {
+                                                                visible: trGroupCard.isRandomGroup
+                                                                implicitHeight: 22
+                                                                implicitWidth: trGrpPillRow.implicitWidth + 14
+                                                                radius: 6
+                                                                color: trGroupCard.groupSelected
+                                                                    ? wallpapers.settings.accentColor
+                                                                    : (trGrpHdrHover.containsMouse
+                                                                        ? Qt.alpha(wallpapers.settings.accentColor, 0.16)
+                                                                        : (wallpapers.dark ? Qt.alpha("#FFFFFF", 0.06) : Qt.alpha("#000000", 0.05)))
+                                                                border.width: trGroupCard.groupSelected ? 0 : 1
+                                                                border.color: trGrpHdrHover.containsMouse
+                                                                    ? Qt.alpha(wallpapers.settings.accentColor, 0.40)
+                                                                    : wallpapers.settings.cardBorderColor
+
+                                                                Behavior on color {
+                                                                    ColorAnimation { duration: 120; easing.type: Easing.OutCubic }
+                                                                }
+
+                                                                Row {
+                                                                    id: trGrpPillRow
+                                                                    anchors.centerIn: parent
+                                                                    spacing: 4
+
+                                                                    Text {
+                                                                        anchors.verticalCenter: parent.verticalCenter
+                                                                        text: trGroupCard.groupSelected ? wallpapers.theme.icons.check : wallpapers.theme.icons.shuffle
+                                                                        color: trGroupCard.groupSelected
+                                                                            ? wallpapers.settings.textOnAccentColor
+                                                                            : (trGrpHdrHover.containsMouse ? wallpapers.settings.accentColor : wallpapers.settings.tertiaryTextColor)
+                                                                        font.family: wallpapers.theme.iconFontFamily
+                                                                        font.pixelSize: 11 + wallpapers.theme.iconSizeAdjust
+                                                                    }
+
+                                                                    Text {
+                                                                        anchors.verticalCenter: parent.verticalCenter
+                                                                        text: trGroupCard.groupSelected
+                                                                            ? qsTr("Random · %1").arg(trGroupCard.modelData.items.length)
+                                                                            : qsTr("Randomize")
+                                                                        color: trGroupCard.groupSelected
+                                                                            ? wallpapers.settings.textOnAccentColor
+                                                                            : (trGrpHdrHover.containsMouse ? wallpapers.settings.textColor : wallpapers.settings.tertiaryTextColor)
+                                                                        font.family: wallpapers.settings.popupMicroFont.family
+                                                                        font.pixelSize: 10
+                                                                        font.weight: 600
+                                                                        font.variableAxes: wallpapers.settings.popupMicroFont.variableAxes
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+
+                                                        MouseArea {
+                                                            id: trGrpHdrHover
+                                                            anchors.fill: parent
+                                                            enabled: trGroupCard.isRandomGroup
+                                                            hoverEnabled: trGroupCard.isRandomGroup
+                                                            cursorShape: trGroupCard.isRandomGroup ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                                            onClicked: wallpapers.toggleRandomTransitionGroup(trGroupCard.modelData.id)
+                                                        }
                                                     }
 
                                                     Flow {
@@ -19449,10 +19594,11 @@ Item {
                             }
 
                             Row {
+                                visible: window.activeTab !== "styles" && window.windowSurfaceMode !== "settings"
                                 spacing: 12
 
                                 Repeater {
-                                    model: window.isMediaTab ? [
+                                    model: (window.activeTab === "styles" || window.windowSurfaceMode === "settings") ? [] : (window.isMediaTab ? [
                                         { key: "Ctrl+F", desc: qsTr("search") },
                                         { key: "Mouse 4/5", desc: qsTr("back/fwd") },
                                         { key: "Space", desc: qsTr("play") },
@@ -19467,7 +19613,7 @@ Item {
                                         { key: "S", desc: qsTr("save") },
                                         { key: "Space", desc: qsTr("full screen") },
                                         { key: "Esc", desc: qsTr("close") }
-                                    ]
+                                    ])
 
                                     delegate: Row {
                                         required property var modelData
@@ -19508,6 +19654,7 @@ Item {
                         anchors.fill: parent
                         anchors.margins: 24
                         visible: window.fullScreenPreview && window.selectedItem !== null
+                        opacity: fsAnimLoader.animShowing ? 0 : 1
                         source: {
                             if (!visible)
                                 return ""
@@ -19527,27 +19674,25 @@ Item {
                         id: fsAnimLoader
                         anchors.fill: parent
                         anchors.margins: 24
-                        readonly property bool nativeLiveReady: wallpapers.livePreviewOwner === "gallery_fs"
-                            && wallpapers.livePreviewReady
-                            && window.selectedItem !== null
-                            && window.selectedItem.kind === "we"
-                            && wallpapers.normalizePath(window.selectedItem.path || "") === wallpapers.livePreviewProjectPath
                         readonly property bool allowAnim: window.visible
                             && window.fullScreenPreview
                             && window.selectedItem !== null
                             && (window.selectedItem.kind === "we" || window.selectedItem.kind === "we_workshop")
-                            && !nativeLiveReady
                         readonly property string animUrl: allowAnim ? wallpapers.weAnimUrlOf(window.selectedItem) : ""
+                        readonly property bool animShowing: item !== null && item.status === AnimatedImage.Ready && (item.frameCount > 1 || item.hasAnimated)
                         active: allowAnim && animUrl !== ""
                         sourceComponent: AnimatedImage {
+                            property bool hasAnimated: false
                             anchors.fill: parent
                             source: fsAnimLoader.animUrl
                             fillMode: Image.PreserveAspectFit
-                            playing: fsAnimLoader.allowAnim && frameCount > 1
+                            playing: fsAnimLoader.allowAnim
                             smooth: true
                             asynchronous: true
-                            cache: window.selectedItem !== null && window.selectedItem.kind === "we_workshop"
-                            opacity: (status === AnimatedImage.Ready && frameCount > 1) ? 1 : 0
+                            cache: true
+                            onSourceChanged: hasAnimated = false
+                            onCurrentFrameChanged: if (currentFrame > 0) hasAnimated = true
+                            opacity: (status === AnimatedImage.Ready && (frameCount > 1 || hasAnimated)) ? 1 : 0
                             Behavior on opacity { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
                         }
                     }

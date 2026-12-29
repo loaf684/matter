@@ -409,9 +409,10 @@ if ($yasbExe) {
 
 Write-Host ""
 Write-Host "  Done! Quick tips:" -ForegroundColor Green
-Write-Host "   - Desktop Picker     : press Ctrl+Alt+W" -ForegroundColor Gray
-Write-Host "   - Wallpapers manager : hover right screen edge (1s) or press Ctrl+Alt+M" -ForegroundColor Gray
+Write-Host "   - Desktop Picker     : hover right screen edge (1s) or press Ctrl+Alt+W" -ForegroundColor Gray
+Write-Host "   - Wallpapers manager : press Ctrl+Alt+M" -ForegroundColor Gray
 Write-Host "   - Matter settings    : press Ctrl+Alt+S" -ForegroundColor Gray
+Write-Host "   - Sleep screen       : Control Center -> Sleep Screen or press Ctrl+Alt+D" -ForegroundColor Gray
 Write-Host "   - Pin karaoke lyrics : middle-click Lyrics on the bar or click Pin in popup" -ForegroundColor Gray
 Write-Host "   - Weather bar mode   : middle-click Weather to cycle Full / Temp / Icon" -ForegroundColor Gray
 Write-Host "   - Clock timer        : right-click Clock for countdown timer" -ForegroundColor Gray

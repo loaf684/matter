@@ -43,6 +43,8 @@ Theme {
     property bool taskbarPreview: true
     property bool taskbarPeek: true
 
+    property string sleepScreenHotkey: "ctrl+alt+d"
+
     property bool _loadingUniversal: false
 
     readonly property string universalSettingsPath: {
@@ -96,6 +98,8 @@ Theme {
                         taskbarPreview = d.taskbarPreview
                     if (typeof d.taskbarPeek === "boolean")
                         taskbarPeek = d.taskbarPeek
+                    if (typeof d.sleepScreenHotkey === "string")
+                        sleepScreenHotkey = d.sleepScreenHotkey.trim().toLowerCase()
                 }
             }
         } catch (e) {}
@@ -124,7 +128,8 @@ Theme {
                 taskbarMagnificationFactor: taskbarMagnificationFactor,
                 taskbarGrouping: taskbarGrouping,
                 taskbarPreview: taskbarPreview,
-                taskbarPeek: taskbarPeek
+                taskbarPeek: taskbarPeek,
+                sleepScreenHotkey: sleepScreenHotkey
             }, null, 2))
         } catch (e) {}
     }
@@ -208,6 +213,7 @@ Theme {
             dimmer: "\ue474",
             moon: "\ue330",
             moonActive: "\ue58e",
+            screenOff: "\ue3da",
             volume0: "\ue44e",
             volume1: "\ue44c",
             volume2: "\ue44a",
@@ -318,6 +324,7 @@ Theme {
             dimmer: "\ueb37",
             moon: "\ue51c",
             moonActive: "\ue51c",
+            screenOff: "\ue99d",
             volume0: "\ue04e",
             volume1: "\ue04d",
             volume2: "\ue050",
@@ -428,6 +435,7 @@ Theme {
             dimmer: "\ue299",
             moon: "\ue11e",
             moonActive: "\ue410",
+            screenOff: "\ue1dc",
             volume0: "\ue1a9",
             volume1: "\ue1aa",
             volume2: "\ue1ab",

@@ -54,8 +54,8 @@ This script downloads `matter` to `%USERPROFILE%\.config\matter`, installs the r
 
 - **Clock** — Time and date (`HH:mm  ddd, d MMM`). Left-click opens a calendar with automatic region-based public holiday highlights; right-click opens a countdown timer with presets, scroll-wheel duration adjustment, and alarm sound.
 - **Weather** — Live condition icon, feels-like temperature, and current sky condition. Supports Windows Location Services (GPS/Wi-Fi) with IP fallback, city search, coordinate/Google Maps pinning, and °C/°F toggle. Click for a detailed Open-Meteo forecast & Air Quality popup (24-hour strip, wind/humidity/UV/AQI/pressure/visibility grid, daylight progress, and 7-day forecast).
-- **Wallpapers & Media** *(hidden from bar; opens via right-edge hover, `Ctrl+Alt+W`, or `Ctrl+Alt+M`)* — Frosted-glass Desktop Wallpaper Picker & full Wallpapers/Media manager with native live Wallpaper Engine previews, true-size preview (`Space` fullscreen), multi-select batch actions, GPU subject-aware transitions, and automatic Matugen re-theming:
-  - **Wallpaper Engine**: Browse Installed & Steam Workshop wallpapers with live in-card previews, filter by rating/type/tags, view author profiles, subscribe/unsubscribe with live download progress, adjust playback/audio/per-wallpaper properties, and one-click **Optimize for Matter** compatibility tuning.
+- **Wallpapers & Media** *(hidden from bar; opens via right-edge hover, `Ctrl+Alt+W`, or `Ctrl+Alt+M`)* — Frosted-glass Desktop Wallpaper Picker & full Wallpapers/Media manager with animated Wallpaper Engine previews, true-size preview (`Space` fullscreen), multi-select batch actions, GPU subject-aware & category-scoped Random transitions, and automatic Matugen re-theming:
+  - **Wallpaper Engine**: Browse Installed & Steam Workshop wallpapers with animated in-card previews, filter by rating/type/tags, view author profiles, subscribe/unsubscribe with live download progress, adjust playback/audio/per-wallpaper properties, and one-click **Optimize for Matter** compatibility tuning.
   - **Wallhaven**: Full search, sorting, resolution/aspect/color filters, uploader profiles, favorites, and saving to your local gallery.
   - **Gallery & Favorites**: Manage local wallpaper folders, favorites, and hidden items across all sources.
   - **Danbooru & Pawchive**: Browse artwork, pools, creators, and tags with optional account sync, built-in Secure DNS (DoH), native video/audio playback, downloads, and direct set-as-wallpaper support.
@@ -73,7 +73,7 @@ This script downloads `matter` to `%USERPROFILE%\.config\matter`, installs the r
 - **Systray** — System tray chevron with crisp `16×16` app icons.
 - **Bluetooth** — Monochrome status icon with an on-demand WinRT device manager popup (battery levels and quick connect/disconnect).
 - **Network** — Unified network status and popup.
-- **Control Center** — Display brightness, software gamma dimmer, Windows Night Light toggle & warmth slider, master volume with output device picker, per-app volume mixer, microphone input picker, power mode selector, and battery summary.
+- **Control Center** — Display brightness, software gamma dimmer, Windows Night Light toggle & warmth slider, one-click Sleep Screen, master volume with output device picker, per-app volume mixer, microphone input picker, power mode selector, and battery summary.
 - **Battery** — Compact horizontal battery capsule with in-body percentage, charging indicator, and screen/sleep timeout presets.
 - **Notifications** — Unified notifications center with unread indicator.
 
@@ -81,9 +81,10 @@ This script downloads `matter` to `%USERPROFILE%\.config\matter`, installs the r
 
 | Action | Trigger |
 | --- | --- |
-| Open Desktop Wallpaper Picker | Press `Ctrl+Alt+W` |
-| Open Wallpapers & Media Manager | Hover right screen edge (1 s) or press `Ctrl+Alt+M` |
+| Open Desktop Wallpaper Picker | Hover right screen edge *(when desktop is visible)* or press `Ctrl+Alt+W` |
+| Open Wallpapers & Media Manager | Press `Ctrl+Alt+M` |
 | Open Matter Settings | Press `Ctrl+Alt+S` |
+| Sleep Screen (turn off display) | Click **Sleep Screen** in Control Center or press `Ctrl+Alt+D` *(customizable in Matter Settings)* |
 | Calendar / Countdown Timer | Left-click / Right-click **Clock** |
 | Weather popup / Bar mode / Refresh | Left-click / Middle-click / Right-click **Weather** |
 | Lyrics popup / Pin 3-row overlay | Left-click / Middle-click **Lyrics** |
@@ -93,7 +94,7 @@ This script downloads `matter` to `%USERPROFILE%\.config\matter`, installs the r
 
 - **Icon packs**: Edit `iconPack` in `themes/unified.qml` (`"material"`, `"phosphor"`, or `"lucide"`).
 - **Layout & bar slots**: Edit `config.yaml` and `layouts/macbar.qml`.
-- **Wallpapers & accounts**: Open **Wallpapers → Settings (`⚙`)** (or `Ctrl+Alt+S`) to configure visible tabs, popup width, transitions, local folders, Wallpaper Engine compatibility, and optional API keys or logins.
+- **Matter Settings & accounts**: Press `Ctrl+Alt+S` (or open **Wallpapers → Settings (`⚙`)**) to configure bar appearance, widget toggles, Sleep Screen hotkey, Desktop View Style, transition styles (Smart Auto, category-scoped Random, or specific styles), local folders, Wallpaper Engine compatibility, and optional API keys or logins.
 
 ## Wallpaper Engine Setup
 
@@ -126,7 +127,7 @@ widgets/
   BatteryIcon/      Battery capsule & power timeout popup
   Bluetooth/        On-demand WinRT Bluetooth devices popup
   Clock/            Clock, holiday calendar & countdown timer
-  ControlPanel/     Control Center (display, night light, audio mixer, power)
+  ControlPanel/     Control Center (display, sleep screen, night light, audio mixer, power)
   Lyrics/           Word-synced karaoke lyrics & pinned overlay
   Network/          Network widget settings
   Notifications/    Notifications widget settings
