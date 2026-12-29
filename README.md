@@ -99,8 +99,6 @@ This script downloads `matter` to `%USERPROFILE%\.config\matter`, installs the r
 
 For the smoothest live previews, instant transitions, and clean static ↔ live wallpaper handoff, `install.ps1` automatically configures Wallpaper Engine's compatibility settings when detected (pass `-SkipWallpaperEngineConfig` to opt out). You can also apply or re-check them anytime inside **Wallpapers → Settings → Wallpaper Engine → Optimize for Matter** without affecting your FPS, graphics quality, audio, or other app rules.
 
-To skip running the focused wallpaper live in Wallpaper Engine (no audio, no extra GPU load), turn off **Wallpapers → Settings → Wallpaper Engine → Live preview on focus**. Previews then use the cached HD still and animated loop.
-
 If you prefer to configure Wallpaper Engine manually, use these settings:
 
 | Wallpaper Engine Setting | Recommended Value | Why |
