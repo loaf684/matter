@@ -86,7 +86,7 @@ Window {
                 if (hidden[norm] || hidden[wallpapers.canonicalFavKeyFromId(norm)])
                     continue
                 const prev = String(w.previewPath || "")
-                const animP = String(w.animPreviewPath || "")
+                const animP = String(w.animPreviewPath || wallpapers.weAnimPreviewForDir(w.dir || ""))
                 arr.push({
                     kind: "we",
                     id: norm,
@@ -95,7 +95,7 @@ Window {
                     previewPath: prev,
                     animPreviewPath: animP,
                     previewRev: Number(w.previewRev || 0),
-                    previewIsGif: animP !== "" || prev.toLowerCase().endsWith(".gif") || prev.toLowerCase().endsWith(".webp"),
+                    previewIsGif: animP !== "",
                     title: w.title || "Wallpaper Engine",
                     weType: (w.type || "scene").toLowerCase(),
                     workshopId: w.workshopId || "",
@@ -200,6 +200,30 @@ Window {
     readonly property int safeIndex: desktopItems.length > 0 ? Math.max(0, Math.min(desktopItems.length - 1, selectedIndex)) : -1
     readonly property var selectedItem: (safeIndex >= 0 && safeIndex < desktopItems.length) ? desktopItems[safeIndex] : null
 
+    onSelectedItemChanged: desktopLiveSyncTimer.restart()
+
+    function syncDesktopLivePreview(rectOnly: bool) {
+        const canShow = visible && !closing && reveal >= 0.92 && !dCtxMenu.open
+            && selectedItem !== null && selectedItem.kind === "we"
+            && String(selectedItem.path || "") !== ""
+            && wallpapers.weInstalled && wallpapers.weRunning
+        if (!canShow) {
+            wallpapers.hideLiveWePreview("desktop", false)
+            return
+        }
+        const geom = pureDesktopViews.computeFocusedLiveGeom()
+        if (!geom || geom.w < 32 || geom.h < 32) {
+            wallpapers.hideLiveWePreview("desktop", false)
+            return
+        }
+        geom.anchorTitle = "MatterDesktopPreview"
+        const normProj = wallpapers.normalizePath(selectedItem.path)
+        if (rectOnly && wallpapers.livePreviewOwner === "desktop" && wallpapers.livePreviewProjectPath === normProj)
+            wallpapers.updateLiveWeRect("desktop", geom)
+        else
+            wallpapers.showLiveWePreview("desktop", selectedItem, geom)
+    }
+
     function prewarmDesktopIdx(idx: int) {
         if (idx < 0 || idx >= desktopItems.length) return
         const it = desktopItems[idx]
@@ -217,7 +241,7 @@ Window {
         if (desktopItems.length === 0) return
         const clamped = Math.max(0, Math.min(desktopItems.length - 1, idx))
         selectedIndex = clamped
-        wallpapers.prewarmItemAndNeighbors(desktopItems, clamped, wallpapers.viewMode === "radial")
+        desktopPrewarmTimer.restart()
     }
 
     function applyDesktopItem(item: var) {
@@ -276,6 +300,8 @@ Window {
                 }
             }
         }
+        if (wallpapers.weInstalled && wallpapers.weRunning)
+            wallpapers.ensureLiveHost(false)
         if (wallpapers.isFancyTransition(wallpapers.activeTransition))
             wallpapers.ensureSubjectWorker(false)
         wallpapers.prewarmItemAndNeighbors(desktopItems, safeIndex, wallpapers.viewMode === "radial")
@@ -283,10 +309,16 @@ Window {
         requestActivate()
         dKeyScope.forceActiveFocus()
         dFadeIn.restart()
+        desktopLiveSyncTimer.restart()
     }
 
     function dismiss() {
         if (closing || !visible) return
+        desktopLiveSyncTimer.stop()
+        desktopLiveRectTimer.stop()
+        desktopPrewarmTimer.stop()
+        dFocusRecoverTimer.stop()
+        wallpapers.hideLiveWePreview("desktop", false)
         dCtxMenu.open = false
         closing = true
         dFadeIn.stop()
@@ -295,6 +327,11 @@ Window {
 
     function dismissImmediate() {
         if (!visible) return
+        desktopLiveSyncTimer.stop()
+        desktopLiveRectTimer.stop()
+        desktopPrewarmTimer.stop()
+        dFocusRecoverTimer.stop()
+        wallpapers.hideLiveWePreview("desktop", false)
         dCtxMenu.open = false
         closing = false
         dFadeIn.stop()
@@ -312,9 +349,73 @@ Window {
     height: screenArea.height
 
     Component.onCompleted: present()
+    Component.onDestruction: {
+        desktopLiveSyncTimer.stop()
+        desktopLiveRectTimer.stop()
+        desktopPrewarmTimer.stop()
+        dFocusRecoverTimer.stop()
+        wallpapers.hideLiveWePreview("desktop", false)
+    }
+    onRevealChanged: if (reveal >= 0.92 && visible && !closing) desktopLiveSyncTimer.restart()
+    onVisibleChanged: {
+        if (!visible) {
+            desktopLiveSyncTimer.stop()
+            desktopLiveRectTimer.stop()
+            desktopPrewarmTimer.stop()
+            dFocusRecoverTimer.stop()
+            wallpapers.hideLiveWePreview("desktop", false)
+            wallpapers.drainPendingWeHdExtract()
+        }
+    }
     onActiveChanged: {
-        if (visible && !closing && !active && Date.now() - openedAt > 360)
-            dismiss()
+        if (visible && !closing && active && reveal >= 0.92) {
+            desktopLiveSyncTimer.restart()
+            return
+        }
+        if (visible && !closing && !active && Date.now() - openedAt > 360) {
+            if (Date.now() < wallpapers.livePreviewSwitchingUntil)
+                dFocusRecoverTimer.restart()
+            else
+                dismiss()
+        }
+    }
+
+    Timer {
+        id: desktopLiveSyncTimer
+        interval: 280
+        repeat: false
+        onTriggered: dWin.syncDesktopLivePreview(false)
+    }
+
+    Timer {
+        id: desktopLiveRectTimer
+        interval: 33
+        repeat: false
+        onTriggered: dWin.syncDesktopLivePreview(true)
+    }
+
+    Timer {
+        id: desktopPrewarmTimer
+        interval: 180
+        repeat: false
+        onTriggered: {
+            if (dWin.visible && !dWin.closing && dWin.safeIndex >= 0)
+                dWin.wallpapers.prewarmItemAndNeighbors(dWin.desktopItems, dWin.safeIndex, dWin.wallpapers.viewMode === "radial")
+        }
+    }
+
+    Timer {
+        id: dFocusRecoverTimer
+        interval: 130
+        repeat: false
+        onTriggered: {
+            if (dWin.visible && !dWin.closing && !dWin.active) {
+                if (Date.now() < dWin.wallpapers.livePreviewSwitchingUntil + 220)
+                    dWin.requestActivate()
+                else
+                    dWin.dismiss()
+            }
+        }
     }
 
     NumberAnimation { id: dFadeIn; target: dWin; property: "reveal"; to: 1; duration: 170; easing.type: Easing.OutCubic }
@@ -375,6 +476,22 @@ Window {
             onHoverIndex: idx => dWin.prewarmDesktopIdx(idx)
             onActivateItem: item => dWin.applyDesktopItem(item)
             onOpenContextMenu: (item, sx, sy) => dCtxMenu.openFor(item, sx, sy)
+            onFocusedGeomReadyChanged: {
+                if (!dWin.visible || dWin.closing || dWin.reveal < 0.92)
+                    return
+                if (pureDesktopViews.focusedGeomReady)
+                    desktopLiveSyncTimer.restart()
+                else {
+                    desktopLiveSyncTimer.stop()
+                    dWin.wallpapers.hideLiveWePreview("desktop", false)
+                }
+            }
+            onLiveGeomTick: {
+                if (dWin.visible && !dWin.closing && dWin.reveal >= 0.92 && pureDesktopViews.focusedGeomReady) {
+                    if (!desktopLiveRectTimer.running)
+                        desktopLiveRectTimer.start()
+                }
+            }
             onBackgroundClicked: {
                 if (dCtxMenu.open) dCtxMenu.open = false
                 else dWin.dismiss()
@@ -387,6 +504,10 @@ Window {
             property var item: null
             property real menuX: 0
             property real menuY: 0
+            onOpenChanged: {
+                if (open) wallpapers.hideLiveWePreview("desktop", false)
+                else desktopLiveSyncTimer.restart()
+            }
 
             anchors.fill: parent
             visible: open

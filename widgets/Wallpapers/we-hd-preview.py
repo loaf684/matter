@@ -1,35 +1,24 @@
 r"""
-we-hd-preview.py — 100% file-based HD static & HD animated preview extractor for
-Wallpaper Engine projects (ZERO desktop screenshots, ZERO ImageGrab!).
+we-hd-preview.py — HD still + seamless animated WebP preview cache & gallery thumbnail builder.
 
-Extracts directly from the project files on disk:
-  - video (.mp4/.webm/.mkv):
-      * <key>_ext.jpg   — Crisp 1920px Full-HD still frame (for unfocused cards, transitions, cutouts, sketches, Matugen)
-      * <key>_anim.webp — Crisp 960px 24-bit HD animated loop (36 frames @ ~15fps, played live by Qt AnimatedImage!)
-  - scene (scene.pkg / gifscene.pkg / unpacked):
-      * <key>_ext.jpg   — Crisp 1920px Full-HD composite of visible non-puppet scene.json layers
-                          (supports PNG, JPG, pure-Python LZ4, RGBA8888, vectorized DXT1/DXT5)
-      * <key>_anim.webp — Also extracted automatically if scene.pkg contains an embedded MP4 video texture!
-  - web / application:
-      * <key>_ext.jpg   — Highest-resolution non-preview background image asset in folder.
-
-Cache location: %LOCALAPPDATA%\YASB\data\Wallpapers\we_hd_previews\
-Cache key:      16-char lowercase MD5 of normalized lowercase project directory path.
+Installed Wallpaper Engine items combine:
+  - `<key>_ext.jpg`   : crisp 1920px HD still for instant first paint, Matugen palettes, and RMBG transitions
+  - `<key>_anim.webp` : seamless crossfade-looped 1280x720@12fps HD animated WebP so ALL visible tiles (including
+                        unfocused radial wedges / grid cards) animate crisply at 720p HD with smooth RAM/CPU,
+                        while the focused tile seamlessly upgrades to full native 60-120fps `LiveHost`.
+  - `<key>_anim.none` : marker for truly static wallpapers or presets with missing Workshop dependencies.
+  - `--prune-we`      : prune orphaned/corrupt WE cache files within a bounded byte budget.
+  - `--enhance-ws`    : 3x Lanczos upscale & de-dither for remote Steam Workshop preview GIFs (`ws_hd_cache/`).
+  - `--gallery-thumbs`: fast/HD JPEG caches for local static Gallery images (`gallery_thumbs/`).
 """
 
 import argparse
-import base64
 import concurrent.futures
 import ctypes
-from ctypes import wintypes
-import glob
 import hashlib
 import io
 import json
 import os
-from pathlib import Path
-import shutil
-import socket
 import struct
 import subprocess
 import sys
@@ -42,10 +31,6 @@ import cv2
 from PIL import Image
 
 
-_WE_WINDOW_LOCK = threading.Lock()
-_WE_WIN_NAME = "MatterWeRender"
-
-
 def _unique_tmp(path: str, suffix: str = "tmp") -> str:
     return f"{path}.{os.getpid()}.{threading.get_ident()}.{suffix}"
 
@@ -56,566 +41,6 @@ def _cleanup_tmp(tmp: str) -> None:
             os.remove(tmp)
         except Exception:
             pass
-
-
-_WINEVENTPROC = ctypes.WINFUNCTYPE(
-    None,
-    wintypes.HANDLE,
-    wintypes.DWORD,
-    wintypes.HWND,
-    wintypes.LONG,
-    wintypes.LONG,
-    wintypes.DWORD,
-    wintypes.DWORD,
-)
-
-_USER32 = ctypes.WinDLL("user32", use_last_error=True)
-_USER32.GetDC.argtypes = [wintypes.HWND]
-_USER32.GetDC.restype = wintypes.HDC
-_USER32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
-_USER32.ReleaseDC.restype = ctypes.c_int
-_USER32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
-_USER32.PrintWindow.restype = wintypes.BOOL
-_USER32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
-_USER32.FindWindowW.restype = wintypes.HWND
-_USER32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
-_USER32.GetWindowLongW.restype = wintypes.LONG
-_USER32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
-_USER32.SetWindowLongW.restype = wintypes.LONG
-_USER32.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.COLORREF, wintypes.BYTE, wintypes.DWORD]
-_USER32.SetLayeredWindowAttributes.restype = wintypes.BOOL
-_USER32.SetWindowPos.argtypes = [
-    wintypes.HWND,
-    wintypes.HWND,
-    ctypes.c_int,
-    ctypes.c_int,
-    ctypes.c_int,
-    ctypes.c_int,
-    wintypes.UINT,
-]
-_USER32.SetWindowPos.restype = wintypes.BOOL
-_USER32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-_USER32.GetWindowTextW.restype = ctypes.c_int
-_USER32.SetWinEventHook.argtypes = [
-    wintypes.DWORD,
-    wintypes.DWORD,
-    wintypes.HMODULE,
-    _WINEVENTPROC,
-    wintypes.DWORD,
-    wintypes.DWORD,
-    wintypes.DWORD,
-]
-_USER32.SetWinEventHook.restype = wintypes.HANDLE
-_USER32.UnhookWinEvent.argtypes = [wintypes.HANDLE]
-_USER32.UnhookWinEvent.restype = wintypes.BOOL
-_USER32.PeekMessageW.argtypes = [
-    ctypes.POINTER(wintypes.MSG),
-    wintypes.HWND,
-    wintypes.UINT,
-    wintypes.UINT,
-    wintypes.UINT,
-]
-_USER32.PeekMessageW.restype = wintypes.BOOL
-_USER32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
-_USER32.TranslateMessage.restype = wintypes.BOOL
-_USER32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
-_USER32.DispatchMessageW.restype = ctypes.c_ssize_t
-_USER32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-_USER32.GetClientRect.restype = wintypes.BOOL
-
-_GDI32 = ctypes.WinDLL("gdi32", use_last_error=True)
-_GDI32.CreateCompatibleDC.argtypes = [wintypes.HDC]
-_GDI32.CreateCompatibleDC.restype = wintypes.HDC
-_GDI32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
-_GDI32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
-_GDI32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
-_GDI32.SelectObject.restype = wintypes.HGDIOBJ
-_GDI32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
-_GDI32.DeleteObject.restype = wintypes.BOOL
-_GDI32.DeleteDC.argtypes = [wintypes.HDC]
-_GDI32.DeleteDC.restype = wintypes.BOOL
-_GDI32.GetDIBits.argtypes = [
-    wintypes.HDC,
-    wintypes.HBITMAP,
-    wintypes.UINT,
-    wintypes.UINT,
-    ctypes.c_void_p,
-    ctypes.c_void_p,
-    wintypes.UINT,
-]
-_GDI32.GetDIBits.restype = ctypes.c_int
-
-_DWMAPI = ctypes.WinDLL("dwmapi", use_last_error=True)
-_DWMAPI.DwmFlush.argtypes = []
-_DWMAPI.DwmFlush.restype = ctypes.c_long
-
-
-def find_we_exe(hint: str = "") -> str:
-    if hint and os.path.isfile(hint):
-        return hint
-    cands = [
-        r"C:\Program Files (x86)\Steam\steamapps\common\wallpaper_engine\wallpaper64.exe",
-        r"C:\Program Files\Steam\steamapps\common\wallpaper_engine\wallpaper64.exe",
-        r"C:\Program Files (x86)\Steam\steamapps\common\wallpaper_engine\wallpaper32.exe",
-    ]
-    for c in cands:
-        if os.path.isfile(c):
-            return c
-    return ""
-
-
-class _BITMAPINFOHEADER(ctypes.Structure):
-    _fields_ = [
-        ("biSize", wintypes.DWORD),
-        ("biWidth", wintypes.LONG),
-        ("biHeight", wintypes.LONG),
-        ("biPlanes", wintypes.WORD),
-        ("biBitCount", wintypes.WORD),
-        ("biCompression", wintypes.DWORD),
-        ("biSizeImage", wintypes.DWORD),
-        ("biXPelsPerMeter", wintypes.LONG),
-        ("biYPelsPerMeter", wintypes.LONG),
-        ("biClrUsed", wintypes.DWORD),
-        ("biClrImportant", wintypes.DWORD),
-    ]
-
-
-def _grab_hwnd_bgr(hwnd: int, w: int, h: int):
-    try:
-        _DWMAPI.DwmFlush()
-    except Exception:
-        pass
-    hdc_w = _USER32.GetDC(hwnd)
-    if not hdc_w:
-        return None
-    hdc_m = None
-    hbmp = None
-    old = None
-    try:
-        hdc_m = _GDI32.CreateCompatibleDC(hdc_w)
-        if not hdc_m:
-            return None
-        hbmp = _GDI32.CreateCompatibleBitmap(hdc_w, w, h)
-        if not hbmp:
-            return None
-        old = _GDI32.SelectObject(hdc_m, hbmp)
-        ok = _USER32.PrintWindow(hwnd, hdc_m, 2)  # PW_RENDERFULLCONTENT
-        if not ok:
-            return None
-        bmi = _BITMAPINFOHEADER(
-            biSize=ctypes.sizeof(_BITMAPINFOHEADER),
-            biWidth=w,
-            biHeight=-h,
-            biPlanes=1,
-            biBitCount=32,
-            biCompression=0,
-        )
-        buf = (ctypes.c_ubyte * (w * h * 4))()
-        if not _GDI32.GetDIBits(hdc_m, hbmp, 0, h, buf, ctypes.byref(bmi), 0):
-            return None
-        return np.frombuffer(buf, dtype=np.uint8).reshape(h, w, 4)[:, :, :3].copy()
-    finally:
-        if hdc_m and old:
-            _GDI32.SelectObject(hdc_m, old)
-        if hbmp:
-            _GDI32.DeleteObject(hbmp)
-        if hdc_m:
-            _GDI32.DeleteDC(hdc_m)
-        _USER32.ReleaseDC(hwnd, hdc_w)
-
-
-def _is_we_tray_running() -> bool:
-    try:
-        return bool(_USER32.FindWindowW("WPETrayWindow", None))
-    except Exception:
-        return False
-
-
-def _is_lowres_anim(anim_path: str) -> bool:
-    if not anim_path or not os.path.isfile(anim_path):
-        return False
-    try:
-        with Image.open(anim_path) as im:
-            w, h = im.size
-            return max(w, h) <= 768
-    except Exception:
-        return False
-
-
-def _read_cache_meta(meta_path: str) -> dict:
-    if not meta_path or not os.path.isfile(meta_path):
-        return {}
-    try:
-        with open(meta_path, "r", encoding="utf-8", errors="replace") as f:
-            obj = json.load(f)
-            return obj if isinstance(obj, dict) else {}
-    except Exception:
-        return {}
-
-
-def _write_cache_meta(meta_path: str, data: dict) -> None:
-    tmp = _unique_tmp(meta_path)
-    try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=True)
-        os.replace(tmp, meta_path)
-    except Exception:
-        pass
-    finally:
-        _cleanup_tmp(tmp)
-
-
-def _cloak_render_hwnd(hwnd: int, w: int, h: int):
-    """
-    Make Wallpaper Engine's isolated `-playInWindow` HWND 100% invisible cross-process
-    using WS_EX_LAYERED + SetLayeredWindowAttributes(LWA_ALPHA=0) + WS_EX_TOOLWINDOW
-    + WS_EX_NOACTIVATE + WS_EX_TRANSPARENT + HWND_BOTTOM.
-    Unlike DWMWA_CLOAK (which fails cross-process with E_ACCESSDENIED), LWA_ALPHA=0
-    works cross-process on Windows 11 with ZERO pixels shown on screen, ZERO taskbar/Alt-Tab
-    icon, ZERO focus steal, while PrintWindow(PW_RENDERFULLCONTENT) still captures full
-    opaque 1920x1080/1280x720 D3D11 frames!
-    """
-    style = _USER32.GetWindowLongW(hwnd, -16)  # GWL_STYLE
-    _USER32.SetWindowLongW(hwnd, -16, style & ~0x00CF0000)  # clear caption/frame/sysmenu/minmax
-    ex = _USER32.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
-    # WS_EX_LAYERED(0x80000) | WS_EX_NOACTIVATE(0x08000000) | WS_EX_TOOLWINDOW(0x80) | WS_EX_TRANSPARENT(0x20)
-    _USER32.SetWindowLongW(hwnd, -20, (ex | 0x080800A0) & ~0x00040000)
-    _USER32.SetLayeredWindowAttributes(hwnd, 0, 0, 2)  # LWA_ALPHA = 2, alpha = 0 (100% invisible!)
-    # Park at HWND_BOTTOM (1) with SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOSENDCHANGING
-    _USER32.SetWindowPos(hwnd, 1, 0, 0, w, h, 0x0430)
-
-
-def _close_render_window(we_exe: str):
-    if not we_exe or not os.path.isfile(we_exe):
-        return
-    try:
-        si = subprocess.STARTUPINFO()
-        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        si.wShowWindow = 0
-        subprocess.run(
-            [we_exe, "-control", "closeWallpaper", "-playInWindow", _WE_WIN_NAME],
-            timeout=5,
-            startupinfo=si,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        # Wait until the previous HWND is truly gone so the next scene NEVER inherits a stale frame!
-        for _ in range(40):
-            if not _USER32.FindWindowW(None, _WE_WIN_NAME):
-                break
-            time.sleep(0.05)
-    except Exception:
-        pass
-
-
-def _filter_clean_frames(raw_bgrs: list, target_n: int = 24) -> list:
-    """
-    Eliminate D3D11 mid-draw-call / partial-pass / grey-tile / 1-frame flicker artifacts
-    captured by PrintWindow using pixelwise median + MAD outlier rejection + spike pruning.
-    """
-    if len(raw_bgrs) <= 4:
-        return raw_bgrs
-
-    # Build fast 160x90 float32 thumbnails for robust statistical filtering
-    thumbs = np.stack(
-        [cv2.resize(f, (160, 90), interpolation=cv2.INTER_AREA).astype(np.float32) for f in raw_bgrs],
-        axis=0,
-    )
-    ref = np.median(thumbs, axis=0)
-    dists = np.mean(np.abs(thumbs - ref), axis=(1, 2, 3))
-    med_d = float(np.median(dists))
-    mad_d = float(np.median(np.abs(dists - med_d)))
-    # Reject partial-pass frames (missing foreground character, black/grey D3D11 tile blocks, etc.)
-    dist_limit = med_d + max(2.2, 2.8 * mad_d)
-    means = np.mean(thumbs, axis=(1, 2, 3))
-    med_m = float(np.median(means))
-    mad_m = float(np.median(np.abs(means - med_m)))
-    mean_limit = max(3.5, 4.0 * mad_m)
-    stds = np.std(thumbs, axis=(1, 2, 3))
-    med_s = float(np.median(stds))
-    mad_s = float(np.median(np.abs(stds - med_s)))
-    std_limit = max(3.0, 4.0 * mad_s)
-
-    # Also check bottom 8% strip std vs median bottom strip std to catch partial grey/black tile rows
-    bot_stds = np.array([float(f[-max(6, f.shape[0] // 12):, :, :].std()) for f in raw_bgrs], dtype=np.float32)
-    med_bot_std = float(np.median(bot_stds))
-
-    kept_idx = []
-    for i in range(len(raw_bgrs)):
-        if dists[i] > dist_limit:
-            continue
-        if abs(float(means[i]) - med_m) > mean_limit:
-            continue
-        if abs(float(stds[i]) - med_s) > std_limit:
-            continue
-        if med_bot_std > 12.0 and bot_stds[i] < med_bot_std * 0.45:
-            continue
-        kept_idx.append(i)
-
-    # Fallback if scene has huge global camera motion (keep closest 75% to median)
-    if len(kept_idx) < max(8, target_n // 2):
-        order = np.argsort(dists)
-        take = sorted(order[: max(min(len(raw_bgrs), target_n), int(len(raw_bgrs) * 0.72))].tolist())
-        kept_idx = take
-
-    # Second pass: reject any single-frame transient pop/flicker spike (A -> X -> B where X jumps away & right back)
-    if len(kept_idx) >= 6:
-        t_kept = thumbs[kept_idx]
-        adj = [float(np.mean(np.abs(t_kept[i + 1] - t_kept[i]))) for i in range(len(kept_idx) - 1)]
-        med_adj = float(np.median(adj)) if adj else 0.0
-        spike_thr = max(6.5, med_adj * 2.6)
-        cleaned = [kept_idx[0]]
-        for k in range(1, len(kept_idx) - 1):
-            d_prev = float(np.mean(np.abs(t_kept[k] - t_kept[k - 1])))
-            d_next = float(np.mean(np.abs(t_kept[k + 1] - t_kept[k])))
-            d_skip = float(np.mean(np.abs(t_kept[k + 1] - t_kept[k - 1])))
-            if d_prev > spike_thr and d_next > spike_thr and d_skip < min(d_prev, d_next) * 0.65:
-                continue
-            cleaned.append(kept_idx[k])
-        cleaned.append(kept_idx[-1])
-        # Also trim edge frames if frame 0 or last frame has a giant outlier jump vs its neighbor
-        if len(cleaned) >= 8:
-            d0 = float(np.mean(np.abs(thumbs[cleaned[1]] - thumbs[cleaned[0]])))
-            if d0 > spike_thr * 1.2:
-                cleaned = cleaned[1:]
-        if len(cleaned) >= 8:
-            dlast = float(np.mean(np.abs(thumbs[cleaned[-1]] - thumbs[cleaned[-2]])))
-            if dlast > spike_thr * 1.2:
-                cleaned = cleaned[:-1]
-        if len(cleaned) >= 8:
-            kept_idx = cleaned
-
-    # Uniformly select target_n frames preserving temporal order
-    if len(kept_idx) > target_n:
-        step = len(kept_idx) / float(target_n)
-        kept_idx = [kept_idx[int(i * step)] for i in range(target_n)]
-
-    return [raw_bgrs[i] for i in kept_idx]
-
-
-def render_we_live_window(
-    project_json: str,
-    ext_out_path: str,
-    anim_out_path: str,
-    we_exe: str,
-    keep_open: bool = False,
-    n_frames: int = 24,
-    cap_w: int = 1920,
-    cap_h: int = 1080,
-    anim_max_dim: int = 1280,
-    err_out: list | None = None,
-):
-    """
-    Render an installed Wallpaper Engine scene/web/application inside Wallpaper Engine's
-    official isolated `-playInWindow` HWND (100% DWMWA_CLOAKED, invisible, click-through,
-    zero desktop screenshots, zero effect on active desktop wallpaper!).
-    Always uses a fresh HWND + DwmFlush + median/MAD glitch-frame rejection so zero
-    previous-wallpaper or mid-draw-call flicker frames ever enter the output!
-    """
-    if not we_exe or not os.path.isfile(we_exe) or not os.path.isfile(project_json):
-        return False, "", ""
-
-    user32 = _USER32
-    si = subprocess.STARTUPINFO()
-    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-    si.wShowWindow = 0
-
-    with _WE_WINDOW_LOCK:
-        hook_handle = None
-        try:
-            # Always close any prior preview window first so frame 0 can NEVER leak a previous wallpaper!
-            if user32.FindWindowW(None, _WE_WIN_NAME):
-                _close_render_window(we_exe)
-
-            # Install a WinEventHook (EVENT_OBJECT_CREATE..EVENT_OBJECT_SHOW) BEFORE launching WE so
-            # we stamp LWA_ALPHA=0 the exact microsecond the HWND is created (ZERO visible flash!).
-            found_box = [0]
-
-            def _on_win_event(_h_hook, _event, ev_hwnd, id_obj, _id_child, _tid, _ms):
-                if id_obj != 0 or not ev_hwnd:
-                    return
-                try:
-                    tbuf = ctypes.create_unicode_buffer(64)
-                    if user32.GetWindowTextW(ev_hwnd, tbuf, 64) > 0 and tbuf.value == _WE_WIN_NAME:
-                        _cloak_render_hwnd(ev_hwnd, cap_w, cap_h)
-                        found_box[0] = ev_hwnd
-                except Exception:
-                    pass
-
-            cb_ref = _WINEVENTPROC(_on_win_event)
-            hook_handle = user32.SetWinEventHook(0x8000, 0x8002, None, cb_ref, 0, 0, 0)
-
-            subprocess.Popen(
-                [
-                    we_exe,
-                    "-control", "openWallpaper",
-                    "-file", project_json,
-                    "-playInWindow", _WE_WIN_NAME,
-                    "-width", str(cap_w),
-                    "-height", str(cap_h),
-                    "-borderless",
-                ],
-                startupinfo=si,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-
-            msg = wintypes.MSG()
-            t_find = time.time()
-            while time.time() - t_find < 8.0:
-                while user32.PeekMessageW(ctypes.byref(msg), 0, 0, 0, 1):
-                    user32.TranslateMessage(ctypes.byref(msg))
-                    user32.DispatchMessageW(ctypes.byref(msg))
-                if not found_box[0]:
-                    h_poll = user32.FindWindowW(None, _WE_WIN_NAME)
-                    if h_poll:
-                        _cloak_render_hwnd(h_poll, cap_w, cap_h)
-                        found_box[0] = h_poll
-                if found_box[0]:
-                    break
-                time.sleep(0.002)
-
-            hwnd = found_box[0]
-            if not hwnd:
-                if err_out is not None:
-                    err_out.append("hwnd_timeout")
-                return False, "", ""
-
-            # Re-assert LWA_ALPHA=0 while pumping WinEvent messages for 250ms in case WE adjusts styles on DX11 init
-            t_guard = time.time()
-            while time.time() - t_guard < 0.25:
-                while user32.PeekMessageW(ctypes.byref(msg), 0, 0, 0, 1):
-                    user32.TranslateMessage(ctypes.byref(msg))
-                    user32.DispatchMessageW(ctypes.byref(msg))
-                _cloak_render_hwnd(hwnd, cap_w, cap_h)
-                time.sleep(0.01)
-
-            # Mute ONLY the isolated preview window (never touches desktop wallpaper audio)
-            try:
-                subprocess.Popen(
-                    [we_exe, "-control", "mute", "-playInWindow", _WE_WIN_NAME],
-                    startupinfo=si,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            except Exception:
-                pass
-
-            # Wait up to 15s for heavy cold-disk scenes (e.g. 250MB+ scene.pkg) to decode textures/shaders
-            rect = wintypes.RECT()
-            ready_bgr = None
-            t_wait = time.time()
-            while time.time() - t_wait < 15.0:
-                user32.GetClientRect(hwnd, ctypes.byref(rect))
-                rw = rect.right - rect.left
-                rh = rect.bottom - rect.top
-                if rw < 320 or rh < 180:
-                    _cloak_render_hwnd(hwnd, cap_w, cap_h)
-                    time.sleep(0.1)
-                    continue
-                fr = _grab_hwnd_bgr(hwnd, rw, rh)
-                if fr is not None and float(fr.std()) > 5.0:
-                    ready_bgr = fr
-                    break
-                time.sleep(0.1)
-
-            if ready_bgr is None:
-                if err_out is not None:
-                    err_out.append("ready_timeout")
-                return False, "", ""
-
-            # Let intro animations (curtains, ice reveal, shader warm-up) open cleanly before capture
-            time.sleep(1.35)
-            user32.GetClientRect(hwnd, ctypes.byref(rect))
-            rw = max(1, rect.right - rect.left)
-            rh = max(1, rect.bottom - rect.top)
-
-            # Over-capture candidate frames (~42) so statistical median/MAD filtering yields 24 100% clean frames!
-            raw_bgrs = []
-            target_candidates = max(n_frames + 16, 40)
-            interval = 0.072
-            for _ in range(target_candidates + 16):
-                if len(raw_bgrs) >= target_candidates:
-                    break
-                t0 = time.perf_counter()
-                fr = _grab_hwnd_bgr(hwnd, rw, rh)
-                if fr is not None and fr.size > 0 and float(fr.std()) >= 3.5:
-                    raw_bgrs.append(fr)
-                rem = interval - (time.perf_counter() - t0)
-                if rem > 0.002:
-                    time.sleep(rem)
-
-            clean_bgrs = _filter_clean_frames(raw_bgrs, target_n=n_frames)
-            if len(clean_bgrs) < 8:
-                # One brief top-up grab pass for scenes with transient D3D11 mid-draw bursts
-                for _ in range(20):
-                    t0 = time.perf_counter()
-                    fr = _grab_hwnd_bgr(hwnd, rw, rh)
-                    if fr is not None and fr.size > 0 and float(fr.std()) >= 3.5:
-                        raw_bgrs.append(fr)
-                    rem = interval - (time.perf_counter() - t0)
-                    if rem > 0.002:
-                        time.sleep(rem)
-                clean_bgrs = _filter_clean_frames(raw_bgrs, target_n=n_frames)
-            if not clean_bgrs:
-                if err_out is not None:
-                    err_out.append("no_clean_frames")
-                return False, "", ""
-
-            # Pick the cleanest mid-sequence frame for the 1920px HD still
-            best_bgr = clean_bgrs[len(clean_bgrs) // 2]
-            saved_ext = ""
-            saved_anim = ""
-            if best_bgr is not None and ext_out_path:
-                dims = save_jpeg_atomic(ext_out_path, best_bgr, is_bgr=True, max_dim=1920, quality=94)
-                if dims:
-                    saved_ext = ext_out_path
-
-            frames_rgb = []
-            for fr in clean_bgrs:
-                fh, fw = fr.shape[:2]
-                sc = min(1.0, float(anim_max_dim) / float(max(fw, fh)))
-                sm = (
-                    cv2.resize(
-                        fr,
-                        (max(1, int(round(fw * sc))), max(1, int(round(fh * sc)))),
-                        interpolation=cv2.INTER_AREA,
-                    )
-                    if sc < 1.0
-                    else fr
-                )
-                frames_rgb.append(Image.fromarray(cv2.cvtColor(sm, cv2.COLOR_BGR2RGB)))
-
-            if len(frames_rgb) >= 8 and anim_out_path:
-                tmp = _unique_tmp(anim_out_path)
-                try:
-                    frames_rgb[0].save(
-                        tmp,
-                        format="WEBP",
-                        save_all=True,
-                        append_images=frames_rgb[1:],
-                        duration=80,
-                        loop=0,
-                        quality=82,
-                        method=2,
-                    )
-                    os.replace(tmp, anim_out_path)
-                    saved_anim = anim_out_path
-                finally:
-                    _cleanup_tmp(tmp)
-
-            return (saved_ext != "" and saved_anim != ""), saved_ext, saved_anim
-        except Exception as ex:
-            if err_out is not None:
-                err_out.append(str(ex))
-            return False, "", ""
-        finally:
-            if hook_handle:
-                try:
-                    user32.UnhookWinEvent(hook_handle)
-                except Exception:
-                    pass
-            _close_render_window(we_exe)
 
 
 def cache_dir() -> str:
@@ -661,8 +86,8 @@ def _prune_lru_dir(d: str, max_files: int = 40, max_bytes: int = 25 * 1024 * 102
         pass
 
 
-def prune_orphaned_by_keys(d: str, valid_keys: set, max_bytes: int = 120 * 1024 * 1024) -> int:
-    """Remove cache files whose 16-char hash prefix is no longer in valid_keys, then enforce byte ceiling."""
+def prune_orphaned_by_keys(d: str, valid_keys: set, max_bytes: int = 360 * 1024 * 1024, validate_we: bool = False) -> int:
+    """Remove orphaned/corrupt cache files and enforce bounded byte ceiling."""
     removed = 0
     try:
         if not os.path.isdir(d):
@@ -673,6 +98,28 @@ def prune_orphaned_by_keys(d: str, valid_keys: set, max_bytes: int = 120 * 1024 
             fp = os.path.join(d, fn)
             if not os.path.isfile(fp):
                 continue
+            low = fn.lower()
+            if validate_we and low.endswith("_meta.json"):
+                try:
+                    os.remove(fp)
+                    removed += 1
+                    continue
+                except Exception:
+                    pass
+            if validate_we and low.endswith("_ext.jpg") and not is_valid_still_jpg(fp):
+                try:
+                    os.remove(fp)
+                    removed += 1
+                    continue
+                except Exception:
+                    pass
+            if validate_we and low.endswith("_anim.webp") and not is_valid_anim_webp(fp):
+                try:
+                    os.remove(fp)
+                    removed += 1
+                    continue
+                except Exception:
+                    pass
             prefix = fn.split("_", 1)[0].lower()
             if valid_keys and prefix not in valid_keys:
                 try:
@@ -683,8 +130,7 @@ def prune_orphaned_by_keys(d: str, valid_keys: set, max_bytes: int = 120 * 1024 
                     pass
             sz = os.path.getsize(fp)
             total_bytes += sz
-            # Prefer evicting large _anim.webp / _hd.jpg before tiny stills if byte budget exceeded
-            prio = 0 if fn.endswith(("_anim.webp", "_hd.jpg")) else 1
+            prio = 0 if (low.endswith("_hd.jpg") or low.endswith("_anim.webp")) else 1
             entries.append((prio, os.path.getmtime(fp), sz, fp))
         if max_bytes > 0 and total_bytes > max_bytes:
             entries.sort(key=lambda x: (x[0], x[1]))
@@ -701,386 +147,14 @@ def prune_orphaned_by_keys(d: str, valid_keys: set, max_bytes: int = 120 * 1024 
     return removed
 
 
-def find_headless_chromium() -> str:
-    """Discover any installed Chromium-based browser supporting --headless=new (Helium, Chrome, Edge, Brave, Vivaldi, etc.)."""
-    cands = []
-    # 1) Check Windows StartMenuInternet registry (picks up Helium, Chrome, Brave, Edge, Vivaldi, etc. automatically)
-    try:
-        import winreg
-
-        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
-            for sub in (r"SOFTWARE\Clients\StartMenuInternet", r"SOFTWARE\WOW6432Node\Clients\StartMenuInternet"):
-                try:
-                    with winreg.OpenKey(hive, sub) as root:
-                        idx = 0
-                        while True:
-                            try:
-                                name = winreg.EnumKey(root, idx)
-                                idx += 1
-                            except OSError:
-                                break
-                            try:
-                                with winreg.OpenKey(root, name + r"\shell\open\command") as ck:
-                                    val, _ = winreg.QueryValueEx(ck, "")
-                                    exe = str(val or "").strip().strip('"')
-                                    low = exe.lower()
-                                    if exe and os.path.isfile(exe) and any(
-                                        k in low for k in ("chrome.exe", "msedge.exe", "brave.exe", "chromium.exe", "vivaldi.exe", "opera.exe", "thorium.exe")
-                                    ):
-                                        cands.append(exe)
-                            except OSError:
-                                pass
-                except OSError:
-                    pass
-    except Exception:
-        pass
-
-    # 2) Standard install paths fallback
-    local = os.environ.get("LOCALAPPDATA") or ""
-    pf = os.environ.get("ProgramFiles") or r"C:\Program Files"
-    pf86 = os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"
-    cands.extend([
-        os.path.join(pf, r"imput\Helium\Application\chrome.exe"),
-        os.path.join(local, r"imput\Helium\Application\chrome.exe"),
-        os.path.join(pf, r"Google\Chrome\Application\chrome.exe"),
-        os.path.join(pf86, r"Google\Chrome\Application\chrome.exe"),
-        os.path.join(local, r"Google\Chrome\Application\chrome.exe"),
-        os.path.join(pf86, r"Microsoft\Edge\Application\msedge.exe"),
-        os.path.join(pf, r"Microsoft\Edge\Application\msedge.exe"),
-        os.path.join(pf, r"BraveSoftware\Brave-Browser\Application\brave.exe"),
-        os.path.join(local, r"BraveSoftware\Brave-Browser\Application\brave.exe"),
-    ])
-    for c in cands:
-        if c and os.path.isfile(c):
-            return c
-    return ""
-
-
-def _build_we_web_shim_js(meta: dict) -> str:
-    """Build Wallpaper Engine Web API shim so HTML5 wallpapers enter clean WE mode (no debug panels/hints)."""
-    props = {}
-    try:
-        raw_props = (meta.get("general") or {}).get("properties") or {}
-        if isinstance(raw_props, dict):
-            for k, v in raw_props.items():
-                if isinstance(v, dict) and "value" in v:
-                    props[k] = {"value": v["value"]}
-    except Exception:
-        pass
-    props_json = json.dumps(props, ensure_ascii=True)
-    return (
-        "(function(){"
-        "var audioCbs=[];"
-        "window.wallpaperRegisterAudioListener=function(cb){if(typeof cb==='function')audioCbs.push(cb);};"
-        "window.wallpaperRequestRandomFileForProperty=function(){};"
-        "var t=0;"
-        "setInterval(function(){"
-        "if(!audioCbs.length)return;"
-        "t+=0.22;"
-        "var arr=new Array(128);"
-        "for(var i=0;i<128;i++){var b=i%64;arr[i]=Math.max(0.02,0.18+0.24*Math.sin(t+b*0.28)*Math.sin(t*0.6+b*0.11));}"
-        "for(var j=0;j<audioCbs.length;j++){try{audioCbs[j](arr);}catch(e){}}"
-        "},80);"
-        "window.addEventListener('load',function(){"
-        "try{"
-        "if(document.body)document.body.classList.add('we');"
-        "if(window.wallpaperPropertyListener&&typeof window.wallpaperPropertyListener.applyUserProperties==='function'){"
-        f"window.wallpaperPropertyListener.applyUserProperties({props_json});"
-        "}"
-        "}catch(e){}"
-        "});"
-        "})();"
-    )
-
-
-_WEB_CAPTURE_LOCK = threading.Lock()
-
-
-def render_web_headless(
-    project_dir: str,
-    meta: dict,
-    ext_out_path: str,
-    anim_out_path: str,
-    n_frames: int = 24,
-    anim_w: int = 1280,
-    anim_h: int = 720,
-):
-    """
-    100% invisible headless Chromium CDP capture for Wallpaper Engine `type: web` (index.html)
-    wallpapers — ZERO popup window, ZERO taskbar icon, ZERO focus steal, full 16:9 HD animation!
-    """
-    chrome = find_headless_chromium()
-    if not chrome:
-        return False, "", ""
-
-    frel = str(meta.get("file") or "index.html").strip()
-    html_path = os.path.join(project_dir, frel.replace("/", "\\"))
-    if not os.path.isfile(html_path):
-        cand = os.path.join(project_dir, "index.html")
-        if os.path.isfile(cand):
-            html_path = cand
-        else:
-            return False, "", ""
-
-    try:
-        import websocket
-    except Exception:
-        return False, "", ""
-
-    with _WEB_CAPTURE_LOCK:
-        return _render_web_headless_locked(chrome, html_path, meta, ext_out_path, anim_out_path, n_frames, anim_w, anim_h)
-
-
-def _render_web_headless_locked(
-    chrome: str,
-    html_path: str,
-    meta: dict,
-    ext_out_path: str,
-    anim_out_path: str,
-    n_frames: int,
-    anim_w: int,
-    anim_h: int,
-):
-
-    import websocket
-
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-
-    udir = tempfile.mkdtemp(prefix="yasb_we_web_")
-    si = subprocess.STARTUPINFO()
-    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-    si.wShowWindow = 0
-
-    proc = None
-    ws = None
-    try:
-        proc = subprocess.Popen(
-            [
-                chrome,
-                "--headless=new",
-                "--remote-allow-origins=*",
-                "--autoplay-policy=no-user-gesture-required",
-                "--mute-audio",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-extensions",
-                "--disable-background-networking",
-                "--disable-sync",
-                f"--window-size={anim_w},{anim_h}",
-                f"--remote-debugging-port={port}",
-                f"--user-data-dir={udir}",
-                "about:blank",
-            ],
-            startupinfo=si,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-
-        ws_url = None
-        for _ in range(50):
-            if proc.poll() is not None:
-                return False, "", ""
-            try:
-                tabs = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=0.6).read())
-                ws_url = next((t.get("webSocketDebuggerUrl") for t in tabs if t.get("type") == "page"), None)
-                if ws_url:
-                    break
-            except Exception:
-                time.sleep(0.1)
-        if not ws_url:
-            return False, "", ""
-
-        ws = websocket.create_connection(ws_url, timeout=10)
-        mid = [0]
-
-        def cdp(method: str, params=None):
-            mid[0] += 1
-            req_id = mid[0]
-            ws.send(json.dumps({"id": req_id, "method": method, "params": params or {}}))
-            t_lim = time.time() + 8.0
-            while time.time() < t_lim:
-                msg = json.loads(ws.recv())
-                if msg.get("id") == req_id:
-                    return msg.get("result", {})
-            return {}
-
-        cdp("Page.enable")
-        cdp("Page.addScriptToEvaluateOnNewDocument", {"source": _build_we_web_shim_js(meta)})
-        cdp(
-            "Emulation.setDeviceMetricsOverride",
-            {"width": anim_w, "height": anim_h, "deviceScaleFactor": 1, "mobile": False},
-        )
-        file_url = Path(os.path.abspath(html_path)).as_uri()
-        cdp("Page.navigate", {"url": file_url})
-
-        # Wait for Canvas/WebGL scene initialization & intro fade-in to settle
-        time.sleep(1.35)
-
-        frames_bgr = []
-        interval = 0.085
-        # Subtle smooth Lissajous pointer sweep so cursor-reactive web wallpapers (like Abyss EYE Z!)
-        # come alive smoothly while remaining seamlessly centered!
-        for fi in range(n_frames):
-            t0 = time.perf_counter()
-            ang = (fi / float(max(1, n_frames))) * 6.2831853
-            mx = int(round(anim_w * (0.5 + 0.18 * np.sin(ang))))
-            my = int(round(anim_h * (0.5 + 0.14 * np.sin(ang * 2.0))))
-            try:
-                cdp("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": mx, "y": my})
-            except Exception:
-                pass
-            res = cdp("Page.captureScreenshot", {"format": "jpeg", "quality": 88})
-            b64 = res.get("data") if isinstance(res, dict) else ""
-            if b64:
-                arr = cv2.imdecode(np.frombuffer(base64.b64decode(b64), np.uint8), cv2.IMREAD_COLOR)
-                if arr is not None and arr.size > 0:
-                    frames_bgr.append(arr)
-            rem = interval - (time.perf_counter() - t0)
-            if rem > 0.002:
-                time.sleep(rem)
-
-        if len(frames_bgr) < 6:
-            return False, "", ""
-
-        # Reject completely blank renders (e.g. broken WebGL)
-        stds = [float(f.std()) for f in frames_bgr]
-        if max(stds) < 2.5:
-            return False, "", ""
-
-        # Pick sharpest / highest-detail mid-frame for HD still
-        best_idx = max(range(len(frames_bgr)), key=lambda idx: stds[idx])
-        saved_ext = ""
-        saved_anim = ""
-        if ext_out_path:
-            dims = save_jpeg_atomic(ext_out_path, frames_bgr[best_idx], is_bgr=True, max_dim=1920, quality=93)
-            if dims:
-                saved_ext = ext_out_path
-
-        frames_rgb = [Image.fromarray(cv2.cvtColor(fr, cv2.COLOR_BGR2RGB)) for fr in frames_bgr]
-        if anim_out_path and len(frames_rgb) >= 6:
-            tmp = _unique_tmp(anim_out_path)
-            try:
-                frames_rgb[0].save(
-                    tmp,
-                    format="WEBP",
-                    save_all=True,
-                    append_images=frames_rgb[1:],
-                    duration=80,
-                    loop=0,
-                    quality=82,
-                    method=2,
-                )
-                os.replace(tmp, anim_out_path)
-                saved_anim = anim_out_path
-            finally:
-                _cleanup_tmp(tmp)
-
-        return (saved_ext != "" and saved_anim != ""), saved_ext, saved_anim
-    except Exception:
-        return False, "", ""
-    finally:
-        if ws is not None:
-            try:
-                ws.close()
-            except Exception:
-                pass
-        if proc is not None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=3)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-        shutil.rmtree(udir, ignore_errors=True)
-
-
-def enhance_local_gif_to_webp(gif_path: str, anim_out_path: str, target_dim: int = 768, max_frames: int = 24) -> str:
-    """
-    100% file-only animated WebP enhancement from a project's local preview.gif
-    (bilateral de-dither + Lanczos4 upscale + unsharp mask, ZERO popup windows!).
-    """
-    if not gif_path or not os.path.isfile(gif_path) or not anim_out_path:
-        return ""
-    try:
-        with Image.open(gif_path) as im:
-            n_total = max(1, int(getattr(im, "n_frames", 1)))
-            if n_total < 2:
-                return ""
-            stride = max(1, int(round(n_total / float(max_frames)))) if n_total > max_frames else 1
-            out_frames = []
-            durs = []
-            for fi in range(0, n_total, stride):
-                if len(out_frames) >= max_frames:
-                    break
-                im.seek(fi)
-                dur = int(im.info.get("duration") or 60) * stride
-                durs.append(max(35, min(140, dur)))
-                rgb = np.array(im.convert("RGB"))
-                bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-                h, w = bgr.shape[:2]
-                if max(w, h) < target_dim:
-                    den = cv2.bilateralFilter(bgr, d=5, sigmaColor=24, sigmaSpace=24)
-                    sc = float(target_dim) / float(max(w, h))
-                    up = cv2.resize(
-                        den,
-                        (max(1, int(round(w * sc))), max(1, int(round(h * sc)))),
-                        interpolation=cv2.INTER_LANCZOS4,
-                    )
-                    blur = cv2.GaussianBlur(up, (0, 0), 1.35)
-                    sharp = cv2.addWeighted(up, 1.55, blur, -0.55, 0)
-                else:
-                    sharp = bgr
-                out_frames.append(Image.fromarray(cv2.cvtColor(sharp, cv2.COLOR_BGR2RGB)))
-        if len(out_frames) >= 2:
-            tmp = _unique_tmp(anim_out_path)
-            try:
-                out_frames[0].save(
-                    tmp,
-                    format="WEBP",
-                    save_all=True,
-                    append_images=out_frames[1:],
-                    duration=durs,
-                    loop=0,
-                    quality=82,
-                    method=2,
-                )
-                os.replace(tmp, anim_out_path)
-                return anim_out_path
-            finally:
-                _cleanup_tmp(tmp)
-    except Exception:
-        pass
-    return ""
-
-
-def _find_project_gif(project_dir: str, meta: dict) -> str:
-    decl = str(meta.get("preview") or "").strip()
-    if decl and decl.lower().endswith((".gif", ".webp")):
-        p = os.path.join(project_dir, decl.replace("/", "\\"))
-        if os.path.isfile(p):
-            return p
-    for fn in ("preview.gif", "preview.webp"):
-        p = os.path.join(project_dir, fn)
-        if os.path.isfile(p):
-            return p
-    return ""
-
-
 def enhance_workshop_gif(ws_id: str, url: str, target_dim: int = 768, max_frames: int = 22) -> dict:
     """
-    Enhance a Steam Workshop 256x256 preview GIF in real time (~0.4s):
+    Enhance a remote Steam Workshop 256x256 preview GIF in real time (~0.4s):
       1. Edge-preserving bilateral filter at native res (clears 256-color GIF dithering noise)
       2. Lanczos4 3x upscale to 768px
-      3. Subtle unsharp mask (restores crisp anime/linework clarity without halos)
-    Cached in bounded LRU `ws_hd_cache/` (max 40 items).
+      3. Subtle unsharp mask (restores crisp linework clarity without halos)
+    Cached in bounded LRU `ws_hd_cache/` (max 40 items). Only used for uninstalled Workshop browsing.
     """
-    import urllib.request
-
     safe_id = "".join(ch for ch in str(ws_id or "") if ch.isalnum() or ch in ("_", "-"))
     if not safe_id or not url:
         return {"ok": False, "error": "invalid args"}
@@ -1447,7 +521,7 @@ def peek_tex_info(raw: bytes):
         return None
 
 
-def decode_tex(raw: bytes, anim_out_path: str = ""):
+def decode_tex(raw: bytes):
     try:
         pos = 0
         def rc(b, p):
@@ -1489,14 +563,13 @@ def decode_tex(raw: bytes, anim_out_path: str = ""):
         if is_lz4:
             payload = lz4_decompress_block(payload, decomp_sz)
 
-        # Embedded MP4 video inside TEXB0004 -> extract BOTH still AND HD animated WebP!
         if is_vid:
             tmp_mp4 = None
             try:
                 fd, tmp_mp4 = tempfile.mkstemp(suffix=".mp4")
                 with os.fdopen(fd, "wb") as f:
                     f.write(payload)
-                bgr, _ = extract_video_hd_and_anim(tmp_mp4, anim_out_path)
+                bgr = extract_video_hd_still(tmp_mp4)
                 if bgr is not None:
                     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
                     return Image.fromarray(rgb, mode="RGB").convert("RGBA")
@@ -1534,85 +607,32 @@ def decode_tex(raw: bytes, anim_out_path: str = ""):
         return None
 
 
-# ── Video HD Still + HD Animated WebP Extractor (fast sequential grab!) ─────
+# ── Fast Video Still Frame Extractor (NO _anim.webp baking!) ────────────────
 
-def extract_video_hd_and_anim(video_path: str, anim_out_path: str = "", make_anim: bool = True):
-    """
-    Single-pass sequential extraction from MP4/WebM/MKV:
-      - Returns (best_full_hd_bgr, anim_webp_path_or_empty)
-      - Captures 36 crisp 960px 24-bit full-color frames @ ~15fps into <key>_anim.webp!
-    """
+def extract_video_hd_still(video_path: str):
+    """Grab one crisp, bright mid-clip frame from MP4/WebM/MKV for unfocused cards (~40ms)."""
     if not video_path or not os.path.isfile(video_path):
-        return None, ""
+        return None
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
-        return None, ""
+        return None
     try:
-        fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
-        if fps < 5.0 or fps > 144.0:
-            fps = 30.0
         total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        target_fps = 12.5
-        step = max(1, int(round(fps / target_fps)))
-        n_out = 24
-
-        # Pick a bright non-black starting offset (~15% into video)
-        start_f = int(total * 0.15) if total > step * n_out + 15 else 0
-        if start_f > 0:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, start_f)
-
+        probes = [int(total * r) for r in (0.15, 0.35, 0.55)] if total > 20 else [0]
         best_bgr = None
         best_score = -1.0
-        anim_frames = []
-        idx = 0
-        max_grabs = step * n_out + 4
-
-        while idx < max_grabs and len(anim_frames) < n_out:
-            if not cap.grab():
-                break
-            if idx % step == 0:
-                ok, frame = cap.retrieve()
-                if ok and frame is not None and frame.size > 0:
-                    # Pick the sharpest/brightest mid-clip frame as our Full-HD/1440p still!
-                    if best_bgr is None or len(anim_frames) in (5, 12, 18):
-                        mean_v = float(frame.mean())
-                        std_v = float(frame.std())
-                        sc_q = mean_v * 0.4 + std_v * 1.2
-                        if sc_q > best_score:
-                            best_score = sc_q
-                            best_bgr = frame.copy()
-                    if make_anim and anim_out_path:
-                        h, w = frame.shape[:2]
-                        sc = min(1.0, 1280.0 / float(max(w, h)))
-                        sm = (
-                            cv2.resize(frame, (max(1, int(round(w * sc))), max(1, int(round(h * sc)))), interpolation=cv2.INTER_AREA)
-                            if sc < 1.0
-                            else frame
-                        )
-                        anim_frames.append(Image.fromarray(cv2.cvtColor(sm, cv2.COLOR_BGR2RGB)))
-            idx += 1
-
-        saved_anim = ""
-        if make_anim and anim_out_path and len(anim_frames) >= 6:
-            dur_ms = max(45, min(115, int(round(1000.0 * step / max(1.0, fps)))))
-            tmp = _unique_tmp(anim_out_path)
-            try:
-                anim_frames[0].save(
-                    tmp,
-                    format="WEBP",
-                    save_all=True,
-                    append_images=anim_frames[1:],
-                    duration=dur_ms,
-                    loop=0,
-                    quality=82,
-                    method=2,
-                )
-                os.replace(tmp, anim_out_path)
-                saved_anim = anim_out_path
-            finally:
-                _cleanup_tmp(tmp)
-
-        return best_bgr, saved_anim
+        for pf in probes:
+            if pf > 0:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, pf)
+            ok, frame = cap.read()
+            if ok and frame is not None and frame.size > 0:
+                sc = float(frame.mean()) * 0.4 + float(frame.std()) * 1.2
+                if sc > best_score:
+                    best_score = sc
+                    best_bgr = frame.copy()
+                if sc >= 55.0:
+                    break
+        return best_bgr
     finally:
         cap.release()
 
@@ -1627,7 +647,7 @@ def _parse_vec(val, default):
     return list(default)
 
 
-def extract_scene_image(project_dir: str, anim_out_path: str = ""):
+def extract_scene_image(project_dir: str):
     """Extract & composite visible non-puppet 2D scene layers (from *.pkg or unpacked folder)."""
     pkg_path = ""
     for fn in ("scene.pkg", "gifscene.pkg"):
@@ -1668,7 +688,7 @@ def extract_scene_image(project_dir: str, anim_out_path: str = ""):
             if not raw:
                 continue
             if c.lower().endswith(".tex"):
-                im = decode_tex(raw, anim_out_path=anim_out_path)
+                im = decode_tex(raw)
                 if im is not None:
                     return im
             else:
@@ -1790,24 +810,767 @@ def extract_scene_image(project_dir: str, anim_out_path: str = ""):
                 candidates.append((area, off, sz))
         candidates.sort(key=lambda x: x[0], reverse=True)
         for _, off, sz in candidates[:4]:
-            im = decode_tex(read_pkg_entry(pkg_path, data_start, off, sz), anim_out_path=anim_out_path)
+            im = decode_tex(read_pkg_entry(pkg_path, data_start, off, sz))
             if im is not None and max(im.width, im.height) >= 640 and im.width * im.height >= 300_000:
                 return im.convert("RGB")
 
     return extract_folder_image_asset(project_dir)
 
 
+def is_valid_still_jpg(path: str) -> bool:
+    """Reject corrupt, pure-black (PrintWindow bug), or smooth blank-gradient loading frames."""
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) < 5000:
+            return False
+        buf = np.fromfile(path, dtype=np.uint8)
+        if buf.size == 0:
+            return False
+        bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        if bgr is None or bgr.size == 0:
+            return False
+        h, w = bgr.shape[:2]
+        if min(w, h) < 160:
+            return False
+        # Downscale probe for fast consistent Laplacian + luminance stats (~2ms)
+        probe = cv2.resize(bgr, (320, 180), interpolation=cv2.INTER_AREA)
+        gray = cv2.cvtColor(probe, cv2.COLOR_BGR2GRAY)
+        mean_v = float(gray.mean())
+        std_v = float(gray.std())
+        if mean_v < 4.5 and std_v < 3.5:
+            return False
+        lap_v = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        if std_v < 18.0 and lap_v < 18.0:
+            return False
+        return True
+    except Exception:
+        return False
+
+
+ANIM_OUT_W = 1280
+ANIM_OUT_H = 720
+ANIM_TARGET_FPS = 12.0
+ANIM_FRAME_COUNT = 28
+ANIM_BLEND_FRAMES = 5
+ANIM_WEBP_QUALITY = 82
+ANIM_WEBP_METHOD = 2
+
+
+def is_valid_anim_webp(path: str) -> bool:
+    """Verify animated WebP is intact, HD (>=720p class), multi-frame, and non-blank."""
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) < 12000:
+            return False
+        with Image.open(path) as im:
+            if int(getattr(im, "n_frames", 1)) < 2:
+                return False
+            w, h = im.size
+            # Reject legacy blurry 640x360 WebPs so they auto-upgrade to crisp 1280x720 HD
+            if max(w, h) < 960 or min(w, h) < 360 or (w * h) < 500_000:
+                return False
+            im.seek(0)
+            rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
+            if float(rgb.mean()) < 4.0 and float(rgb.std()) < 3.0:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def has_missing_dependency(project_dir: str, meta: dict) -> bool:
+    """Detect Workshop preset items whose referenced parent dependency is not installed."""
+    frel = str(meta.get("file") or "").strip()
+    dep = str(meta.get("dependency") or "").strip()
+    if frel or not dep:
+        return False
+    parent = os.path.dirname(norm_dir(project_dir))
+    dep_pj = os.path.join(parent, dep, "project.json")
+    return not os.path.isfile(dep_pj)
+
+
+def _write_anim_none_marker(path: str) -> None:
+    tmp = _unique_tmp(path)
+    try:
+        with open(tmp, "wb") as f:
+            f.write(b"0")
+        os.replace(tmp, path)
+    finally:
+        _cleanup_tmp(tmp)
+
+
+def _save_seamless_anim_webp(
+    out_path: str,
+    rgb_frames: list,
+    target_fps: float = ANIM_TARGET_FPS,
+    n_out: int = ANIM_FRAME_COUNT,
+    k_blend: int = ANIM_BLEND_FRAMES,
+    quality: int = ANIM_WEBP_QUALITY,
+    method: int = ANIM_WEBP_METHOD,
+) -> bool:
+    """Crossfade tail frames onto head frames for a seamless infinite loop, then save atomically as WebP."""
+    if not rgb_frames or len(rgb_frames) < 2:
+        return False
+    total = len(rgb_frames)
+    if total >= n_out + k_blend:
+        k = k_blend
+        count = n_out
+    elif total >= 12:
+        k = min(k_blend, max(2, total // 5))
+        count = total - k
+    else:
+        k = 0
+        count = total
+
+    pil_frames = []
+    if k > 0:
+        for i in range(k):
+            alpha = (i + 1.0) / float(k + 1.0)
+            mix = cv2.addWeighted(rgb_frames[i], alpha, rgb_frames[count + i], 1.0 - alpha, 0.0)
+            pil_frames.append(Image.fromarray(mix, mode="RGB"))
+        for i in range(k, count):
+            pil_frames.append(Image.fromarray(rgb_frames[i], mode="RGB"))
+    else:
+        pil_frames = [Image.fromarray(fr, mode="RGB") for fr in rgb_frames[:count]]
+
+    if len(pil_frames) < 2:
+        return False
+    dur_ms = max(55, min(115, int(round(1000.0 / max(8.0, float(target_fps))))))
+    tmp = _unique_tmp(out_path)
+    try:
+        pil_frames[0].save(
+            tmp,
+            format="WEBP",
+            save_all=True,
+            append_images=pil_frames[1:],
+            duration=dur_ms,
+            loop=0,
+            quality=quality,
+            method=method,
+        )
+        os.replace(tmp, out_path)
+    finally:
+        _cleanup_tmp(tmp)
+    return is_valid_anim_webp(out_path)
+
+
+def _scale_anim_dims(w: int, h: int, max_w: int = ANIM_OUT_W, max_h: int = ANIM_OUT_H):
+    if w <= 0 or h <= 0:
+        return (ANIM_OUT_W, ANIM_OUT_H)
+    sc = min(float(max_w) / float(w), float(max_h) / float(h), 1.0)
+    nw = max(160, int(round(w * sc)) & ~1)
+    nh = max(120, int(round(h * sc)) & ~1)
+    return (nw, nh)
+
+
+def extract_video_anim_webp(video_path: str, anim_path: str, ext_path: str = "", need_still: bool = False):
+    """Build a seamless 28-frame 1280x720@12fps HD animated WebP directly from a video file (zero WE window)."""
+    if not video_path or not os.path.isfile(video_path):
+        return False, False
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        return False, False
+    still_saved = False
+    try:
+        raw_fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+        if raw_fps < 8.0 or raw_fps > 240.0:
+            raw_fps = 30.0
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        target_fps = ANIM_TARGET_FPS
+        n_out = ANIM_FRAME_COUNT
+        k_blend = ANIM_BLEND_FRAMES
+        need = n_out + k_blend
+        stride = max(1, int(round(raw_fps / target_fps)))
+        actual_fps = raw_fps / float(stride)
+        start_frame = int(total * 0.12) if total > need * stride + 30 else 0
+        if start_frame > 0:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+
+        rgb_frames = []
+        best_still = None
+        best_still_score = -1.0
+        idx = 0
+        max_steps = need * stride + 20
+        while len(rgb_frames) < need and idx < max_steps:
+            if not cap.grab():
+                if start_frame > 0 and len(rgb_frames) < 12:
+                    start_frame = 0
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    continue
+                break
+            if idx % stride == 0:
+                ok, bgr = cap.retrieve()
+                if ok and bgr is not None and bgr.size > 0:
+                    h, w = bgr.shape[:2]
+                    if need_still and len(rgb_frames) < 12:
+                        sc = float(bgr.mean()) * 0.4 + float(bgr.std()) * 1.2
+                        if sc > best_still_score:
+                            best_still_score = sc
+                            best_still = bgr.copy()
+                    tw, th = _scale_anim_dims(w, h, ANIM_OUT_W, ANIM_OUT_H)
+                    small = cv2.resize(bgr, (tw, th), interpolation=cv2.INTER_AREA) if (w != tw or h != th) else bgr
+                    rgb_frames.append(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))
+            idx += 1
+
+        if need_still and ext_path and best_still is not None and max(best_still.shape[0], best_still.shape[1]) >= 480:
+            dims = save_jpeg_atomic(ext_path, best_still, is_bgr=True, max_dim=1920, quality=92)
+            still_saved = bool(dims and is_valid_still_jpg(ext_path))
+
+        if len(rgb_frames) < 2:
+            return False, still_saved
+        ok_anim = _save_seamless_anim_webp(
+            anim_path,
+            rgb_frames,
+            target_fps=min(15.0, max(10.0, actual_fps)),
+            n_out=n_out,
+            k_blend=k_blend,
+            quality=ANIM_WEBP_QUALITY,
+            method=ANIM_WEBP_METHOD,
+        )
+        return ok_anim, still_saved
+    finally:
+        cap.release()
+
+
+def _resolve_we_exe(we_exe_hint: str = "") -> str:
+    if we_exe_hint and os.path.isfile(we_exe_hint):
+        return we_exe_hint
+    for cand in (
+        r"C:\Program Files (x86)\Steam\steamapps\common\wallpaper_engine\wallpaper64.exe",
+        r"C:\Program Files (x86)\Steam\steamapps\common\wallpaper_engine\wallpaper32.exe",
+        r"C:\Program Files\Steam\steamapps\common\wallpaper_engine\wallpaper64.exe",
+    ):
+        if os.path.isfile(cand):
+            return cand
+    return ""
+
+
+def _frame_interior_stats(bgr: np.ndarray):
+    h, w = bgr.shape[:2]
+    if h < 16 or w < 16:
+        return (0.0, 0.0, 0.0)
+    y0, y1 = max(0, int(h * 0.1)), max(1, int(h * 0.9))
+    x0, x1 = max(0, int(w * 0.1)), max(1, int(w * 0.9))
+    roi = bgr[y0:y1, x0:x1]
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    mean_l = float(gray.mean())
+    std_l = float(gray.std())
+    dx = np.abs(gray[:, 1:] - gray[:, :-1]).mean() if gray.shape[1] > 1 else 0.0
+    dy = np.abs(gray[1:, :] - gray[:-1, :]).mean() if gray.shape[0] > 1 else 0.0
+    edge_l = float(0.5 * (dx + dy))
+    return (mean_l, std_l, edge_l)
+
+
+def run_native_anim_batch(project_dirs: list, we_exe: str = "", force: bool = False) -> dict:
+    """
+    Capture seamless 1280x720@12fps HD animated WebP previews (plus 1920x1080 HD stills) for Scene/Web
+    wallpapers using ONE invisible offscreen WE window (`MatterAnimCap` at -32000,-32000, alpha=0).
+    Serializes WE -control IPC via `Local\\MatterWeControlMutex` and aborts if WE is unresponsive.
+    """
+    clean_dirs = [norm_dir(d) for d in (project_dirs or []) if d and os.path.isfile(os.path.join(norm_dir(d), "project.json"))]
+    if not clean_dirs:
+        return {}
+    exe = _resolve_we_exe(we_exe)
+    if not exe:
+        return {}
+
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+    try:
+        user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except Exception:
+        pass
+
+    user32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+    user32.FindWindowW.restype = ctypes.c_void_p
+    user32.IsWindow.argtypes = [ctypes.c_void_p]
+    user32.IsWindow.restype = ctypes.c_int
+    user32.IsHungAppWindow.argtypes = [ctypes.c_void_p]
+    user32.IsHungAppWindow.restype = ctypes.c_int
+    user32.SendMessageTimeoutW.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_size_t,
+        ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_size_t),
+    ]
+    user32.SendMessageTimeoutW.restype = ctypes.c_size_t
+
+    def is_hwnd_responsive(hw, timeout_ms: int = 450) -> bool:
+        if not hw or not user32.IsWindow(hw):
+            return False
+        try:
+            if user32.IsHungAppWindow(hw):
+                return False
+            res = ctypes.c_size_t(0)
+            ok = user32.SendMessageTimeoutW(hw, 0, 0, 0, 0x0003, int(timeout_ms), ctypes.byref(res))
+            return bool(ok)
+        except Exception:
+            return False
+
+    tray_hw = user32.FindWindowW("WPETrayWindow", None)
+    if not is_hwnd_responsive(tray_hw, 500):
+        return {}
+
+    class RECT(ctypes.Structure):
+        _fields_ = [("l", ctypes.c_long), ("t", ctypes.c_long), ("r", ctypes.c_long), ("b", ctypes.c_long)]
+
+    class BIH(ctypes.Structure):
+        _fields_ = [
+            ("biSize", ctypes.c_uint32), ("biWidth", ctypes.c_int32), ("biHeight", ctypes.c_int32),
+            ("biPlanes", ctypes.c_uint16), ("biBitCount", ctypes.c_uint16), ("biCompression", ctypes.c_uint32),
+            ("biSizeImage", ctypes.c_uint32), ("biXPelsPerMeter", ctypes.c_int32), ("biYPelsPerMeter", ctypes.c_int32),
+            ("biClrUsed", ctypes.c_uint32), ("biClrImportant", ctypes.c_uint32),
+        ]
+
+    GWL_STYLE = -16
+    GWL_EXSTYLE = -20
+    WS_BORDER_MASK = 0x00CF0000
+    WS_POPUP = 0x80000000
+    WS_CLIPSIBLINGS = 0x04000000
+    WS_CLIPCHILDREN = 0x02000000
+    WS_EX_APPWINDOW = 0x00040000
+    WS_EX_TOOLWINDOW = 0x00000080
+    WS_EX_NOACTIVATE = 0x08000000
+    WS_EX_TRANSPARENT = 0x00000020
+    WS_EX_LAYERED = 0x00080000
+    SWP_NOZORDER = 0x0004
+    SWP_NOACTIVATE = 0x0010
+    SWP_FRAMECHANGED = 0x0020
+    SWP_ASYNCWINDOWPOS = 0x4000
+    PW_CLIENTONLY_FULL = 3
+    WIN_NAME = "MatterAnimCap"
+    # Render at 1920x1080 so Web/CEF overlays & Scene stills are true 1080p Full HD,
+    # and supersample down via INTER_AREA to 1280x720 for razor-sharp 720p HD animated WebPs.
+    RENDER_W, RENDER_H = 1920, 1080
+    OUT_W, OUT_H = ANIM_OUT_W, ANIM_OUT_H
+
+    def cloak_hwnd(hwnd, strip_borders: bool = False, resize_wh=None):
+        if not hwnd or not is_hwnd_responsive(hwnd, 350):
+            return
+        changed = False
+        if strip_borders:
+            st = user32.GetWindowLongW(hwnd, GWL_STYLE) & 0xFFFFFFFF
+            if (st & WS_BORDER_MASK) != 0:
+                nst = (st & ~WS_BORDER_MASK) | WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN
+                if nst != st:
+                    user32.SetWindowLongW(hwnd, GWL_STYLE, ctypes.c_int32(nst).value)
+                    changed = True
+        ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF
+        nex = (ex & ~WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED
+        if nex != ex:
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ctypes.c_int32(nex).value)
+            changed = True
+        user32.SetLayeredWindowAttributes(hwnd, 0, 0, 2)
+        if resize_wh is not None:
+            rw, rh = resize_wh
+            flags = SWP_NOACTIVATE | SWP_NOZORDER | (SWP_FRAMECHANGED if changed else 0)
+            user32.SetWindowPos(hwnd, 0, -32000, -32000, int(rw), int(rh), flags)
+
+    def grab_client_bgr(hwnd):
+        if not hwnd or not is_hwnd_responsive(hwnd, 350):
+            return None
+        rc = RECT()
+        if not user32.GetClientRect(hwnd, ctypes.byref(rc)):
+            return None
+        w, h = rc.r - rc.l, rc.b - rc.t
+        if w < 32 or h < 32 or w > 4096 or h > 4096:
+            return None
+        hdc = user32.GetDC(0)
+        if not hdc:
+            return None
+        mdc = gdi32.CreateCompatibleDC(hdc)
+        bmp = gdi32.CreateCompatibleBitmap(hdc, w, h)
+        old = gdi32.SelectObject(mdc, bmp)
+        try:
+            ok = user32.PrintWindow(hwnd, mdc, PW_CLIENTONLY_FULL)
+            if not ok:
+                ok = user32.PrintWindow(hwnd, mdc, 2)
+            if not ok:
+                return None
+            bmi = BIH(biSize=40, biWidth=w, biHeight=-h, biPlanes=1, biBitCount=32, biCompression=0)
+            buf = ctypes.create_string_buffer(w * h * 4)
+            if gdi32.GetDIBits(mdc, bmp, 0, h, buf, ctypes.byref(bmi), 0) == 0:
+                return None
+            return np.frombuffer(buf, dtype=np.uint8).reshape(h, w, 4)[:, :, :3].copy()
+        finally:
+            gdi32.SelectObject(mdc, old)
+            gdi32.DeleteObject(bmp)
+            gdi32.DeleteDC(mdc)
+            user32.ReleaseDC(0, hdc)
+
+    # Serialize native WE offscreen capture across processes so two batches never fight over MatterAnimCap
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+    kernel32.ReleaseMutex.argtypes = [ctypes.c_void_p]
+    kernel32.ReleaseMutex.restype = ctypes.c_int
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+
+    mutex = kernel32.CreateMutexW(None, False, "Local\\MatterWeAnimCapMutex")
+    locked = False
+    if mutex:
+        wait_rc = kernel32.WaitForSingleObject(mutex, 120000)
+        locked = wait_rc in (0, 0x80)
+        if not locked:
+            kernel32.CloseHandle(mutex)
+            return {}
+
+    def run_we_ctl_serialized(cmd_args: list, wait_exit: bool = False, timeout_s: float = 4.0) -> bool:
+        ctl_m = kernel32.CreateMutexW(None, False, "Local\\MatterWeControlMutex")
+        ctl_locked = False
+        try:
+            if ctl_m:
+                rc = kernel32.WaitForSingleObject(ctl_m, 4000)
+                ctl_locked = rc in (0, 0x80)
+                if not ctl_locked:
+                    return False
+            if not is_hwnd_responsive(user32.FindWindowW("WPETrayWindow", None), 450):
+                return False
+            if wait_exit:
+                subprocess.run(
+                    cmd_args,
+                    timeout=timeout_s,
+                    creationflags=creationflags,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            else:
+                subprocess.Popen(
+                    cmd_args,
+                    creationflags=creationflags,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            time.sleep(0.12)
+            return True
+        except Exception:
+            return False
+        finally:
+            if ctl_m:
+                if ctl_locked:
+                    try:
+                        kernel32.ReleaseMutex(ctl_m)
+                    except Exception:
+                        pass
+                try:
+                    kernel32.CloseHandle(ctl_m)
+                except Exception:
+                    pass
+
+    cdir = cache_dir()
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    prev_fg = user32.GetForegroundWindow()
+    results = {}
+    opened_any = False
+    prev_thumb = None
+
+    try:
+        for pdir in clean_dirs:
+            if not is_hwnd_responsive(user32.FindWindowW("WPETrayWindow", None), 450):
+                break
+            pj = os.path.join(pdir, "project.json")
+            try:
+                with open(pj, "r", encoding="utf-8", errors="replace") as f:
+                    meta = json.load(f)
+            except Exception:
+                meta = {}
+
+            key = we_cache_key(pdir)
+            ext_path = os.path.join(cdir, key + "_ext.jpg")
+            anim_path = os.path.join(cdir, key + "_anim.webp")
+            none_path = os.path.join(cdir, key + "_anim.none")
+
+            if has_missing_dependency(pdir, meta):
+                _write_anim_none_marker(none_path)
+                if is_valid_still_jpg(ext_path):
+                    results[pdir.lower()] = {"ok": True, "dir": pdir, "path": ext_path, "animPath": "", "quality": "still", "cached": True}
+                continue
+
+            wt = str(meta.get("type") or "").strip().lower()
+            fr = str(meta.get("file") or "").strip().lower()
+            is_web = wt in ("web", "application") or fr.endswith((".html", ".htm"))
+            need_still = force or not is_valid_still_jpg(ext_path)
+            if not need_still and os.path.isfile(ext_path):
+                try:
+                    with Image.open(ext_path) as sim:
+                        if max(sim.size) < 1600:
+                            need_still = True
+                except Exception:
+                    need_still = True
+
+            existing = user32.FindWindowW(None, WIN_NAME)
+            reusing = bool(existing and user32.IsWindow(existing))
+            # Close existing window cleanly before Web/CEF items so CEF never leaks the previous wallpaper's pixels
+            if reusing and is_web:
+                run_we_ctl_serialized([exe, "-control", "closeWallpaper", "-playInWindow", WIN_NAME], wait_exit=True, timeout_s=4.0)
+                t_cl = time.perf_counter()
+                while time.perf_counter() - t_cl < 1.5:
+                    if not user32.FindWindowW(None, WIN_NAME):
+                        break
+                    time.sleep(0.04)
+                time.sleep(0.25)
+                existing = user32.FindWindowW(None, WIN_NAME)
+                reusing = bool(existing and user32.IsWindow(existing))
+
+            prev_thumb = None
+            if reusing:
+                prev_fr = grab_client_bgr(existing)
+                if prev_fr is not None:
+                    prev_thumb = cv2.resize(prev_fr, (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
+                cloak_hwnd(existing, strip_borders=False)
+                time.sleep(0.22)
+
+            if not run_we_ctl_serialized(
+                [
+                    exe, "-control", "openWallpaper", "-file", pj,
+                    "-playInWindow", WIN_NAME,
+                    "-x", "-32000", "-y", "-32000",
+                    "-width", str(RENDER_W), "-height", str(RENDER_H),
+                    "-borderless", "-activate", "0",
+                ],
+                wait_exit=False,
+            ):
+                break
+            opened_any = True
+
+            hwnd = 0
+            t0 = time.perf_counter()
+            while time.perf_counter() - t0 < 4.5:
+                hwnd = user32.FindWindowW(None, WIN_NAME)
+                if hwnd and user32.IsWindow(hwnd):
+                    cloak_hwnd(hwnd, strip_borders=False)
+                    if prev_fg and user32.GetForegroundWindow() == hwnd:
+                        user32.SetForegroundWindow(prev_fg)
+                    break
+                time.sleep(0.02)
+            if not hwnd or not user32.IsWindow(hwnd):
+                continue
+
+            min_wait = 1.1 if is_web else 0.25
+            max_wait = 9.5 if is_web else 4.0
+            req_std = 24.0 if is_web else 10.0
+            req_mean = 12.0 if is_web else 5.0
+            req_edge = 5.0 if is_web else 2.5
+            saw_swap = not reusing
+            ready = False
+
+            while time.perf_counter() - t0 < max_wait:
+                if prev_fg and user32.GetForegroundWindow() == hwnd:
+                    user32.SetForegroundWindow(prev_fg)
+                elapsed = time.perf_counter() - t0
+                if elapsed >= min_wait:
+                    fr = grab_client_bgr(hwnd)
+                    if fr is not None:
+                        m_l, s_l, e_l = _frame_interior_stats(fr)
+                        if not saw_swap:
+                            looks_blank = s_l < 2.5 and m_l < 5.0
+                            looks_changed = False
+                            if prev_thumb is not None:
+                                cur_thumb = cv2.resize(fr, (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
+                                looks_changed = float(np.mean(np.abs(cur_thumb - prev_thumb))) > 16.0
+                            if looks_blank or looks_changed or elapsed >= 2.2:
+                                saw_swap = True
+                        if saw_swap and s_l >= req_std and m_l >= req_mean and e_l >= req_edge:
+                            ready = True
+                            break
+                time.sleep(0.11)
+
+            if not ready:
+                fr = grab_client_bgr(hwnd)
+                if fr is not None:
+                    m_l, s_l, _ = _frame_interior_stats(fr)
+                    if saw_swap and (s_l >= 6.0 or m_l >= 8.0):
+                        ready = True
+            if not ready:
+                continue
+
+            # Extra settle so CEF/Live2D intro animations & loading spinners finish cleanly
+            time.sleep(1.1 if is_web else 0.16)
+            # Enforce exact borderless 1920x1080 client size before recording
+            cloak_hwnd(hwnd, strip_borders=True, resize_wh=(RENDER_W, RENDER_H))
+            time.sleep(0.16)
+
+            # Capture 33 frames at 12fps (~2.75s) and supersample 1920x1080 -> 1280x720 seamless HD WebP loop (2.33s)
+            target_fps = ANIM_TARGET_FPS
+            n_out = ANIM_FRAME_COUNT
+            k_blend = ANIM_BLEND_FRAMES
+            need = n_out + k_blend
+            step_s = 1.0 / target_fps
+            rgb_frames = []
+            best_bgr = None
+            t_rec = time.perf_counter()
+            for fi in range(need):
+                target_t = t_rec + fi * step_s
+                rem = target_t - time.perf_counter()
+                if rem > 0.002:
+                    time.sleep(rem)
+                fr = grab_client_bgr(hwnd)
+                if fr is None:
+                    continue
+                if best_bgr is None:
+                    best_bgr = fr
+                small = cv2.resize(fr, (OUT_W, OUT_H), interpolation=cv2.INTER_AREA)
+                rgb_frames.append(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))
+
+            # If crisp HD still was missing, save directly from the already-1920x1080 frame!
+            if need_still and best_bgr is not None:
+                m_l, s_l, e_l = _frame_interior_stats(best_bgr)
+                if s_l >= 14.0 and m_l >= 6.0 and e_l >= 3.0:
+                    save_jpeg_atomic(ext_path, best_bgr, is_bgr=True, max_dim=1920, quality=92)
+
+            anim_saved = ""
+            if len(rgb_frames) >= 12:
+                f0 = rgb_frames[0].astype(np.float32)
+                span_diffs = []
+                max_px = 0.0
+                for j in range(6, len(rgb_frames), 3):
+                    d = np.abs(rgb_frames[j].astype(np.float32) - f0)
+                    span_diffs.append(float(d.mean()))
+                    mp = float(d.max())
+                    if mp > max_px:
+                        max_px = mp
+                best_span = max(span_diffs) if span_diffs else 0.0
+                if max_px >= 5.0 or best_span >= 0.004:
+                    if _save_seamless_anim_webp(
+                        anim_path,
+                        rgb_frames,
+                        target_fps=target_fps,
+                        n_out=n_out,
+                        k_blend=k_blend,
+                        quality=ANIM_WEBP_QUALITY,
+                        method=ANIM_WEBP_METHOD,
+                    ):
+                        anim_saved = anim_path
+                        if os.path.isfile(none_path):
+                            try:
+                                os.remove(none_path)
+                            except Exception:
+                                pass
+                else:
+                    _write_anim_none_marker(none_path)
+
+            still_ok = ext_path if is_valid_still_jpg(ext_path) else ""
+            if still_ok or anim_saved:
+                results[pdir.lower()] = {
+                    "ok": True,
+                    "dir": pdir,
+                    "path": still_ok,
+                    "animPath": anim_saved,
+                    "quality": "anim" if anim_saved else "still",
+                    "cached": False,
+                }
+    finally:
+        if opened_any:
+            for _attempt in range(2):
+                time.sleep(0.22)
+                run_we_ctl_serialized([exe, "-control", "closeWallpaper", "-playInWindow", WIN_NAME], wait_exit=True, timeout_s=4.5)
+                t_end = time.perf_counter()
+                while time.perf_counter() - t_end < 1.2:
+                    if not user32.FindWindowW(None, WIN_NAME):
+                        break
+                    time.sleep(0.05)
+                if not user32.FindWindowW(None, WIN_NAME):
+                    break
+        if prev_fg and user32.IsWindow(prev_fg):
+            try:
+                cur_fg = user32.GetForegroundWindow()
+                if cur_fg == 0:
+                    user32.SetForegroundWindow(prev_fg)
+            except Exception:
+                pass
+        if mutex:
+            if locked:
+                try:
+                    kernel32.ReleaseMutex(mutex)
+                except Exception:
+                    pass
+            try:
+                kernel32.CloseHandle(mutex)
+            except Exception:
+                pass
+
+    return results
+
+
+def _default_bridge_exe() -> str:
+    local = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    cand = os.path.join(local, "YASB", "data", "Wallpapers", "we-steam-bridge.exe")
+    return cand if os.path.isfile(cand) else ""
+
+
+def run_native_snap_batch(project_dirs: list, we_exe: str = "", bridge_path: str = "") -> dict:
+    """
+    Capture 100%-real native WE still frames invisibly offscreen (`we-steam-bridge.exe snap-we`)
+    for Web/Live2D or complex Scene wallpapers that have no static composite on disk.
+    """
+    clean_dirs = [norm_dir(d) for d in (project_dirs or []) if d and os.path.isfile(os.path.join(norm_dir(d), "project.json"))]
+    if not clean_dirs:
+        return {}
+    bridge = bridge_path if (bridge_path and os.path.isfile(bridge_path)) else _default_bridge_exe()
+    if not bridge:
+        return {}
+    cmd = [bridge]
+    if we_exe and os.path.isfile(we_exe):
+        cmd.extend(["--we-exe", we_exe])
+    cmd.extend(["--snap-dir", cache_dir(), "snap-we", "|".join(clean_dirs)])
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        p = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(35, 12 * len(clean_dirs)),
+            creationflags=creationflags,
+        )
+        raw = (p.stdout or "").strip()
+        if not raw:
+            return {}
+        data = json.loads(raw)
+        res_map = data.get("results") if isinstance(data, dict) else None
+        if not isinstance(res_map, dict):
+            return {}
+        out = {}
+        for k, v in res_map.items():
+            if not isinstance(v, dict) or not v.get("ok"):
+                continue
+            sp = str(v.get("path") or "")
+            if sp and is_valid_still_jpg(sp):
+                out[str(k).lower()] = {
+                    "ok": True,
+                    "dir": str(k),
+                    "path": sp,
+                    "width": int(v.get("width") or 0),
+                    "height": int(v.get("height") or 0),
+                    "quality": "still",
+                    "cached": False,
+                }
+        return out
+    except Exception:
+        return {}
+
+
 def extract_folder_image_asset(project_dir: str):
+    """Find a genuine static wallpaper/background image on disk, strictly skipping Live2D/Spine sprite sheets."""
     best_im = None
     best_score = -1.0
+    skip_tokens = (
+        "mask", "noise", "lut", "icon", "logo", "sprite", "normal",
+        "texture", "live2d", "spine", "atlas", "model", "moc",
+        "particle", "arrow", "cursor", "button", "font", "interaction",
+    )
+    pow2_sizes = {512, 1024, 2048, 4096, 8192}
     for root, _dirs, files in os.walk(project_dir):
+        rel_root = os.path.relpath(root, project_dir).lower().replace("\\", "/")
+        if rel_root != "." and any(k in rel_root for k in ("texture", "live2d", "spine", "model", "atlas", "sprite", "parts")):
+            continue
         for fn in files:
             low = fn.lower()
             if not low.endswith((".png", ".jpg", ".jpeg", ".webp")):
                 continue
             if low.startswith("preview."):
                 continue
-            if any(k in low for k in ("mask", "noise", "lut", "icon", "logo", "sprite", "normal")):
+            if any(k in low for k in skip_tokens):
                 continue
             fp = os.path.join(root, fn)
             try:
@@ -1817,7 +1580,17 @@ def extract_folder_image_asset(project_dir: str):
                     w, h = im.size
                     if max(w, h) < 640 or w * h < 300_000:
                         continue
-                    bonus = 1.6 if any(k in low for k in ("background", "wallpaper", "wall", "bg", "scene")) else 1.0
+                    is_explicit_bg = any(k in low for k in ("background", "wallpaper", "wall", "bg", "scene", "cover"))
+                    # Reject square power-of-2 texture atlases unless explicitly named as a background
+                    if w == h and w in pow2_sizes and not is_explicit_bg:
+                        continue
+                    # Reject sprite sheets / cutouts with transparent backgrounds
+                    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                        rgba = im.convert("RGBA")
+                        small_a = np.asarray(rgba.resize((128, 128), Image.Resampling.BILINEAR))[:, :, 3]
+                        if float((small_a < 235).mean()) > 0.08:
+                            continue
+                    bonus = 1.6 if is_explicit_bg else 1.0
                     score = float(w * h) * bonus
                     if score > best_score:
                         best_score = score
@@ -1827,7 +1600,13 @@ def extract_folder_image_asset(project_dir: str):
     return best_im
 
 
-def extract_one_project(project_dir: str, force: bool = False, we_exe: str = "", keep_open: bool = False) -> dict:
+def extract_one_project(project_dir: str, force: bool = False, allow_native_snap: bool = False, we_exe: str = "", bridge_path: str = "") -> dict:
+    """
+    Build both crisp HD still (`<key>_ext.jpg`) AND seamless animated preview (`<key>_anim.webp`):
+      - Missing-dependency preset -> keep still image + `_anim.none` marker (zero WE launch)
+      - Video -> direct OpenCV HD still + 36-frame seamless 640x360@15fps animated WebP
+      - Scene / Web -> native offscreen WE capture (`MatterAnimCap`) for 100% shader & Live2D parity
+    """
     pdir = norm_dir(project_dir)
     pj = os.path.join(pdir, "project.json")
     if not os.path.isfile(pj):
@@ -1843,51 +1622,80 @@ def extract_one_project(project_dir: str, force: bool = False, we_exe: str = "",
     cdir = cache_dir()
     ext_path = os.path.join(cdir, key + "_ext.jpg")
     anim_path = os.path.join(cdir, key + "_anim.webp")
-    meta_path = os.path.join(cdir, key + "_meta.json")
-    cache_meta = _read_cache_meta(meta_path)
-    prev_quality = str(cache_meta.get("quality") or "")
+    none_path = os.path.join(cdir, key + "_anim.none")
+
+    legacy_meta = os.path.join(cdir, key + "_meta.json")
+    if os.path.isfile(legacy_meta):
+        try:
+            os.remove(legacy_meta)
+        except Exception:
+            pass
+
     pmt = payload_mtime(pdir, meta)
 
-    wtype = str(meta.get("type") or "").strip().lower()
-    frel = str(meta.get("file") or "").strip()
-    is_video = wtype == "video" or frel.lower().endswith((".mp4", ".webm", ".mkv", ".mov", ".avi", ".wmv"))
-    is_web = wtype == "web" or frel.lower().endswith((".html", ".htm"))
-    is_scene_like = (not is_video and not is_web) and (
-        wtype in ("scene", "application", "")
-        or os.path.isfile(os.path.join(pdir, "scene.pkg"))
-        or os.path.isfile(os.path.join(pdir, "gifscene.pkg"))
-    )
-    local_gif = _find_project_gif(pdir, meta)
-    resolved_we = find_we_exe(we_exe)
-    can_invisible_live = is_scene_like and bool(resolved_we) and _is_we_tray_running()
+    has_still = False
+    if os.path.isfile(ext_path):
+        if not force and os.path.getmtime(ext_path) >= pmt and is_valid_still_jpg(ext_path):
+            has_still = True
+        elif not is_valid_still_jpg(ext_path):
+            try:
+                os.remove(ext_path)
+            except Exception:
+                pass
 
-    has_ext = os.path.isfile(ext_path) and os.path.getsize(ext_path) > 5000 and os.path.getmtime(ext_path) >= pmt
-    has_anim = os.path.isfile(anim_path) and os.path.getsize(anim_path) > 8000 and os.path.getmtime(anim_path) >= pmt
-    has_live_hd_cache = has_ext and has_anim and prev_quality == "live_hd"
-    is_lowres = has_anim and _is_lowres_anim(anim_path)
-    recent_live_fail = (time.time() - float(cache_meta.get("liveFailTs") or 0)) < 300.0
-    # Upgrade blurry GIF-upscaled (<=768px) or fallback scene caches to true 1920x1080/1280x720 live_hd!
-    needs_live_upgrade = (
-        can_invisible_live
-        and (((is_lowres or prev_quality == "fallback") and not recent_live_fail) or not has_ext or not has_anim)
-    )
-    can_anim = is_video or is_web or can_invisible_live or (local_gif != "")
+    has_anim = False
+    if os.path.isfile(anim_path):
+        if not force and os.path.getmtime(anim_path) >= pmt and is_valid_anim_webp(anim_path):
+            has_anim = True
+        elif not is_valid_anim_webp(anim_path):
+            try:
+                os.remove(anim_path)
+            except Exception:
+                pass
 
-    # 100% ZERO-POPUP cache check (covers video, web, scene, app!)
-    if not force and has_ext and (has_anim or not can_anim) and not needs_live_upgrade:
-        eff_q = prev_quality or ("extracted" if is_video else ("headless" if is_web else ("fallback" if is_lowres else "live_hd")))
-        if not cache_meta:
-            _write_cache_meta(meta_path, {"quality": eff_q, "pmt": pmt, "ts": time.time()})
+    has_none = (not force) and os.path.isfile(none_path) and os.path.getmtime(none_path) >= pmt
+
+    if has_still and (has_anim or has_none):
         return {
             "ok": True,
             "dir": pdir,
             "path": ext_path,
             "animPath": anim_path if has_anim else "",
-            "quality": eff_q,
+            "quality": "anim" if has_anim else "still",
             "cached": True,
         }
 
-    # 1) Video wallpapers -> 100% file-only OpenCV extraction (2560px still + 1280px 24f animated WebP!)
+    # Missing-dependency presets cannot render in WE; ensure static still & mark non-animatable immediately
+    if has_missing_dependency(pdir, meta):
+        if not has_still:
+            im = extract_folder_image_asset(pdir)
+            if im is None:
+                prev_rel = str(meta.get("preview") or "preview.jpg").strip()
+                prev_p = os.path.join(pdir, prev_rel.replace("/", "\\"))
+                if os.path.isfile(prev_p):
+                    try:
+                        with Image.open(prev_p) as pim:
+                            im = pim.convert("RGB")
+                    except Exception:
+                        im = None
+            if im is not None:
+                dims = save_jpeg_atomic(ext_path, im, is_bgr=False, max_dim=1920, quality=92)
+                has_still = bool(dims and is_valid_still_jpg(ext_path))
+        _write_anim_none_marker(none_path)
+        return {
+            "ok": has_still,
+            "dir": pdir,
+            "path": ext_path if has_still else "",
+            "animPath": "",
+            "quality": "still",
+            "cached": False,
+        }
+
+    wtype = str(meta.get("type") or "").strip().lower()
+    frel = str(meta.get("file") or "").strip()
+    is_video = wtype == "video" or frel.lower().endswith((".mp4", ".webm", ".mkv", ".mov", ".avi", ".wmv"))
+    is_web = wtype == "web" or frel.lower().endswith((".html", ".htm"))
+
     if is_video:
         vid_path = os.path.join(pdir, frel.replace("/", "\\")) if frel else ""
         if not (vid_path and os.path.isfile(vid_path)):
@@ -1899,134 +1707,64 @@ def extract_one_project(project_dir: str, force: bool = False, we_exe: str = "",
                     if sz > best_sz:
                         best_sz = sz
                         vid_path = cand
-        bgr, saved_anim = extract_video_hd_and_anim(vid_path, anim_out_path=anim_path, make_anim=(force or not has_anim))
-        if bgr is not None and max(bgr.shape[0], bgr.shape[1]) >= 480:
-            dims = save_jpeg_atomic(ext_path, bgr, is_bgr=True, max_dim=2560, quality=93) if (force or not has_ext) else (2560, 1440)
-            if dims:
-                _write_cache_meta(meta_path, {"quality": "extracted", "pmt": pmt, "ts": time.time()})
-                return {
-                    "ok": True,
-                    "dir": pdir,
-                    "path": ext_path,
-                    "animPath": saved_anim or (anim_path if has_anim else ""),
-                    "width": dims[0],
-                    "height": dims[1],
-                    "quality": "extracted",
-                    "cached": False,
-                }
-
-    # 2) Web wallpapers (index.html / Canvas / WebGL) -> 100% INVISIBLE headless Chromium CDP capture!
-    if is_web:
-        ok_web, web_ext, web_anim = render_web_headless(
-            pdir,
-            meta,
-            ext_out_path=ext_path,
-            anim_out_path=anim_path,
-        )
-        if ok_web and web_ext and web_anim:
-            _write_cache_meta(meta_path, {"quality": "headless", "pmt": pmt, "ts": time.time()})
-            return {
-                "ok": True,
-                "dir": pdir,
-                "path": web_ext,
-                "animPath": web_anim,
-                "quality": "headless",
-                "cached": False,
-            }
-
-    # 3) Scene / Application wallpapers -> 100% INVISIBLE LWA_ALPHA=0 full-shader D3D11 render
-    #    (true 1920x1080 still + 1280x720 24f animated WebP with rigged 2D puppets, particles & clocks,
-    #    ZERO popup window!), falling back to file-only scene.pkg composite if WE tray isn't running!
-    if is_scene_like:
-        live_errs = []
-        if can_invisible_live:
-            for _attempt in range(2):
-                ok_live, live_ext, live_anim = render_we_live_window(
-                    pj,
-                    ext_out_path=ext_path,
-                    anim_out_path=anim_path,
-                    we_exe=resolved_we,
-                    keep_open=False,
-                    n_frames=24,
-                    cap_w=1920,
-                    cap_h=1080,
-                    anim_max_dim=1280,
-                    err_out=live_errs,
-                )
-                if ok_live and live_ext and live_anim:
-                    _write_cache_meta(meta_path, {"quality": "live_hd", "pmt": pmt, "ts": time.time()})
-                    return {
-                        "ok": True,
-                        "dir": pdir,
-                        "path": live_ext,
-                        "animPath": live_anim,
-                        "quality": "live_hd",
-                        "cached": False,
-                    }
-        # Never clobber a valid existing live_hd cache with a lower-quality fallback!
-        if has_live_hd_cache:
-            return {
-                "ok": True,
-                "dir": pdir,
-                "path": ext_path,
-                "animPath": anim_path,
-                "quality": "live_hd",
-                "cached": True,
-            }
-        im = extract_scene_image(pdir, anim_out_path="" if has_anim else anim_path) if (force or not has_ext) else None
-        if im is not None and max(im.width, im.height) >= 640 and im.width * im.height >= 300_000:
-            save_jpeg_atomic(ext_path, im, is_bgr=False, max_dim=1920, quality=92)
-            has_ext = os.path.isfile(ext_path) and os.path.getsize(ext_path) > 5000
-        has_anim = os.path.isfile(anim_path) and os.path.getsize(anim_path) > 8000
-        if not has_anim and local_gif:
-            got = enhance_local_gif_to_webp(local_gif, anim_path)
-            if got:
-                has_anim = True
-        if has_ext:
-            meta_obj = {"quality": "fallback", "pmt": pmt, "ts": time.time()}
-            if live_errs:
-                meta_obj["liveFailTs"] = time.time()
-                meta_obj["error"] = live_errs[-1]
-            _write_cache_meta(meta_path, meta_obj)
-            return {
-                "ok": True,
-                "dir": pdir,
-                "path": ext_path,
-                "animPath": anim_path if has_anim else "",
-                "quality": "fallback",
-                "cached": False,
-            }
-
-    # 4) Application / Web fallback -> largest HD image asset on disk + enhanced local preview.gif if animated!
-    if not has_ext:
-        im = extract_folder_image_asset(pdir)
-        if im is not None:
-            save_jpeg_atomic(ext_path, im, is_bgr=False, max_dim=1920, quality=92)
-            has_ext = os.path.isfile(ext_path) and os.path.getsize(ext_path) > 5000
-    if not has_anim and local_gif:
-        got = enhance_local_gif_to_webp(local_gif, anim_path)
-        if got:
+        ok_anim, still_saved = extract_video_anim_webp(vid_path, anim_path, ext_path=ext_path, need_still=(not has_still))
+        if still_saved:
+            has_still = True
+        if not has_still:
+            bgr = extract_video_hd_still(vid_path)
+            if bgr is not None and max(bgr.shape[0], bgr.shape[1]) >= 480:
+                dims = save_jpeg_atomic(ext_path, bgr, is_bgr=True, max_dim=1920, quality=92)
+                has_still = bool(dims and is_valid_still_jpg(ext_path))
+        if ok_anim:
             has_anim = True
-    if has_ext or has_anim:
-        _write_cache_meta(meta_path, {"quality": "fallback", "pmt": pmt, "ts": time.time()})
-        return {
-            "ok": True,
-            "dir": pdir,
-            "path": ext_path if has_ext else "",
-            "animPath": anim_path if has_anim else "",
-            "quality": "fallback",
-            "cached": False,
-        }
+            if os.path.isfile(none_path):
+                try:
+                    os.remove(none_path)
+                except Exception:
+                    pass
+        if has_still or has_anim:
+            return {
+                "ok": True,
+                "dir": pdir,
+                "path": ext_path if has_still else "",
+                "animPath": anim_path if has_anim else "",
+                "quality": "anim" if has_anim else "still",
+                "cached": False,
+            }
 
-    return {"ok": False, "dir": pdir, "error": "No HD asset found"}
+    if allow_native_snap:
+        captured = run_native_anim_batch([pdir], we_exe=we_exe, force=force)
+        hit = captured.get(pdir.lower())
+        if hit and hit.get("ok"):
+            return hit
+        if not has_still:
+            snapped = run_native_snap_batch([pdir], we_exe=we_exe, bridge_path=bridge_path)
+            shit = snapped.get(pdir.lower())
+            if shit and shit.get("ok"):
+                return shit
+            if not is_web and not is_video:
+                im = extract_scene_image(pdir) or extract_folder_image_asset(pdir)
+                if im is not None and max(im.width, im.height) >= 640 and im.width * im.height >= 300_000:
+                    dims = save_jpeg_atomic(ext_path, im, is_bgr=False, max_dim=1920, quality=92)
+                    if dims and is_valid_still_jpg(ext_path):
+                        return {"ok": True, "dir": pdir, "path": ext_path, "animPath": "", "width": dims[0], "height": dims[1], "quality": "still", "cached": False}
+
+    return {
+        "ok": False,
+        "dir": pdir,
+        "path": ext_path if has_still else "",
+        "needsNativeSnap": True,
+        "isWeb": is_web,
+        "isVideo": is_video,
+        "error": "Needs native WE capture",
+    }
 
 
 def build_gallery_thumb_one(img_path: str, force: bool = False) -> dict:
     """
-    Build ultra-fast libjpeg-turbo friendly preview caches for local Gallery images
-    (especially giant 5K/6K 10-30MB PNGs that stall Qt's single-threaded libpng decoder!):
-      - <key>_fast.jpg : 960px quality=82 (~65KB, ~1.5ms Qt decode for all peripheral slots!)
-      - <key>_hd.jpg   : 2560px quality=90 (~350KB, ~6ms Qt decode for focused full-1440p hero/wedge!)
+    Build ultra-fast libjpeg-turbo friendly preview caches for local Gallery images:
+      - <key>_fast.jpg : 960px quality=82 (~65KB, ~1.5ms Qt decode for peripheral slots)
+      - <key>_hd.jpg   : 2560px quality=90 (~350KB, ~6ms Qt decode for focused 1440p hero)
     """
     p = norm_file_path(img_path)
     if not os.path.isfile(p):
@@ -2056,7 +1794,6 @@ def build_gallery_thumb_one(img_path: str, force: bool = False) -> dict:
             "cached": True,
         }
 
-    # Single-pass fast C++ SIMD decode via OpenCV (Unicode-safe via np.fromfile), PIL fallback
     bgr = None
     try:
         buf = np.fromfile(p, dtype=np.uint8)
@@ -2079,7 +1816,6 @@ def build_gallery_thumb_one(img_path: str, force: bool = False) -> dict:
         if os.path.isfile(fast_p):
             return {"ok": True, "path": p, "fastPath": fast_p, "hdPath": out_hd, "cached": False}
 
-    # PIL fallback (AVIF/HEIC/TIFF/exotic PNGs)
     try:
         from PIL import ImageOps
         with Image.open(p) as im:
@@ -2104,14 +1840,16 @@ def build_gallery_thumb_one(img_path: str, force: bool = False) -> dict:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--batch", default="", help="Pipe-separated WE project directories to extract HD previews for")
-    parser.add_argument("--extract", default="", help="Single WE project directory to extract")
-    parser.add_argument("--we-exe", default="", help="Path to wallpaper64.exe for live cloaked scene rendering")
+    parser.add_argument("--batch", default="", help="Pipe-separated WE project directories to extract static unfocused stills for")
+    parser.add_argument("--extract", default="", help="Single WE project directory to extract static unfocused still for")
+    parser.add_argument("--we-exe", default="", help="Wallpaper Engine executable path for native offscreen web/scene still snap")
+    parser.add_argument("--bridge", default="", help="Path to we-steam-bridge.exe")
     parser.add_argument("--enhance-ws", default="", help="Workshop ID to 3x-upscale & de-dither Steam preview GIF for")
     parser.add_argument("--enhance-url", default="", help="Steam preview GIF URL paired with --enhance-ws")
     parser.add_argument("--gallery-thumbs", default="", help="Path to newline-separated list file of local Gallery images to cache fast/HD JPEG thumbnails for")
     parser.add_argument("--prune-gallery", action="store_true", help="Remove orphaned gallery_thumbs not present in the --gallery-thumbs list")
     parser.add_argument("--prune-we", default="", help="Pipe-separated list of ALL currently installed WE project dirs to prune orphaned we_hd_previews")
+    parser.add_argument("--max-native", type=int, default=0, help="Max Scene/Web native WE captures per batch run (0 = unlimited)")
     parser.add_argument("--force", action="store_true", help="Force re-extraction even if cached")
     args = parser.parse_args()
 
@@ -2132,64 +1870,69 @@ def main():
                     r = fut.result()
                     if r.get("ok"):
                         results[norm_file_path(r["path"]).lower()] = r
-            pruned = 0
             valid_keys = {file_cache_key(p) for p in paths} if args.prune_gallery else set()
             pruned = prune_orphaned_by_keys(gallery_thumb_dir(), valid_keys, max_bytes=60 * 1024 * 1024)
             res = {"ok": True, "count": len(results), "pruned": pruned, "results": results}
         elif args.prune_we and not args.batch:
             valid_dirs = [d.strip() for d in args.prune_we.split("|") if d.strip()]
             valid_keys = {we_cache_key(d) for d in valid_dirs}
-            pruned = prune_orphaned_by_keys(cache_dir(), valid_keys, max_bytes=120 * 1024 * 1024)
+            pruned = prune_orphaned_by_keys(cache_dir(), valid_keys, max_bytes=360 * 1024 * 1024, validate_we=True)
             res = {"ok": True, "pruned": pruned}
         elif args.extract:
-            res = extract_one_project(args.extract, force=args.force, we_exe=args.we_exe)
+            res = extract_one_project(args.extract, force=args.force, allow_native_snap=True, we_exe=args.we_exe, bridge_path=args.bridge)
         elif args.batch:
             dirs = [d.strip() for d in args.batch.split("|") if d.strip()]
             results = {}
-            resolved_we = find_we_exe(args.we_exe)
-            # Split parallel file/headless items (video/web) from sequential invisible D3D11 scene renders
-            parallel_dirs = []
-            scene_dirs = []
-            for d in dirs:
-                pj = os.path.join(norm_dir(d), "project.json")
-                wt = ""
-                frel = ""
-                try:
-                    with open(pj, "r", encoding="utf-8", errors="replace") as f:
-                        m = json.load(f)
-                        wt = str(m.get("type") or "").strip().lower()
-                        frel = str(m.get("file") or "").strip().lower()
-                except Exception:
-                    pass
-                if wt in ("video", "web") or frel.endswith((".mp4", ".webm", ".mkv", ".mov", ".avi", ".wmv", ".html", ".htm")):
-                    parallel_dirs.append(d)
+            need_native = []
+            dir_order = {norm_dir(d).lower(): idx for idx, d in enumerate(dirs)}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                futs = {ex.submit(extract_one_project, d, args.force, False, args.we_exe, args.bridge): d for d in dirs}
+                for fut in concurrent.futures.as_completed(futs):
+                    r = fut.result()
+                    if r.get("ok"):
+                        results[norm_dir(r["dir"]).lower()] = r
+                    elif r.get("needsNativeSnap") and r.get("dir"):
+                        need_native.append(r["dir"])
+            need_native.sort(key=lambda d: dir_order.get(norm_dir(d).lower(), 999999))
+            has_more = False
+            remaining = 0
+            if need_native:
+                if args.max_native > 0 and len(need_native) > args.max_native:
+                    batch_native = need_native[:args.max_native]
+                    has_more = True
+                    remaining = len(need_native) - len(batch_native)
                 else:
-                    scene_dirs.append(d)
-
-            if parallel_dirs:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-                    futs = {ex.submit(extract_one_project, d, args.force, resolved_we, False): d for d in parallel_dirs}
-                    for fut in concurrent.futures.as_completed(futs):
-                        r = fut.result()
-                        if r.get("ok"):
-                            results[norm_dir(r["dir"]).lower()] = r
-
-            for d in scene_dirs:
-                r = extract_one_project(d, args.force, resolved_we, False)
-                if r.get("ok"):
-                    results[norm_dir(r["dir"]).lower()] = r
-
-            pruned = 0
-            if args.prune_we:
-                valid_dirs = [d.strip() for d in args.prune_we.split("|") if d.strip()]
-                valid_keys = {we_cache_key(d) for d in valid_dirs}
-                pruned = prune_orphaned_by_keys(cache_dir(), valid_keys, max_bytes=120 * 1024 * 1024)
-            else:
-                pruned = prune_orphaned_by_keys(cache_dir(), set(), max_bytes=120 * 1024 * 1024)
-
-            res = {"ok": True, "count": len(results), "pruned": pruned, "results": results}
+                    batch_native = need_native
+                captured = run_native_anim_batch(batch_native, we_exe=args.we_exe, force=args.force)
+                for k, v in captured.items():
+                    results[k] = v
+                # Fallback to static scene.pkg extraction for any non-web item missing its still if WE wasn't running
+                for d in batch_native:
+                    dk = norm_dir(d).lower()
+                    if dk in results:
+                        continue
+                    ep = os.path.join(cache_dir(), we_cache_key(d) + "_ext.jpg")
+                    if is_valid_still_jpg(ep):
+                        continue
+                    pj = os.path.join(norm_dir(d), "project.json")
+                    try:
+                        meta = json.load(open(pj, "r", encoding="utf-8", errors="replace"))
+                    except Exception:
+                        meta = {}
+                    wt = str(meta.get("type") or "").strip().lower()
+                    fr = str(meta.get("file") or "").strip().lower()
+                    if wt == "web" or fr.endswith((".html", ".htm")):
+                        continue
+                    im = extract_scene_image(norm_dir(d)) or extract_folder_image_asset(norm_dir(d))
+                    if im is not None and max(im.width, im.height) >= 640 and im.width * im.height >= 300_000:
+                        dims = save_jpeg_atomic(ep, im, is_bgr=False, max_dim=1920, quality=92)
+                        if dims and is_valid_still_jpg(ep):
+                            results[dk] = {"ok": True, "dir": norm_dir(d), "path": ep, "animPath": "", "width": dims[0], "height": dims[1], "quality": "still", "cached": False}
+            valid_keys = {we_cache_key(d.strip()) for d in args.prune_we.split("|") if d.strip()} if args.prune_we else set()
+            pruned = prune_orphaned_by_keys(cache_dir(), valid_keys, max_bytes=360 * 1024 * 1024, validate_we=True)
+            res = {"ok": True, "count": len(results), "pruned": pruned, "hasMore": has_more, "remaining": remaining, "results": results}
         else:
-            res = {"ok": False, "error": "Specify --batch, --extract, or --gallery-thumbs"}
+            res = {"ok": False, "error": "Specify --batch, --extract, --prune-we, --enhance-ws, or --gallery-thumbs"}
     except Exception as ex:
         res = {"ok": False, "error": str(ex)}
 

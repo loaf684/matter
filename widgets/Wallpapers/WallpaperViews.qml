@@ -41,19 +41,316 @@ Item {
     signal openContextMenu(var item, real sx, real sy)
     signal loadMoreNeeded()
     signal backgroundClicked()
+    signal liveGeomTick()
 
     readonly property real dpr: Math.max(1.0, Screen.devicePixelRatio || 1.0)
     readonly property int totalCount: items ? items.length : 0
     readonly property int safeIndex: totalCount > 0 ? Math.max(0, Math.min(totalCount - 1, selectedIndex)) : -1
     readonly property var activeItem: (safeIndex >= 0 && items && safeIndex < items.length) ? items[safeIndex] : null
+    readonly property bool focusedLiveNativeReady: activeVisible
+        && desktopMode
+        && activeItem !== null
+        && activeItem.kind === "we"
+        && String(activeItem.path || "") !== ""
+        && wallpapers.livePreviewOwner === "desktop"
+        && wallpapers.livePreviewReady
+        && wallpapers.normalizePath(activeItem.path) === wallpapers.livePreviewProjectPath
+
+    readonly property bool cameraMoving: {
+        if (!activeVisible || !stageMounted || totalCount <= 0)
+            return false
+        if (viewMode === "slices" || viewMode === "carousel")
+            return Math.abs(safeIndex - slicesStage.scrollPos) > 0.012
+        if (viewMode === "radial")
+            return Math.abs(radialStage.targetScrollIdx - radialStage.scrollPos) > 0.012
+        if (viewMode === "hex")
+            return Math.abs(hexStage.targetTopRow - hexStage.scrollRow) > 0.012
+        if (viewMode === "wall")
+            return Math.abs(wallStage.targetTopRow - wallStage.scrollRow) > 0.012
+        if (viewMode === "mosaic")
+            return Math.abs(safeIndex - mosaicStage.scrollPos) > 0.012
+        if (viewMode === "coverflow")
+            return Math.abs(safeIndex - coverStage.scrollPos) > 0.012
+        return false
+    }
+
+    property bool _scrollHold: false
+    readonly property bool animPaused: !activeVisible || !stageMounted || cameraMoving || _scrollHold
+
+    Timer {
+        id: scrollResumeTimer
+        interval: 150
+        repeat: false
+        onTriggered: views._scrollHold = false
+    }
+
+    function markScrolling() {
+        _scrollHold = true
+        scrollResumeTimer.restart()
+    }
+
+    onCameraMovingChanged: {
+        if (cameraMoving) {
+            _scrollHold = true
+            scrollResumeTimer.stop()
+        } else if (_scrollHold) {
+            scrollResumeTimer.restart()
+        }
+    }
+
+    readonly property string radialSourceLabel: {
+        const picked = Array.isArray(wallpapers.desktopSources) ? wallpapers.desktopSources : []
+        if (picked.length === 0 || wallpapers.desktopSourcesAllOn())
+            return qsTr("ALL WALLPAPERS")
+        if (picked.length === 1) {
+            const id = picked[0]
+            if (id === "we") return qsTr("INSTALLED WE")
+            if (id === "favorites") return qsTr("FAVORITES")
+            if (id === "gallery") return qsTr("GALLERY")
+            if (id === "wallhaven") return qsTr("WALLHAVEN")
+            if (id === "we_workshop") return qsTr("WE TRENDING")
+            return String(id).toUpperCase()
+        }
+        if (picked.length === 2) {
+            const shortOf = id => id === "we" ? qsTr("WE")
+                : id === "favorites" ? qsTr("FAV")
+                : id === "gallery" ? qsTr("GAL")
+                : id === "wallhaven" ? qsTr("WH")
+                : id === "we_workshop" ? qsTr("TREND")
+                : String(id).toUpperCase()
+            return shortOf(picked[0]) + " · " + shortOf(picked[1])
+        }
+        return qsTr("%1 SOURCES").arg(picked.length)
+    }
+
+    readonly property bool focusedGeomReady: {
+        if (!activeVisible || !stageMounted || animPaused || safeIndex < 0 || totalCount <= 0 || width < 64 || height < 64)
+            return false
+        if (viewMode === "slices" || viewMode === "carousel")
+            return Math.abs(safeIndex - slicesStage.scrollPos) < 0.35
+        if (viewMode === "radial")
+            return Math.abs(radialStage.targetScrollIdx - radialStage.scrollPos) < 0.32
+        if (viewMode === "hex") {
+            const cols = Math.max(1, hexStage.cols)
+            const relRow = Math.floor(safeIndex / cols) - hexStage.scrollRow
+            return relRow >= -0.25 && relRow <= hexStage.rows - 0.65
+        }
+        if (viewMode === "wall") {
+            const cols = Math.max(1, wallStage.cols)
+            const relRow = Math.floor(safeIndex / cols) - wallStage.scrollRow
+            return relRow >= -0.25 && relRow <= wallStage.rows - 0.65
+        }
+        if (viewMode === "mosaic")
+            return Math.abs(safeIndex - mosaicStage.scrollPos) < 0.35
+        if (viewMode === "coverflow")
+            return Math.abs(safeIndex - coverStage.scrollPos) < 0.14
+        return false
+    }
+
+    onViewModeChanged: {
+        _scrollHold = false
+        scrollResumeTimer.stop()
+        liveGeomTick()
+    }
+    onSliceSkewChanged: liveGeomTick()
+    onSliceRoundCornersChanged: liveGeomTick()
+    onSlicePresetChanged: liveGeomTick()
+    onHexRadiusChanged: liveGeomTick()
+    onHexArcChanged: liveGeomTick()
+    onWidthChanged: liveGeomTick()
+    onHeightChanged: liveGeomTick()
+
+    function computeFocusedLiveGeom(): var {
+        if (!activeVisible || !stageMounted || animPaused || safeIndex < 0 || totalCount <= 0 || width < 64 || height < 64)
+            return null
+        const origin = mapToGlobal(0, 0)
+        const s = dpr
+
+        if (viewMode === "slices" || viewMode === "carousel") {
+            const u = safeIndex - slicesStage.scrollPos
+            if (Math.abs(u) >= 0.35)
+                return null
+            const sk = slicesStage.skewPx
+            const bw = slicesStage.cardBodyW(u)
+            const cw = bw + sk
+            const ch = slicesStage.stripH
+            const cx = slicesStage.cardCenterX(u)
+            const lx = cx - cw * 0.5
+            const ly = Math.round((slicesStage.height - ch) * 0.5)
+            if (sk <= 0.5) {
+                const rad = sliceRoundCorners ? Math.round((12 + 4 * focusWeight(u)) * s) : 0
+                return {
+                    x: Math.round((origin.x + lx + 1) * s),
+                    y: Math.round((origin.y + ly + 1) * s),
+                    w: Math.round((cw - 2) * s),
+                    h: Math.round((ch - 2) * s),
+                    radius: rad,
+                    aboveAnchor: false
+                }
+            }
+            return {
+                x: Math.round((origin.x + lx) * s),
+                y: Math.round((origin.y + ly) * s),
+                w: Math.round(cw * s),
+                h: Math.round(ch * s),
+                radius: 0,
+                poly: [
+                    [Math.round((sk + 1) * s), Math.round(1 * s)],
+                    [Math.round((cw - 1) * s), Math.round(1 * s)],
+                    [Math.round((cw - sk - 1) * s), Math.round((ch - 1) * s)],
+                    [Math.round(1 * s), Math.round((ch - 1) * s)]
+                ],
+                aboveAnchor: false
+            }
+        }
+
+        if (viewMode === "radial") {
+            const u = radialStage.targetScrollIdx - radialStage.scrollPos
+            if (Math.abs(u) >= 0.32)
+                return null
+            const midDeg = radialStage.wedgeCenterDeg(u)
+            // Expand slightly (+0.18 deg) under opaque neighboring wedges so AA borders never show a seam
+            const hs = radialStage.wedgeSpanDeg(u) * 0.5 + 0.18
+            const a0 = (midDeg - hs) * Math.PI / 180.0
+            const a1 = (midDeg + hs) * Math.PI / 180.0
+            const hx = radialStage.hubX
+            const hy = radialStage.hubY
+            const R = radialStage.fanRadius
+            const rawPts = [[hx, hy]]
+            const steps = 24
+            for (let i = 0; i <= steps; i++) {
+                const ang = a0 + (a1 - a0) * (i / steps)
+                rawPts.push([hx + Math.cos(ang) * R, hy + Math.sin(ang) * R])
+            }
+            const bx = 0
+            const by = 0
+            const bw = Math.max(64, width)
+            const bh = Math.max(64, height)
+            const poly = []
+            for (let i = 0; i < rawPts.length; i++)
+                poly.push([Math.round((rawPts[i][0] - bx) * s), Math.round((rawPts[i][1] - by) * s)])
+            return {
+                x: Math.round((origin.x + bx) * s),
+                y: Math.round((origin.y + by) * s),
+                w: Math.round(bw * s),
+                h: Math.round(bh * s),
+                radius: 0,
+                poly: poly,
+                aboveAnchor: false
+            }
+        }
+
+        if (viewMode === "hex") {
+            const cols = Math.max(1, hexStage.cols)
+            const rIdx = Math.floor(safeIndex / cols)
+            const cIdx = safeIndex % cols
+            const relRow = rIdx - hexStage.scrollRow
+            if (relRow < -0.25 || relRow > hexStage.rows - 0.65)
+                return null
+            const lx = Math.round(hexStage.tileX(rIdx, cIdx))
+            const ly = hexStage.tileY(rIdx, cIdx)
+            const sc = 1.09
+            const sw = hexStage.hexW * sc
+            const sh = hexStage.hexH * sc
+            const sx = lx + (hexStage.hexW - sw) * 0.5
+            const sy = ly + (hexStage.hexH - sh) * 0.5
+            return {
+                x: Math.round((origin.x + sx) * s),
+                y: Math.round((origin.y + sy) * s),
+                w: Math.round(sw * s),
+                h: Math.round(sh * s),
+                radius: 0,
+                poly: [
+                    [Math.round(sw * 0.5 * s), Math.round(2 * s)],
+                    [Math.round((sw - 2) * s), Math.round(sh * 0.25 * s)],
+                    [Math.round((sw - 2) * s), Math.round(sh * 0.75 * s)],
+                    [Math.round(sw * 0.5 * s), Math.round((sh - 2) * s)],
+                    [Math.round(2 * s), Math.round(sh * 0.75 * s)],
+                    [Math.round(2 * s), Math.round(sh * 0.25 * s)]
+                ],
+                aboveAnchor: false
+            }
+        }
+
+        if (viewMode === "wall") {
+            const cols = Math.max(1, wallStage.cols)
+            const rIdx = Math.floor(safeIndex / cols)
+            const cIdx = safeIndex % cols
+            const relRow = rIdx - wallStage.scrollRow
+            if (relRow < -0.25 || relRow > wallStage.rows - 0.65)
+                return null
+            const lx = Math.round(wallStage.originX + cIdx * (wallStage.cardW + wallStage.gap))
+            const ly = wallStage.originY + relRow * (wallStage.cardH + wallStage.gap)
+            const sc = 1.04
+            const sw = wallStage.cardW * sc
+            const sh = wallStage.cardH * sc
+            const sx = lx + (wallStage.cardW - sw) * 0.5
+            const sy = ly + (wallStage.cardH - sh) * 0.5
+            return {
+                x: Math.round((origin.x + sx + 1) * s),
+                y: Math.round((origin.y + sy + 1) * s),
+                w: Math.round((sw - 2) * s),
+                h: Math.round((sh - 2) * s),
+                radius: Math.round(12 * sc * s),
+                aboveAnchor: false
+            }
+        }
+
+        if (viewMode === "mosaic") {
+            const u = safeIndex - mosaicStage.scrollPos
+            if (Math.abs(u) >= 0.35)
+                return null
+            const cell = mosaicStage.voronoiLayout && mosaicStage.voronoiLayout.map
+                ? mosaicStage.voronoiLayout.map[safeIndex] : null
+            if (!cell || !cell.closedPts || cell.closedPts.length < 4)
+                return null
+            const poly = []
+            const count = cell.closedPts.length - 1
+            for (let i = 0; i < count; i++)
+                poly.push([Math.round(cell.closedPts[i].x * s), Math.round(cell.closedPts[i].y * s)])
+            return {
+                x: Math.round((origin.x + mosaicStage.boxX + cell.minX) * s),
+                y: Math.round((origin.y + mosaicStage.boxY + cell.minY) * s),
+                w: Math.round(cell.w * s),
+                h: Math.round(cell.h * s),
+                radius: 0,
+                poly: poly,
+                aboveAnchor: false
+            }
+        }
+
+        if (viewMode === "coverflow") {
+            const u = safeIndex - coverStage.scrollPos
+            if (Math.abs(u) >= 0.14)
+                return null
+            const cw = coverStage.cardW
+            const ch = coverStage.cardH
+            const lx = (coverStage.width - cw) * 0.5 + coverStage.cfOffsetX(u)
+            const ly = (coverStage.height - ch) * 0.5
+            return {
+                x: Math.round((origin.x + lx + 1) * s),
+                y: Math.round((origin.y + ly + 1) * s),
+                w: Math.round((cw - 2) * s),
+                h: Math.round((ch - 2) * s),
+                radius: Math.round(16 * s),
+                aboveAnchor: false
+            }
+        }
+
+        return null
+    }
 
     onActiveItemChanged: {
         if (activeVisible && activeItem && activeItem.kind === "we_workshop")
             wallpapers.requestWorkshopEnhance(activeItem)
     }
     onActiveVisibleChanged: {
-        if (activeVisible && activeItem && activeItem.kind === "we_workshop")
+        if (!activeVisible) {
+            _scrollHold = false
+            scrollResumeTimer.stop()
+        } else if (activeItem && activeItem.kind === "we_workshop") {
             wallpapers.requestWorkshopEnhance(activeItem)
+        }
     }
 
     readonly property real stripBottomY: {
@@ -143,26 +440,7 @@ Item {
     function itemAnimUrl(it: var): string {
         if (!it)
             return ""
-        void wallpapers.wsEnhRev
-        // Installed WE items: play real 1440px HD animated WebP (_anim.webp)
-        if (it.animPreviewPath && it.animPreviewPath !== "")
-            return wallpapers.pathToFileUrl(it.animPreviewPath) + _revSuffix(it)
-        // Steam Workshop items always play the Workshop's own preview (never the installed HD preview)
-        if (it.kind === "we_workshop") {
-            const enhAnim = wallpapers.wsEnhancedAnimForId(it.wsId)
-            if (enhAnim !== "")
-                return wallpapers.pathToFileUrl(enhAnim)
-            if (it.fullUrl && it.fullUrl !== "")
-                return String(it.fullUrl)
-            return ""
-        }
-        // Fallback if an installed WE item hasn't been extracted yet and previewPath itself is animated
-        if (!(it.hdPreviewPath && it.hdPreviewPath !== "") && it.previewIsGif) {
-            const p = String(it.previewPath || "").toLowerCase()
-            if (p.endsWith(".gif") || p.endsWith(".webp"))
-                return wallpapers.pathToFileUrl(it.previewPath)
-        }
-        return ""
+        return wallpapers.weAnimUrlOf(it)
     }
 
     function itemIsAnimatedGif(it: var): bool {
@@ -197,25 +475,6 @@ Item {
 
     function coverMatrix(iw: real, ih: real, tw: real, th: real): matrix4x4 {
         return coverMatrixRect(iw, ih, 0, 0, tw, th)
-    }
-
-    function coverMatrixZoom(iw: real, ih: real, tw: real, th: real, zoom: real, panX: real, panY: real): matrix4x4 {
-        if (iw <= 0 || ih <= 0 || tw <= 0 || th <= 0)
-            return Qt.matrix4x4()
-        const z = Math.max(1.0, zoom)
-        const sc = Math.max((tw * dpr) / iw, (th * dpr) / ih) * z
-        const drawnW = (iw / dpr) * sc
-        const drawnH = (ih / dpr) * sc
-        const maxPanX = Math.max(0.0, (drawnW - tw) * 0.5)
-        const maxPanY = Math.max(0.0, (drawnH - th) * 0.5)
-        const ox = (tw - drawnW) * 0.5 + panX * maxPanX
-        const oy = (th - drawnH) * 0.5 + panY * maxPanY
-        return Qt.matrix4x4(
-            sc, 0, 0, ox,
-            0, sc, 0, oy,
-            0, 0, 1, 0,
-            0, 0, 0, 1
-        )
     }
 
     function coverMatrixRect(iw: real, ih: real, rx: real, ry: real, rw: real, rh: real): matrix4x4 {
@@ -263,59 +522,10 @@ Item {
         while (Math.abs(_wheelAccum) >= threshold) {
             const dir = _wheelAccum < 0 ? 1 : -1
             _wheelAccum -= (dir < 0 ? threshold : -threshold)
+            markScrolling()
             stepBy(dir * stepUnits)
         }
         event.accepted = true
-    }
-
-    // Subtle 60fps GPU Ken Burns breathing/drift for focused scene-type WE wallpapers (1920x1080 Full-HD)
-    component LiveMotion: Item {
-        id: lm
-
-        property bool active: false
-        property real zoom: 1.0
-        property real panX: 0.0
-        property real panY: 0.0
-
-        visible: false
-        width: 0
-        height: 0
-
-        onActiveChanged: {
-            if (!active) {
-                lmZoomSeq.stop()
-                lmPanXSeq.stop()
-                lmPanYSeq.stop()
-                zoom = 1.0
-                panX = 0.0
-                panY = 0.0
-            } else {
-                lmZoomSeq.restart()
-                lmPanXSeq.restart()
-                lmPanYSeq.restart()
-            }
-        }
-
-        SequentialAnimation {
-            id: lmZoomSeq
-            loops: Animation.Infinite
-            NumberAnimation { target: lm; property: "zoom"; from: 1.0; to: 1.075; duration: 4800; easing.type: Easing.InOutSine }
-            NumberAnimation { target: lm; property: "zoom"; from: 1.075; to: 1.015; duration: 4800; easing.type: Easing.InOutSine }
-        }
-        SequentialAnimation {
-            id: lmPanXSeq
-            loops: Animation.Infinite
-            NumberAnimation { target: lm; property: "panX"; from: 0.0; to: 0.62; duration: 4200; easing.type: Easing.InOutSine }
-            NumberAnimation { target: lm; property: "panX"; from: 0.62; to: -0.62; duration: 6400; easing.type: Easing.InOutSine }
-            NumberAnimation { target: lm; property: "panX"; from: -0.62; to: 0.0; duration: 4200; easing.type: Easing.InOutSine }
-        }
-        SequentialAnimation {
-            id: lmPanYSeq
-            loops: Animation.Infinite
-            NumberAnimation { target: lm; property: "panY"; from: 0.0; to: -0.45; duration: 3600; easing.type: Easing.InOutSine }
-            NumberAnimation { target: lm; property: "panY"; from: -0.45; to: 0.45; duration: 5800; easing.type: Easing.InOutSine }
-            NumberAnimation { target: lm; property: "panY"; from: 0.45; to: 0.0; duration: 3600; easing.type: Easing.InOutSine }
-        }
     }
 
     // ── Reusable HiDPI Rounded Card Renderer (direct Image -> ShapePath.fillItem, MultiEffect HD Anim) ─
@@ -325,6 +535,7 @@ Item {
         property var itemData: null
         property bool focused: false
         property bool allowHiRes: true
+        property bool allowAnim: true
         property bool activeStage: true
         property real radius: 14
         property color borderColor: Qt.alpha("#FFFFFF", 0.22)
@@ -333,21 +544,18 @@ Item {
         property int decodeW: 720
         property int decodeH: 405
 
+        readonly property bool liveHole: focused && allowHiRes && views.focusedLiveNativeReady
         readonly property string animSource: itemData ? views.itemAnimUrl(itemData) : ""
-        readonly property bool isGif: focused && allowHiRes && animSource !== ""
-        readonly property bool isLiveScene: focused && allowHiRes && !isGif && views.itemIsLiveWe(itemData)
+        readonly property bool isGif: allowAnim && animSource !== ""
         readonly property string imgSource: itemData ? views.itemThumbUrl(itemData) : ""
         readonly property string fastSource: itemData ? views.itemFastThumbUrl(itemData) : ""
-
-        LiveMotion {
-            id: rcmMotion
-            active: views.activeVisible && rcm.activeStage && rcm.isLiveScene
-        }
 
         Rectangle {
             anchors.fill: parent
             radius: rcm.radius
             color: "#0C101A"
+            opacity: rcm.liveHole ? 0.0 : 1.0
+            Behavior on opacity { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
         }
 
         // Permanent invariant fast thumbnail — never flushes texture on focus change!
@@ -363,7 +571,7 @@ Item {
 
         Shape {
             anchors.fill: parent
-            opacity: fastImg.status === Image.Ready ? 1.0 : 0.0
+            opacity: (!rcm.liveHole && fastImg.status === Image.Ready) ? 1.0 : 0.0
             visible: opacity > 0.004
             preferredRendererType: Shape.CurveRenderer
             Behavior on opacity { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
@@ -376,11 +584,11 @@ Item {
             }
         }
 
-        // Full-res HD upgrade on focus (with smooth GPU Ken Burns breathing for scene WE items!)
+        // Full-res HD upgrade on focus (stays sharp while paused/scrolling and fades out for native LiveHost!)
         Image {
             id: hiImg
             visible: false
-            source: (rcm.focused && rcm.allowHiRes && !rcm.isGif && rcm.imgSource !== "") ? rcm.imgSource : ""
+            source: (rcm.focused && rcm.allowHiRes && rcm.imgSource !== "") ? rcm.imgSource : ""
             sourceSize: views.decodeSize(1600, 900)
             smooth: true
             asynchronous: true
@@ -389,7 +597,7 @@ Item {
 
         Shape {
             anchors.fill: parent
-            opacity: (hiImg.status === Image.Ready && hiImg.source.toString() !== "") ? 1.0 : 0.0
+            opacity: (!rcm.liveHole && hiImg.status === Image.Ready && hiImg.source.toString() !== "") ? 1.0 : 0.0
             visible: opacity > 0.004
             preferredRendererType: Shape.CurveRenderer
             Behavior on opacity { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
@@ -397,29 +605,57 @@ Item {
             ShapePath {
                 strokeColor: "transparent"
                 fillItem: hiImg
-                fillTransform: rcm.isLiveScene
-                    ? views.coverMatrixZoom(hiImg.implicitWidth, hiImg.implicitHeight, rcm.width, rcm.height, rcmMotion.zoom, rcmMotion.panX, rcmMotion.panY)
-                    : views.coverMatrix(hiImg.implicitWidth, hiImg.implicitHeight, rcm.width, rcm.height)
+                fillTransform: views.coverMatrix(hiImg.implicitWidth, hiImg.implicitHeight, rcm.width, rcm.height)
                 PathRectangle { width: rcm.width; height: rcm.height; radius: rcm.radius }
             }
         }
 
-        // Live HD animated WebP playback via MultiEffect mask (ticks every frame at 60fps on Qt 6.12!)
+        // Live animated WebP playback via MultiEffect mask (pauses & drops FBOs while scrolling; resumes when stopped!)
         Loader {
             anchors.fill: parent
             active: views.activeVisible && rcm.activeStage && rcm.isGif && rcm.animSource !== ""
             sourceComponent: Item {
+                id: rcmAnimRoot
                 anchors.fill: parent
+
+                property string latchedSrc: ""
+                function syncSrc() {
+                    if (!views.animPaused && latchedSrc !== rcm.animSource)
+                        latchedSrc = rcm.animSource
+                }
+                Component.onCompleted: syncSrc()
+                Connections {
+                    target: views
+                    function onAnimPausedChanged() { rcmAnimRoot.syncSrc() }
+                }
+                Connections {
+                    target: rcm
+                    function onAnimSourceChanged() { rcmAnimRoot.syncSrc() }
+                }
+
+                readonly property bool animActive: views.activeVisible
+                    && rcm.activeStage
+                    && !views.animPaused
+                    && !rcm.liveHole
+                    && latchedSrc !== ""
+                    && latchedSrc === rcm.animSource
+
                 Item {
                     id: rcmAnimWrap
                     anchors.fill: parent
                     visible: false
+                    layer.enabled: rcmAnimRoot.animActive
+                    layer.smooth: true
+                    layer.textureSize: Qt.size(
+                        Math.min(1280, Math.max(320, Math.round(rcm.width * views.dpr))),
+                        Math.min(720, Math.max(180, Math.round(rcm.height * views.dpr)))
+                    )
                     AnimatedImage {
                         id: rcmAnimImg
                         anchors.fill: parent
-                        source: rcm.animSource
+                        source: rcmAnimRoot.latchedSrc
                         fillMode: Image.PreserveAspectCrop
-                        playing: true
+                        playing: rcmAnimRoot.animActive
                         smooth: true
                         asynchronous: true
                         cache: false
@@ -429,8 +665,12 @@ Item {
                     id: rcmMaskWrap
                     anchors.fill: parent
                     visible: false
-                    layer.enabled: true
+                    layer.enabled: rcmAnimRoot.animActive
                     layer.smooth: true
+                    layer.textureSize: Qt.size(
+                        Math.min(1280, Math.max(256, Math.round(rcm.width * views.dpr))),
+                        Math.min(720, Math.max(144, Math.round(rcm.height * views.dpr)))
+                    )
                     Shape {
                         anchors.fill: parent
                         preferredRendererType: Shape.CurveRenderer
@@ -443,13 +683,14 @@ Item {
                 }
                 MultiEffect {
                     anchors.fill: parent
-                    source: rcmAnimWrap
-                    maskEnabled: true
-                    maskSource: rcmMaskWrap
+                    source: rcmAnimWrap.layer.enabled ? rcmAnimWrap : null
+                    maskEnabled: rcmMaskWrap.layer.enabled
+                    maskSource: rcmMaskWrap.layer.enabled ? rcmMaskWrap : null
                     maskThresholdMin: 0.5
                     maskSpreadAtMin: 1.0
-                    opacity: rcmAnimImg.status === AnimatedImage.Ready ? 1.0 : 0.0
-                    Behavior on opacity { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+                    opacity: (rcmAnimRoot.animActive && rcmAnimImg.status === AnimatedImage.Ready) ? 1.0 : 0.0
+                    visible: rcmAnimRoot.animActive && rcmAnimWrap.layer.enabled && rcmMaskWrap.layer.enabled && opacity > 0.004
+                    Behavior on opacity { enabled: rcmAnimRoot.animActive; NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
                 }
             }
         }
@@ -476,6 +717,7 @@ Item {
         clip: true
 
         property real scrollPos: Math.max(0, views.safeIndex)
+        onScrollPosChanged: if (visible) views.liveGeomTick()
         property bool _snapScroll: false
         property int hoveredIdx: -1
         readonly property int centerIdx: Math.round(scrollPos)
@@ -597,7 +839,7 @@ Item {
                 readonly property var itemData: valid ? views.items[itemIdx] : null
                 readonly property real focusAmt: views.focusWeight(relPos)
                 readonly property bool isCenter: itemIdx === views.safeIndex
-                readonly property bool allowHiRes: Math.abs(relPos) < 0.32
+                readonly property bool allowHiRes: !views.animPaused && Math.abs(relPos) < 0.32
                 readonly property real sk: slicesStage.skewPx
                 readonly property bool isCur: itemData ? views.itemIsCurrent(itemData) : false
                 readonly property bool isHovered: valid && itemIdx === slicesStage.hoveredIdx
@@ -625,6 +867,7 @@ Item {
                     itemData: slot.itemData
                     focused: slot.isCenter
                     allowHiRes: slot.allowHiRes
+                    allowAnim: slot.valid && Math.abs(slot.relPos) <= 4.5
                     activeStage: slicesStage.visible
                     radius: views.sliceRoundCorners ? (12 + 4 * slot.focusAmt) : 0
                     decodeW: 960
@@ -641,34 +884,32 @@ Item {
                     anchors.fill: parent
                     visible: slot.valid && slot.sk > 0.5
 
+                    readonly property bool liveHole: slot.isCenter && slot.allowHiRes && views.focusedLiveNativeReady
                     readonly property string aSrc: slot.itemData ? views.itemAnimUrl(slot.itemData) : ""
-                    readonly property bool isGif: slot.isCenter && slot.allowHiRes && aSrc !== ""
-                    readonly property bool isLiveScene: slot.isCenter && slot.allowHiRes && !isGif && views.itemIsLiveWe(slot.itemData)
+                    readonly property bool isGif: slot.valid && Math.abs(slot.relPos) <= 4.5 && aSrc !== ""
                     readonly property string fSrc: slot.itemData ? views.itemFastThumbUrl(slot.itemData) : ""
                     readonly property string hSrc: slot.itemData ? views.itemThumbUrl(slot.itemData) : ""
-
-                    LiveMotion {
-                        id: skMotion
-                        active: views.activeVisible && slicesStage.visible && skewBox.visible && skewBox.isLiveScene
-                    }
 
                     Image {
                         id: skFast
                         visible: false
                         source: skewBox.fSrc
-                        sourceSize: views.decodeSize(720, 405)
+                        sourceSize: views.decodeSize(960, 540)
                         smooth: true; asynchronous: true; cache: true
                     }
                     Image {
                         id: skHi
                         visible: false
-                        source: (slot.isCenter && slot.allowHiRes && !skewBox.isGif && skewBox.hSrc !== "") ? skewBox.hSrc : ""
+                        source: (slot.isCenter && slot.allowHiRes && skewBox.hSrc !== "") ? skewBox.hSrc : ""
                         sourceSize: views.decodeSize(1600, 900)
                         smooth: true; asynchronous: true; cache: true
                     }
 
                     Shape {
                         anchors.fill: parent
+                        opacity: skewBox.liveHole ? 0.0 : 1.0
+                        visible: opacity > 0.004
+                        Behavior on opacity { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
                         preferredRendererType: Shape.CurveRenderer
                         ShapePath {
                             strokeColor: "transparent"
@@ -683,7 +924,7 @@ Item {
 
                     Shape {
                         anchors.fill: parent
-                        opacity: skFast.status === Image.Ready ? 1.0 : 0.0
+                        opacity: (!skewBox.liveHole && skFast.status === Image.Ready) ? 1.0 : 0.0
                         visible: opacity > 0.004
                         preferredRendererType: Shape.CurveRenderer
                         Behavior on opacity { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
@@ -701,16 +942,14 @@ Item {
 
                     Shape {
                         anchors.fill: parent
-                        opacity: (skHi.status === Image.Ready && skHi.source.toString() !== "") ? 1.0 : 0.0
+                        opacity: (!skewBox.liveHole && skHi.status === Image.Ready && skHi.source.toString() !== "") ? 1.0 : 0.0
                         visible: opacity > 0.004
                         preferredRendererType: Shape.CurveRenderer
                         Behavior on opacity { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
                         ShapePath {
                             strokeColor: "transparent"
                             fillItem: skHi
-                            fillTransform: skewBox.isLiveScene
-                                ? views.coverMatrixZoom(skHi.implicitWidth, skHi.implicitHeight, skewBox.width, skewBox.height, skMotion.zoom, skMotion.panX, skMotion.panY)
-                                : views.coverMatrix(skHi.implicitWidth, skHi.implicitHeight, skewBox.width, skewBox.height)
+                            fillTransform: views.coverMatrix(skHi.implicitWidth, skHi.implicitHeight, skewBox.width, skewBox.height)
                             startX: slot.sk + 1; startY: 1
                             PathLine { x: skewBox.width - 1; y: 1 }
                             PathLine { x: skewBox.width - slot.sk - 1; y: skewBox.height - 1 }
@@ -723,17 +962,48 @@ Item {
                         anchors.fill: parent
                         active: views.activeVisible && slicesStage.visible && skewBox.visible && skewBox.isGif && skewBox.aSrc !== ""
                         sourceComponent: Item {
+                            id: skAnimRoot
                             anchors.fill: parent
+
+                            property string latchedSrc: ""
+                            function syncSrc() {
+                                if (!views.animPaused && latchedSrc !== skewBox.aSrc)
+                                    latchedSrc = skewBox.aSrc
+                            }
+                            Component.onCompleted: syncSrc()
+                            Connections {
+                                target: views
+                                function onAnimPausedChanged() { skAnimRoot.syncSrc() }
+                            }
+                            Connections {
+                                target: skewBox
+                                function onASrcChanged() { skAnimRoot.syncSrc() }
+                            }
+
+                            readonly property bool animActive: views.activeVisible
+                                && slicesStage.visible
+                                && skewBox.visible
+                                && !views.animPaused
+                                && !skewBox.liveHole
+                                && latchedSrc !== ""
+                                && latchedSrc === skewBox.aSrc
+
                             Item {
                                 id: skAnimWrap
                                 anchors.fill: parent
                                 visible: false
+                                layer.enabled: skAnimRoot.animActive
+                                layer.smooth: true
+                                layer.textureSize: Qt.size(
+                                    Math.min(1280, Math.max(320, Math.round(skewBox.width * views.dpr))),
+                                    Math.min(720, Math.max(180, Math.round(skewBox.height * views.dpr)))
+                                )
                                 AnimatedImage {
                                     id: skAnimImg
                                     anchors.fill: parent
-                                    source: skewBox.aSrc
+                                    source: skAnimRoot.latchedSrc
                                     fillMode: Image.PreserveAspectCrop
-                                    playing: true
+                                    playing: skAnimRoot.animActive
                                     smooth: true
                                     asynchronous: true
                                     cache: false
@@ -743,8 +1013,12 @@ Item {
                                 id: skMaskWrap
                                 anchors.fill: parent
                                 visible: false
-                                layer.enabled: true
+                                layer.enabled: skAnimRoot.animActive
                                 layer.smooth: true
+                                layer.textureSize: Qt.size(
+                                    Math.min(1280, Math.max(256, Math.round(skewBox.width * views.dpr))),
+                                    Math.min(720, Math.max(144, Math.round(skewBox.height * views.dpr)))
+                                )
                                 Shape {
                                     anchors.fill: parent
                                     preferredRendererType: Shape.CurveRenderer
@@ -761,13 +1035,14 @@ Item {
                             }
                             MultiEffect {
                                 anchors.fill: parent
-                                source: skAnimWrap
-                                maskEnabled: true
-                                maskSource: skMaskWrap
+                                source: skAnimWrap.layer.enabled ? skAnimWrap : null
+                                maskEnabled: skMaskWrap.layer.enabled
+                                maskSource: skMaskWrap.layer.enabled ? skMaskWrap : null
                                 maskThresholdMin: 0.5
                                 maskSpreadAtMin: 1.0
-                                opacity: skAnimImg.status === AnimatedImage.Ready ? 1.0 : 0.0
-                                Behavior on opacity { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+                                opacity: (skAnimRoot.animActive && skAnimImg.status === AnimatedImage.Ready) ? 1.0 : 0.0
+                                visible: skAnimRoot.animActive && skAnimWrap.layer.enabled && skMaskWrap.layer.enabled && opacity > 0.004
+                                Behavior on opacity { enabled: skAnimRoot.animActive; NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
                             }
                         }
                     }
@@ -904,6 +1179,7 @@ Item {
         clip: true
 
         property real scrollPos: Math.max(0, views.safeIndex)
+        onScrollPosChanged: if (visible) views.liveGeomTick()
         property int targetScrollIdx: Math.max(0, views.safeIndex)
         property bool _snapScroll: false
         property bool _hoveredValid: false
@@ -975,7 +1251,14 @@ Item {
         Connections {
             target: views
             function onSafeIndexChanged() { radialStage.syncScroll(views.safeIndex, false) }
-            function onItemsChanged() { radialStage.syncScroll(views.safeIndex, true) }
+            function onItemsChanged() {
+                const N = views.totalCount
+                if (N <= 0)
+                    return
+                const t = Math.max(0, Math.min(N - 1, views.safeIndex))
+                if (((radialStage.targetScrollIdx % N) + N) % N !== t)
+                    radialStage.syncScroll(t, true)
+            }
         }
 
         // Apex sits on exact right screen edge (x = width) so 100% of the monitor is strictly [90°, 270°]:
@@ -983,8 +1266,8 @@ Item {
         //   Buffer wedges ±5 live strictly off-screen (>width) at rest and glide smoothly in during scroll.
         readonly property real hubX: width
         readonly property real hubY: height * 0.5
-        readonly property real hubVisualX: width - 8
-        readonly property real hubRadius: 48.0
+        readonly property real hubVisualX: width - 10
+        readonly property real hubRadius: 56.0
         readonly property real innerR: 0.0
         readonly property real fanRadius: Math.hypot(width, height) * 1.18
         readonly property real activeSpanDeg: 40.0
@@ -1025,11 +1308,14 @@ Item {
             return null
         }
 
-        // Opaque dark backing so desktop NEVER bleeds through any AA subpixel
+        // Dark backing fades away when native LiveHost sits behind the focused center wedge's liveHole
         Rectangle {
             anchors.fill: parent
             color: "#090C14"
             z: 0
+            opacity: views.focusedLiveNativeReady ? 0.0 : 1.0
+            visible: opacity > 0.004
+            Behavior on opacity { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
         }
 
         WheelHandler {
@@ -1059,10 +1345,11 @@ Item {
                 readonly property var itemData: valid ? views.items[wrappedIdx] : null
                 readonly property real focusAmt: views.focusWeight(relPos)
                 readonly property bool isCenter: virtualIdx === radialStage.targetScrollIdx
-                readonly property bool allowHiRes: Math.abs(relPos) < 0.30
+                readonly property bool allowHiRes: !views.animPaused && Math.abs(relPos) < 0.30
+                readonly property bool liveHole: isCenter && allowHiRes && views.focusedLiveNativeReady
+                readonly property bool onScreen: valid && Math.abs(relPos) <= 4.55
                 readonly property string aSrc: itemData ? views.itemAnimUrl(itemData) : ""
-                readonly property bool isGif: isCenter && allowHiRes && aSrc !== ""
-                readonly property bool isLiveScene: isCenter && allowHiRes && !isGif && views.itemIsLiveWe(itemData)
+                readonly property bool isGif: onScreen && aSrc !== ""
                 readonly property bool isCur: itemData ? views.itemIsCurrent(itemData) : false
                 readonly property bool isHovered: valid && radialStage._hoveredValid && virtualIdx === radialStage.hoveredVirtualIdx
                 property real hoverAmt: isHovered ? 1.0 : 0.0
@@ -1101,30 +1388,28 @@ Item {
                 z: Math.round(40 * focusAmt) + (isHovered ? 24 : Math.max(1, 20 - Math.round(Math.abs(relPos))))
                 visible: valid
 
-                LiveMotion {
-                    id: wMotion
-                    active: views.activeVisible && radialStage.visible && wedge.isLiveScene
-                }
-
                 Image {
                     id: wFast
                     visible: false
                     source: wedge.fSrc
-                    sourceSize: views.decodeSize(720, 405)
+                    sourceSize: views.decodeSize(1280, 720)
                     smooth: true; asynchronous: true; cache: true
                 }
                 Image {
                     id: wHi
                     visible: false
-                    source: (wedge.isCenter && wedge.allowHiRes && !wedge.isGif && wedge.hSrc !== "") ? wedge.hSrc : ""
+                    source: (wedge.isCenter && wedge.allowHiRes && wedge.hSrc !== "") ? wedge.hSrc : ""
                     sourceSize: views.decodeSize(1920, 1080)
                     smooth: true; asynchronous: true; cache: true
                 }
 
-                // Opaque placeholder wedge
+                // Opaque placeholder wedge (fades transparent for liveHole so native LiveHost shines through!)
                 Shape {
                     anchors.fill: parent
+                    opacity: wedge.liveHole ? 0.0 : 1.0
+                    visible: opacity > 0.004
                     preferredRendererType: Shape.CurveRenderer
+                    Behavior on opacity { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
                     ShapePath {
                         strokeColor: "transparent"
                         fillColor: "#0C101A"
@@ -1139,8 +1424,10 @@ Item {
                 // Instant fast Image wedge fill (zero dark pulse while spinning fast!)
                 Shape {
                     anchors.fill: parent
-                    visible: wFast.status === Image.Ready
+                    opacity: (!wedge.liveHole && wFast.status === Image.Ready) ? 1.0 : 0.0
+                    visible: opacity > 0.004
                     preferredRendererType: Shape.CurveRenderer
+                    Behavior on opacity { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
                     ShapePath {
                         strokeColor: "transparent"
                         fillItem: wFast
@@ -1153,19 +1440,17 @@ Item {
                     }
                 }
 
-                // Full-HD settled center wedge upgrade (with GPU Ken Burns breathing for scene WE items!)
+                // Full-HD settled center wedge upgrade (fades out once native LiveHost takes over)
                 Shape {
                     anchors.fill: parent
-                    opacity: (wHi.status === Image.Ready && wHi.source.toString() !== "") ? 1.0 : 0.0
+                    opacity: (!wedge.liveHole && wHi.status === Image.Ready && wHi.source.toString() !== "") ? 1.0 : 0.0
                     visible: opacity > 0.004
                     preferredRendererType: Shape.CurveRenderer
                     Behavior on opacity { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
                     ShapePath {
                         strokeColor: "transparent"
                         fillItem: wHi
-                        fillTransform: wedge.isLiveScene
-                            ? views.coverMatrixZoom(wHi.implicitWidth, wHi.implicitHeight, wedge.width, wedge.height, wMotion.zoom, wMotion.panX, wMotion.panY)
-                            : views.coverMatrix(wHi.implicitWidth, wHi.implicitHeight, wedge.width, wedge.height)
+                        fillTransform: views.coverMatrix(wHi.implicitWidth, wHi.implicitHeight, wedge.width, wedge.height)
                         startX: wedge.ix0 + wedge.n0x; startY: wedge.iy0 + wedge.n0y
                         PathLine { x: wedge.ox0 + wedge.n0x; y: wedge.oy0 + wedge.n0y }
                         PathLine { x: wedge.ox1 + wedge.n1x; y: wedge.oy1 + wedge.n1y }
@@ -1174,22 +1459,49 @@ Item {
                     }
                 }
 
-                // Live HD animated WebP playback clipped to exact radial wedge via GPU MultiEffect!
+                // Live animated WebP playback across ALL 9 visible radial wedges (pauses & drops FBOs while scrolling; resumes when stopped!)
                 Loader {
                     anchors.fill: parent
                     active: views.activeVisible && radialStage.visible && wedge.isGif && wedge.aSrc !== ""
                     sourceComponent: Item {
+                        id: wAnimRoot
                         anchors.fill: parent
+
+                        property string latchedSrc: ""
+                        function syncSrc() {
+                            if (!views.animPaused && latchedSrc !== wedge.aSrc)
+                                latchedSrc = wedge.aSrc
+                        }
+                        Component.onCompleted: syncSrc()
+                        Connections {
+                            target: views
+                            function onAnimPausedChanged() { wAnimRoot.syncSrc() }
+                        }
+                        Connections {
+                            target: wedge
+                            function onASrcChanged() { wAnimRoot.syncSrc() }
+                        }
+
+                        readonly property bool animActive: views.activeVisible
+                            && radialStage.visible
+                            && !views.animPaused
+                            && !wedge.liveHole
+                            && latchedSrc !== ""
+                            && latchedSrc === wedge.aSrc
+
                         Item {
                             id: wAnimWrap
                             anchors.fill: parent
                             visible: false
+                            layer.enabled: wAnimRoot.animActive
+                            layer.smooth: true
+                            layer.textureSize: Qt.size(1280, 720)
                             AnimatedImage {
                                 id: wAnimImg
                                 anchors.fill: parent
-                                source: wedge.aSrc
+                                source: wAnimRoot.latchedSrc
                                 fillMode: Image.PreserveAspectCrop
-                                playing: true
+                                playing: wAnimRoot.animActive
                                 smooth: true
                                 asynchronous: true
                                 cache: false
@@ -1199,8 +1511,12 @@ Item {
                             id: wMaskWrap
                             anchors.fill: parent
                             visible: false
-                            layer.enabled: true
+                            layer.enabled: wAnimRoot.animActive
                             layer.smooth: true
+                            layer.textureSize: Qt.size(
+                                Math.min(1920, Math.max(640, Math.round(wedge.width * views.dpr))),
+                                Math.min(1080, Math.max(360, Math.round(wedge.height * views.dpr)))
+                            )
                             Shape {
                                 anchors.fill: parent
                                 preferredRendererType: Shape.CurveRenderer
@@ -1217,13 +1533,14 @@ Item {
                         }
                         MultiEffect {
                             anchors.fill: parent
-                            source: wAnimWrap
-                            maskEnabled: true
-                            maskSource: wMaskWrap
+                            source: wAnimWrap.layer.enabled ? wAnimWrap : null
+                            maskEnabled: wMaskWrap.layer.enabled
+                            maskSource: wMaskWrap.layer.enabled ? wMaskWrap : null
                             maskThresholdMin: 0.5
                             maskSpreadAtMin: 1.0
-                            opacity: wAnimImg.status === AnimatedImage.Ready ? 1.0 : 0.0
-                            Behavior on opacity { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+                            opacity: (wAnimRoot.animActive && wAnimImg.status === AnimatedImage.Ready) ? 1.0 : 0.0
+                            visible: wAnimRoot.animActive && wAnimWrap.layer.enabled && wMaskWrap.layer.enabled && opacity > 0.004
+                            Behavior on opacity { enabled: wAnimRoot.animActive; NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
                         }
                     }
                 }
@@ -1310,17 +1627,18 @@ Item {
             }
         }
 
-        // Opaque right-edge circular counter hub sitting flush on right border (matches reference 1:1)
+        // Opaque right-edge circular counter hub sitting flush on right border
         Item {
             id: radialHub
             z: 95
             x: radialStage.hubVisualX - width * 0.5
             y: radialStage.hubY - height * 0.5
-            width: 96; height: 96
+            width: radialStage.hubRadius * 2
+            height: radialStage.hubRadius * 2
 
             Rectangle {
                 anchors.fill: parent
-                radius: 48
+                radius: radialStage.hubRadius
                 color: "#0A0E16"
                 border.width: 1.5
                 border.color: Qt.alpha("#FFFFFF", 0.20)
@@ -1335,8 +1653,8 @@ Item {
                     strokeWidth: 2.5
                     capStyle: ShapePath.RoundCap
                     PathAngleArc {
-                        centerX: 48; centerY: 48
-                        radiusX: 46; radiusY: 46
+                        centerX: radialStage.hubRadius; centerY: radialStage.hubRadius
+                        radiusX: radialStage.hubRadius - 2.5; radiusY: radialStage.hubRadius - 2.5
                         startAngle: 90
                         sweepAngle: {
                             const total = views.totalCount
@@ -1349,34 +1667,47 @@ Item {
             }
 
             Column {
+                x: 9
+                width: Math.max(40, (radialStage.width - radialHub.x) - 14)
                 anchors.verticalCenter: parent.verticalCenter
-                anchors.horizontalCenter: parent.horizontalCenter
-                anchors.horizontalCenterOffset: -18
-                spacing: 0
+                spacing: 1
                 Text {
-                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: parent.width
+                    horizontalAlignment: Text.AlignHCenter
                     text: views.safeIndex >= 0 ? String(views.safeIndex + 1).padStart(2, "0") : "00"
                     color: "#FFFFFF"
                     font.family: views.wallpapers.settings.popupTitleFont.family
                     font.pixelSize: 20
                     font.weight: 800
+                    fontSizeMode: Text.HorizontalFit
+                    minimumPixelSize: 13
+                    maximumLineCount: 1
                 }
                 Text {
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    text: qsTr("ALL WALLPAPERS")
-                    color: Qt.alpha("#FFFFFF", 0.55)
+                    width: parent.width
+                    horizontalAlignment: Text.AlignHCenter
+                    text: views.radialSourceLabel
+                    color: Qt.alpha("#FFFFFF", 0.68)
                     font.family: views.wallpapers.settings.popupMicroFont.family
-                    font.pixelSize: 6
+                    font.pixelSize: 8
                     font.weight: 700
-                    font.letterSpacing: 0.3
+                    font.letterSpacing: 0.2
+                    fontSizeMode: Text.HorizontalFit
+                    minimumPixelSize: 5
+                    elide: Text.ElideRight
+                    maximumLineCount: 1
                 }
                 Text {
-                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: parent.width
+                    horizontalAlignment: Text.AlignHCenter
                     text: `/ ${views.totalCount}`
                     color: views.wallpapers.settings.secondaryTextColor
                     font.family: views.wallpapers.settings.popupMicroFont.family
                     font.pixelSize: 10
                     font.weight: 600
+                    fontSizeMode: Text.HorizontalFit
+                    minimumPixelSize: 8
+                    maximumLineCount: 1
                 }
             }
         }
@@ -1404,6 +1735,7 @@ Item {
         readonly property int targetTopRow: Math.max(0, Math.min(maxTopRow, Math.floor(views.safeIndex / Math.max(1, cols)) - Math.floor((rows - 1) * 0.5)))
 
         property real scrollRow: targetTopRow
+        onScrollRowChanged: if (visible) views.liveGeomTick()
         property bool _snapScroll: false
         property int hoveredIdx: -1
         readonly property int centerRow: Math.round(scrollRow) + Math.floor(rows / 2)
@@ -1509,11 +1841,11 @@ Item {
                 readonly property var itemData: valid ? views.items[itemIdx] : null
                 readonly property bool isSel: valid && itemIdx === views.safeIndex
                 readonly property bool isHovered: valid && itemIdx === hexStage.hoveredIdx
+                readonly property bool liveHole: isSel && views.focusedLiveNativeReady
                 readonly property string aSrc: itemData ? views.itemAnimUrl(itemData) : ""
-                readonly property bool isGif: isSel && aSrc !== ""
-                readonly property bool isLiveScene: isSel && !isGif && views.itemIsLiveWe(itemData)
                 readonly property real relRow: rowIdx - hexStage.scrollRow
                 readonly property real edgeFade: views.clamp01(1.0 - Math.max(0.0, -relRow, relRow - (hexStage.rows - 1)) * 1.15)
+                readonly property bool isGif: valid && edgeFade > 0.15 && aSrc !== ""
                 readonly property string fSrc: itemData ? views.itemFastThumbUrl(itemData) : ""
                 readonly property string hSrc: itemData ? views.itemThumbUrl(itemData) : ""
 
@@ -1527,11 +1859,6 @@ Item {
                 visible: valid && opacity > 0.008
                 Behavior on scale { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
 
-                LiveMotion {
-                    id: hMotion
-                    active: views.activeVisible && hexStage.visible && hexTile.isLiveScene
-                }
-
                 Image {
                     id: hFast
                     visible: false
@@ -1542,13 +1869,16 @@ Item {
                 Image {
                     id: hHi
                     visible: false
-                    source: (hexTile.isSel && !hexTile.isGif && hexTile.hSrc !== "") ? hexTile.hSrc : ""
+                    source: (hexTile.isSel && !views.animPaused && hexTile.hSrc !== "") ? hexTile.hSrc : ""
                     sourceSize: views.decodeSize(960, 540)
                     smooth: true; asynchronous: true; cache: true
                 }
 
                 Shape {
                     anchors.fill: parent
+                    opacity: hexTile.liveHole ? 0.0 : 1.0
+                    visible: opacity > 0.004
+                    Behavior on opacity { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
                     preferredRendererType: Shape.CurveRenderer
                     ShapePath {
                         strokeColor: "transparent"
@@ -1565,7 +1895,7 @@ Item {
 
                 Shape {
                     anchors.fill: parent
-                    opacity: hFast.status === Image.Ready ? 1.0 : 0.0
+                    opacity: (!hexTile.liveHole && hFast.status === Image.Ready) ? 1.0 : 0.0
                     visible: opacity > 0.004
                     preferredRendererType: Shape.CurveRenderer
                     Behavior on opacity { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
@@ -1585,16 +1915,14 @@ Item {
 
                 Shape {
                     anchors.fill: parent
-                    opacity: (hHi.status === Image.Ready && hHi.source.toString() !== "") ? 1.0 : 0.0
+                    opacity: (!hexTile.liveHole && hHi.status === Image.Ready && hHi.source.toString() !== "") ? 1.0 : 0.0
                     visible: opacity > 0.004
                     preferredRendererType: Shape.CurveRenderer
                     Behavior on opacity { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
                     ShapePath {
                         strokeColor: "transparent"
                         fillItem: hHi
-                        fillTransform: hexTile.isLiveScene
-                            ? views.coverMatrixZoom(hHi.implicitWidth, hHi.implicitHeight, hexTile.width, hexTile.height, hMotion.zoom, hMotion.panX, hMotion.panY)
-                            : views.coverMatrix(hHi.implicitWidth, hHi.implicitHeight, hexTile.width, hexTile.height)
+                        fillTransform: views.coverMatrix(hHi.implicitWidth, hHi.implicitHeight, hexTile.width, hexTile.height)
                         startX: hexTile.width * 0.5; startY: 1
                         PathLine { x: hexTile.width - 1; y: hexTile.height * 0.25 }
                         PathLine { x: hexTile.width - 1; y: hexTile.height * 0.75 }
@@ -1609,17 +1937,47 @@ Item {
                     anchors.fill: parent
                     active: views.activeVisible && hexStage.visible && hexTile.isGif && hexTile.aSrc !== ""
                     sourceComponent: Item {
+                        id: hAnimRoot
                         anchors.fill: parent
+
+                        property string latchedSrc: ""
+                        function syncSrc() {
+                            if (!views.animPaused && latchedSrc !== hexTile.aSrc)
+                                latchedSrc = hexTile.aSrc
+                        }
+                        Component.onCompleted: syncSrc()
+                        Connections {
+                            target: views
+                            function onAnimPausedChanged() { hAnimRoot.syncSrc() }
+                        }
+                        Connections {
+                            target: hexTile
+                            function onASrcChanged() { hAnimRoot.syncSrc() }
+                        }
+
+                        readonly property bool animActive: views.activeVisible
+                            && hexStage.visible
+                            && !views.animPaused
+                            && !hexTile.liveHole
+                            && latchedSrc !== ""
+                            && latchedSrc === hexTile.aSrc
+
                         Item {
                             id: hAnimWrap
                             anchors.fill: parent
                             visible: false
+                            layer.enabled: hAnimRoot.animActive
+                            layer.smooth: true
+                            layer.textureSize: Qt.size(
+                                Math.min(720, Math.max(256, Math.round(hexTile.width * views.dpr))),
+                                Math.min(720, Math.max(256, Math.round(hexTile.height * views.dpr)))
+                            )
                             AnimatedImage {
                                 id: hAnimImg
                                 anchors.fill: parent
-                                source: hexTile.aSrc
+                                source: hAnimRoot.latchedSrc
                                 fillMode: Image.PreserveAspectCrop
-                                playing: true
+                                playing: hAnimRoot.animActive
                                 smooth: true
                                 asynchronous: true
                                 cache: false
@@ -1629,8 +1987,12 @@ Item {
                             id: hMaskWrap
                             anchors.fill: parent
                             visible: false
-                            layer.enabled: true
+                            layer.enabled: hAnimRoot.animActive
                             layer.smooth: true
+                            layer.textureSize: Qt.size(
+                                Math.min(720, Math.max(256, Math.round(hexTile.width * views.dpr))),
+                                Math.min(720, Math.max(256, Math.round(hexTile.height * views.dpr)))
+                            )
                             Shape {
                                 anchors.fill: parent
                                 preferredRendererType: Shape.CurveRenderer
@@ -1649,13 +2011,14 @@ Item {
                         }
                         MultiEffect {
                             anchors.fill: parent
-                            source: hAnimWrap
-                            maskEnabled: true
-                            maskSource: hMaskWrap
+                            source: hAnimWrap.layer.enabled ? hAnimWrap : null
+                            maskEnabled: hMaskWrap.layer.enabled
+                            maskSource: hMaskWrap.layer.enabled ? hMaskWrap : null
                             maskThresholdMin: 0.5
                             maskSpreadAtMin: 1.0
-                            opacity: hAnimImg.status === AnimatedImage.Ready ? 1.0 : 0.0
-                            Behavior on opacity { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+                            opacity: (hAnimRoot.animActive && hAnimImg.status === AnimatedImage.Ready) ? 1.0 : 0.0
+                            visible: hAnimRoot.animActive && hAnimWrap.layer.enabled && hMaskWrap.layer.enabled && opacity > 0.004
+                            Behavior on opacity { enabled: hAnimRoot.animActive; NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
                         }
                     }
                 }
@@ -1747,6 +2110,7 @@ Item {
         readonly property int targetTopRow: Math.max(0, Math.min(maxTopRow, Math.floor(views.safeIndex / Math.max(1, cols)) - Math.floor((rows - 1) * 0.5)))
 
         property real scrollRow: targetTopRow
+        onScrollRowChanged: if (visible) views.liveGeomTick()
         property bool _snapScroll: false
         readonly property int centerRow: Math.round(scrollRow) + Math.floor(rows / 2)
         readonly property int poolRows: rows + 3
@@ -1822,11 +2186,12 @@ Item {
                     anchors.fill: parent
                     itemData: wTile.itemData
                     focused: wTile.isSel
-                    allowHiRes: true
+                    allowHiRes: !views.animPaused
+                    allowAnim: wTile.valid && wTile.edgeFade > 0.15
                     activeStage: wallStage.visible
                     radius: 12
-                    decodeW: 640
-                    decodeH: 360
+                    decodeW: 960
+                    decodeH: 540
                     dimOpacity: wTile.isSel ? 0.0 : (wHover.containsMouse ? 0.04 : 0.16)
                     borderWidth: wTile.isSel ? 2.5 : 1.0
                     borderColor: wTile.isSel
@@ -1874,6 +2239,7 @@ Item {
         clip: true
 
         property real scrollPos: Math.max(0, views.safeIndex)
+        onScrollPosChanged: if (visible) views.liveGeomTick()
         property bool _snapScroll: false
         property int hoveredIdx: -1
         readonly property int centerIdx: Math.round(scrollPos)
@@ -2111,9 +2477,9 @@ Item {
                 readonly property var closedPts: cell ? cell.closedPts : []
                 readonly property bool isSel: valid && itemIdx === views.safeIndex
                 readonly property bool isHovered: valid && itemIdx === mosaicStage.hoveredIdx
+                readonly property bool liveHole: isSel && views.focusedLiveNativeReady
                 readonly property string aSrc: itemData ? views.itemAnimUrl(itemData) : ""
-                readonly property bool isGif: isSel && aSrc !== ""
-                readonly property bool isLiveScene: isSel && !isGif && views.itemIsLiveWe(itemData)
+                readonly property bool isGif: valid && cell !== null && closedPts.length >= 4 && aSrc !== ""
                 readonly property string fSrc: itemData ? views.itemFastThumbUrl(itemData) : ""
                 readonly property string hSrc: itemData ? views.itemThumbUrl(itemData) : ""
 
@@ -2124,28 +2490,26 @@ Item {
                 z: isSel ? 20 : (isHovered ? 12 : 2)
                 visible: valid && cell !== null && closedPts.length >= 4
 
-                LiveMotion {
-                    id: mMotion
-                    active: views.activeVisible && mosaicStage.visible && mCell.isLiveScene
-                }
-
                 Image {
                     id: mFast
                     visible: false
                     source: mCell.fSrc
-                    sourceSize: views.decodeSize(640, 360)
+                    sourceSize: views.decodeSize(960, 540)
                     smooth: true; asynchronous: true; cache: true
                 }
                 Image {
                     id: mHi
                     visible: false
-                    source: (mCell.isSel && !mCell.isGif && mCell.hSrc !== "") ? mCell.hSrc : ""
+                    source: (mCell.isSel && !views.animPaused && mCell.hSrc !== "") ? mCell.hSrc : ""
                     sourceSize: views.decodeSize(1600, 900)
                     smooth: true; asynchronous: true; cache: true
                 }
 
                 Shape {
                     anchors.fill: parent
+                    opacity: mCell.liveHole ? 0.0 : 1.0
+                    visible: opacity > 0.004
+                    Behavior on opacity { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
                     preferredRendererType: Shape.CurveRenderer
                     ShapePath {
                         strokeColor: "transparent"
@@ -2158,7 +2522,7 @@ Item {
 
                 Shape {
                     anchors.fill: parent
-                    opacity: mFast.status === Image.Ready ? 1.0 : 0.0
+                    opacity: (!mCell.liveHole && mFast.status === Image.Ready) ? 1.0 : 0.0
                     visible: opacity > 0.004
                     preferredRendererType: Shape.CurveRenderer
                     Behavior on opacity { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
@@ -2174,16 +2538,14 @@ Item {
 
                 Shape {
                     anchors.fill: parent
-                    opacity: (mHi.status === Image.Ready && mHi.source.toString() !== "") ? 1.0 : 0.0
+                    opacity: (!mCell.liveHole && mHi.status === Image.Ready && mHi.source.toString() !== "") ? 1.0 : 0.0
                     visible: opacity > 0.004
                     preferredRendererType: Shape.CurveRenderer
                     Behavior on opacity { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
                     ShapePath {
                         strokeColor: "transparent"
                         fillItem: mHi
-                        fillTransform: mCell.isLiveScene
-                            ? views.coverMatrixZoom(mHi.implicitWidth, mHi.implicitHeight, mCell.width, mCell.height, mMotion.zoom, mMotion.panX, mMotion.panY)
-                            : views.coverMatrix(mHi.implicitWidth, mHi.implicitHeight, mCell.width, mCell.height)
+                        fillTransform: views.coverMatrix(mHi.implicitWidth, mHi.implicitHeight, mCell.width, mCell.height)
                         startX: mCell.closedPts.length > 0 ? mCell.closedPts[0].x : 0
                         startY: mCell.closedPts.length > 0 ? mCell.closedPts[0].y : 0
                         PathPolyline { path: mCell.closedPts }
@@ -2194,17 +2556,47 @@ Item {
                     anchors.fill: parent
                     active: views.activeVisible && mosaicStage.visible && mCell.isGif && mCell.aSrc !== ""
                     sourceComponent: Item {
+                        id: mAnimRoot
                         anchors.fill: parent
+
+                        property string latchedSrc: ""
+                        function syncSrc() {
+                            if (!views.animPaused && latchedSrc !== mCell.aSrc)
+                                latchedSrc = mCell.aSrc
+                        }
+                        Component.onCompleted: syncSrc()
+                        Connections {
+                            target: views
+                            function onAnimPausedChanged() { mAnimRoot.syncSrc() }
+                        }
+                        Connections {
+                            target: mCell
+                            function onASrcChanged() { mAnimRoot.syncSrc() }
+                        }
+
+                        readonly property bool animActive: views.activeVisible
+                            && mosaicStage.visible
+                            && !views.animPaused
+                            && !mCell.liveHole
+                            && latchedSrc !== ""
+                            && latchedSrc === mCell.aSrc
+
                         Item {
                             id: mAnimWrap
                             anchors.fill: parent
                             visible: false
+                            layer.enabled: mAnimRoot.animActive
+                            layer.smooth: true
+                            layer.textureSize: Qt.size(
+                                Math.min(1280, Math.max(320, Math.round(mCell.width * views.dpr))),
+                                Math.min(720, Math.max(180, Math.round(mCell.height * views.dpr)))
+                            )
                             AnimatedImage {
                                 id: mAnimImg
                                 anchors.fill: parent
-                                source: mCell.aSrc
+                                source: mAnimRoot.latchedSrc
                                 fillMode: Image.PreserveAspectCrop
-                                playing: true
+                                playing: mAnimRoot.animActive
                                 smooth: true
                                 asynchronous: true
                                 cache: false
@@ -2214,8 +2606,12 @@ Item {
                             id: mMaskWrap
                             anchors.fill: parent
                             visible: false
-                            layer.enabled: true
+                            layer.enabled: mAnimRoot.animActive
                             layer.smooth: true
+                            layer.textureSize: Qt.size(
+                                Math.min(1280, Math.max(256, Math.round(mCell.width * views.dpr))),
+                                Math.min(720, Math.max(144, Math.round(mCell.height * views.dpr)))
+                            )
                             Shape {
                                 anchors.fill: parent
                                 preferredRendererType: Shape.CurveRenderer
@@ -2230,13 +2626,14 @@ Item {
                         }
                         MultiEffect {
                             anchors.fill: parent
-                            source: mAnimWrap
-                            maskEnabled: true
-                            maskSource: mMaskWrap
+                            source: mAnimWrap.layer.enabled ? mAnimWrap : null
+                            maskEnabled: mMaskWrap.layer.enabled
+                            maskSource: mMaskWrap.layer.enabled ? mMaskWrap : null
                             maskThresholdMin: 0.5
                             maskSpreadAtMin: 1.0
-                            opacity: mAnimImg.status === AnimatedImage.Ready ? 1.0 : 0.0
-                            Behavior on opacity { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+                            opacity: (mAnimRoot.animActive && mAnimImg.status === AnimatedImage.Ready) ? 1.0 : 0.0
+                            visible: mAnimRoot.animActive && mAnimWrap.layer.enabled && mMaskWrap.layer.enabled && opacity > 0.004
+                            Behavior on opacity { enabled: mAnimRoot.animActive; NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
                         }
                     }
                 }
@@ -2309,6 +2706,7 @@ Item {
         clip: true
 
         property real scrollPos: Math.max(0, views.safeIndex)
+        onScrollPosChanged: if (visible) views.liveGeomTick()
         property bool _snapScroll: false
         readonly property int centerIdx: Math.round(scrollPos)
         readonly property int poolSize: 11
@@ -2380,7 +2778,7 @@ Item {
                 readonly property var itemData: valid ? views.items[itemIdx] : null
                 readonly property real focusAmt: views.focusWeight(relPos)
                 readonly property bool isCenter: itemIdx === views.safeIndex
-                readonly property bool allowHiRes: Math.abs(relPos) < 0.32
+                readonly property bool allowHiRes: !views.animPaused && Math.abs(relPos) < 0.32
                 readonly property bool isCur: itemData ? views.itemIsCurrent(itemData) : false
                 property real hoverAmt: cfHover.containsMouse ? 1.0 : 0.0
                 Behavior on hoverAmt { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
@@ -2410,6 +2808,7 @@ Item {
                     itemData: cfCard.itemData
                     focused: cfCard.isCenter
                     allowHiRes: cfCard.allowHiRes
+                    allowAnim: cfCard.valid && Math.abs(cfCard.relPos) <= 3.5
                     activeStage: coverStage.visible
                     radius: 16
                     decodeW: 960

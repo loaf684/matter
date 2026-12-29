@@ -24,7 +24,7 @@
 irm https://raw.githubusercontent.com/loaf684/matter/main/install.ps1 | iex
 ```
 
-This script downloads `matter` to `%USERPROFILE%\.config\matter`, installs the required fonts (**Google Sans Flex** and **Material Symbols Rounded** Outline & Filled) for your user account, sets `YASB_CONFIG_HOME`, and restarts YASB.
+This script downloads `matter` to `%USERPROFILE%\.config\matter`, installs the required fonts (**Google Sans Flex** and **Material Symbols Rounded** Outline & Filled) for your user account, sets `YASB_CONFIG_HOME`, installs optional Python preview/cutout dependencies, compiles the native Wallpapers bridges, configures non-interfering Wallpaper Engine settings when detected, and restarts YASB.
 
 <details>
 <summary>Manual installation</summary>
@@ -54,8 +54,8 @@ This script downloads `matter` to `%USERPROFILE%\.config\matter`, installs the r
 
 - **Clock** — Time and date (`HH:mm  ddd, d MMM`). Left-click opens a calendar with automatic region-based public holiday highlights; right-click opens a countdown timer with presets, scroll-wheel duration adjustment, and alarm sound.
 - **Weather** — Live condition icon, feels-like temperature, and current sky condition. Supports Windows Location Services (GPS/Wi-Fi) with IP fallback, city search, coordinate/Google Maps pinning, and °C/°F toggle. Click for a detailed Open-Meteo forecast & Air Quality popup (24-hour strip, wind/humidity/UV/AQI/pressure/visibility grid, daylight progress, and 7-day forecast).
-- **Wallpapers & Media** *(hidden from bar; opens via right-edge hover or `Ctrl+Alt+W`)* — Frosted-glass wallpaper and media browser with true-size preview (`Space` fullscreen), multi-select batch actions, smooth static wallpaper transitions, and automatic Matugen re-theming:
-  - **Wallpaper Engine**: Browse Installed & Steam Workshop wallpapers, filter by rating/type/tags, view author profiles, subscribe/unsubscribe with live download progress, and adjust playback, audio, and per-wallpaper properties.
+- **Wallpapers & Media** *(hidden from bar; opens via right-edge hover, `Ctrl+Alt+W`, or `Ctrl+Alt+M`)* — Frosted-glass Desktop Wallpaper Picker & full Wallpapers/Media manager with native live Wallpaper Engine previews, true-size preview (`Space` fullscreen), multi-select batch actions, GPU subject-aware transitions, and automatic Matugen re-theming:
+  - **Wallpaper Engine**: Browse Installed & Steam Workshop wallpapers with live in-card previews, filter by rating/type/tags, view author profiles, subscribe/unsubscribe with live download progress, adjust playback/audio/per-wallpaper properties, and one-click **Optimize for Matter** compatibility tuning.
   - **Wallhaven**: Full search, sorting, resolution/aspect/color filters, uploader profiles, favorites, and saving to your local gallery.
   - **Gallery & Favorites**: Manage local wallpaper folders, favorites, and hidden items across all sources.
   - **Danbooru & Pawchive**: Browse artwork, pools, creators, and tags with optional account sync, built-in Secure DNS (DoH), native video/audio playback, downloads, and direct set-as-wallpaper support.
@@ -81,7 +81,9 @@ This script downloads `matter` to `%USERPROFILE%\.config\matter`, installs the r
 
 | Action | Trigger |
 | --- | --- |
-| Open Wallpapers manager | Hover right screen edge (1 s) or press `Ctrl+Alt+W` |
+| Open Desktop Wallpaper Picker | Press `Ctrl+Alt+W` |
+| Open Wallpapers & Media Manager | Hover right screen edge (1 s) or press `Ctrl+Alt+M` |
+| Open Matter Settings | Press `Ctrl+Alt+S` |
 | Calendar / Countdown Timer | Left-click / Right-click **Clock** |
 | Weather popup / Bar mode / Refresh | Left-click / Middle-click / Right-click **Weather** |
 | Lyrics popup / Pin 3-row overlay | Left-click / Middle-click **Lyrics** |
@@ -91,7 +93,23 @@ This script downloads `matter` to `%USERPROFILE%\.config\matter`, installs the r
 
 - **Icon packs**: Edit `iconPack` in `themes/unified.qml` (`"material"`, `"phosphor"`, or `"lucide"`).
 - **Layout & bar slots**: Edit `config.yaml` and `layouts/macbar.qml`.
-- **Wallpapers & accounts**: Open **Wallpapers → Settings (`⚙`)** to configure visible tabs, popup width, transitions, local folders, and optional API keys or logins.
+- **Wallpapers & accounts**: Open **Wallpapers → Settings (`⚙`)** (or `Ctrl+Alt+S`) to configure visible tabs, popup width, transitions, local folders, Wallpaper Engine compatibility, and optional API keys or logins.
+
+## Wallpaper Engine Setup
+
+For the smoothest live previews, instant transitions, and clean static ↔ live wallpaper handoff, `install.ps1` automatically configures Wallpaper Engine's compatibility settings when detected (pass `-SkipWallpaperEngineConfig` to opt out). You can also apply or re-check them anytime inside **Wallpapers → Settings → Wallpaper Engine → Optimize for Matter** without affecting your FPS, graphics quality, audio, or other app rules.
+
+If you prefer to configure Wallpaper Engine manually, use these settings:
+
+| Wallpaper Engine Setting | Recommended Value | Why |
+| --- | --- | --- |
+| **General → Appearance → Wallpaper browser transition** | **None** *(or **None (reduce flicker)**, `0 ms`)* | Prevents WE's built-in fade overlay from stalling or double-fading behind Matter's transitions |
+| **General → Windows → Override wallpaper image** | **Off** | Prevents WE from overwriting Windows' static wallpaper and breaking static ↔ live handoff |
+| **General → Windows → Adjust Windows color** | **Disabled** | Stops WE from overwriting Windows accent colors and clashing with Matugen theming |
+| **General → Windows → Remove Windows Slideshow fade** | **Off** | Prevents WE from interfering with Windows static wallpaper transitions |
+| **Performance → Playback → Other application focused** | **Keep running** | Keeps live wallpapers running while interacting with Matter or other windows |
+| **Performance → Playback → Other application maximized / fullscreen** | **Pause** *(avoid **Stop**)* | Saves GPU without destroying the wallpaper window or causing reload flashes |
+| **Performance → Playback → Application rules** | **`yasb.exe` → Keep running** *(Is fullscreen, Is maximized, Is focused)* | Prevents Matter's fullscreen Desktop Picker, Wallpapers Manager, and Transition Overlay from pausing or stopping Wallpaper Engine |
 
 ## Project Structure
 

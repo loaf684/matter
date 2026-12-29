@@ -4,7 +4,9 @@
 .DESCRIPTION
     Downloads (or updates) `matter`, installs required Google Fonts per-user
     (Google Sans Flex + Material Symbols Rounded Outline & Filled, no admin needed),
-    configures YASB_CONFIG_HOME, checks YASB 3 & Matugen, and restarts YASB.
+    configures YASB_CONFIG_HOME, checks YASB 3 & Matugen, builds native Wallpapers
+    bridges, configures non-interfering Wallpaper Engine settings when detected,
+    and restarts YASB.
 .EXAMPLE
     irm https://raw.githubusercontent.com/loaf684/matter/main/install.ps1 | iex
 .EXAMPLE
@@ -15,6 +17,7 @@ param(
     [string]$InstallDir = "",
     [switch]$SkipFonts,
     [switch]$SkipPythonDeps,
+    [switch]$SkipWallpaperEngineConfig,
     [switch]$NoRestart
 )
 
@@ -301,12 +304,13 @@ if (-not $SkipPythonDeps) {
     }
 }
 
+# 5. Stop YASB before updating native helpers (if restarting), build Wallpapers bridges, and tune Wallpaper Engine
 if ($yasbExe) {
     Write-Ok "YASB found: $yasbExe"
     if (-not $NoRestart) {
-        Write-Step "Restarting YASB with matter config"
         $running = Get-Process -Name "yasb" -ErrorAction SilentlyContinue
         if ($running) {
+            Write-Step "Stopping YASB before updating helpers"
             $yasbcCmd = Get-Command yasbc -ErrorAction SilentlyContinue
             if ($yasbcCmd) {
                 & $yasbcCmd.Source stop 2>$null | Out-Null
@@ -315,6 +319,85 @@ if ($yasbExe) {
             Get-Process -Name "yasb" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
             Start-Sleep -Milliseconds 600
         }
+    }
+}
+
+Write-Step "Preparing Wallpapers native helpers & Wallpaper Engine settings"
+
+$weScript = Join-Path $InstallDir "widgets\Wallpapers\wallpaper-engine.ps1"
+$mediaBridgeScript = Join-Path $InstallDir "widgets\Wallpapers\ensure-bridge.ps1"
+
+if (Test-Path -LiteralPath $weScript) {
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        $bridgeOut = (& powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File $weScript -BuildBridge 2>$null) -join "`n"
+        if ($bridgeOut) {
+            $bridgeObj = $bridgeOut | ConvertFrom-Json
+            if ($bridgeObj -and $bridgeObj.ok) {
+                Write-Ok "Wallpapers Steam/WE bridge ready: $($bridgeObj.bridgePath)"
+            } else {
+                Write-Warn "Could not pre-compile we-steam-bridge.exe (will compile on first launch)."
+            }
+        }
+    } catch {
+        Write-Warn "Could not pre-compile we-steam-bridge.exe: $($_.Exception.Message)"
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
+if (Test-Path -LiteralPath $mediaBridgeScript) {
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        $mbOut = (& powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File $mediaBridgeScript 2>$null) -join "`n"
+        if ($mbOut) {
+            $mbObj = $mbOut | ConvertFrom-Json
+            if ($mbObj -and $mbObj.ok) {
+                Write-Ok "Media browser bridge ready: $($mbObj.bridgePath)"
+            } else {
+                Write-Warn "Could not pre-compile media-bridge.exe (will compile on first launch)."
+            }
+        }
+    } catch {
+        Write-Warn "Could not pre-compile media-bridge.exe: $($_.Exception.Message)"
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
+if (-not $SkipWallpaperEngineConfig -and (Test-Path -LiteralPath $weScript)) {
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        $weOptOut = (& powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File $weScript -OptimizeForMatter 2>$null) -join "`n"
+        if ($weOptOut) {
+            $weOpt = $weOptOut | ConvertFrom-Json
+            if ($weOpt -and $weOpt.ok) {
+                if ($weOpt.changed) {
+                    $appliedList = if ($weOpt.applied) { ($weOpt.applied -join ", ") } else { "updated" }
+                    Write-Ok "Configured Wallpaper Engine for Matter ($appliedList)"
+                } else {
+                    Write-Ok "Wallpaper Engine settings are already optimized for Matter"
+                }
+            } elseif ($weOpt -and (-not $weOpt.installed)) {
+                Write-Info "Wallpaper Engine not detected (optional - install via Steam for live wallpapers)."
+            } else {
+                $weErr = if ($weOpt -and $weOpt.error) { $weOpt.error } else { "unknown error" }
+                Write-Warn "Could not tune Wallpaper Engine settings: $weErr"
+            }
+        }
+    } catch {
+        Write-Warn "Could not tune Wallpaper Engine settings: $($_.Exception.Message)"
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
+if ($yasbExe) {
+    if (-not $NoRestart) {
+        Write-Step "Launching YASB with matter config"
         Start-Process -FilePath $yasbExe
         Write-Ok "YASB launched!"
     }
@@ -326,7 +409,9 @@ if ($yasbExe) {
 
 Write-Host ""
 Write-Host "  Done! Quick tips:" -ForegroundColor Green
-Write-Host "   - Wallpapers manager : hover right screen edge (1s) or press Ctrl+Alt+W" -ForegroundColor Gray
+Write-Host "   - Desktop Picker     : press Ctrl+Alt+W" -ForegroundColor Gray
+Write-Host "   - Wallpapers manager : hover right screen edge (1s) or press Ctrl+Alt+M" -ForegroundColor Gray
+Write-Host "   - Matter settings    : press Ctrl+Alt+S" -ForegroundColor Gray
 Write-Host "   - Pin karaoke lyrics : middle-click Lyrics on the bar or click Pin in popup" -ForegroundColor Gray
 Write-Host "   - Weather bar mode   : middle-click Weather to cycle Full / Temp / Icon" -ForegroundColor Gray
 Write-Host "   - Clock timer        : right-click Clock for countdown timer" -ForegroundColor Gray

@@ -418,15 +418,32 @@ Item {
     }
     visible: shown
 
+    function mergeIgnoreList(configured: var, internalItems: var): var {
+        const out = []
+        if (configured && configured.length) {
+            for (let i = 0; i < configured.length; i++) {
+                const v = String(configured[i] || "")
+                if (v !== "" && out.indexOf(v) < 0)
+                    out.push(v)
+            }
+        }
+        for (let j = 0; j < internalItems.length; j++) {
+            const iv = internalItems[j]
+            if (out.indexOf(iv) < 0)
+                out.push(iv)
+        }
+        return out
+    }
+
     TaskbarApps {
         id: apps
 
         screenName: taskbar.settings.onlyThisScreen ? taskbar.bar.screenName : ""
         onlyVisible: taskbar.settings.onlyVisible
         strictFiltering: taskbar.settings.strictFiltering
-        ignoreClasses: taskbar.settings.ignoreClasses
+        ignoreClasses: taskbar.mergeIgnoreList(taskbar.settings.ignoreClasses, ["WPEOverlappedWallpaper", "WPEUIFadeWindow"])
         ignoreProcesses: taskbar.settings.ignoreProcesses
-        ignoreTitles: taskbar.settings.ignoreTitles
+        ignoreTitles: taskbar.mergeIgnoreList(taskbar.settings.ignoreTitles, ["MatterLivePreview", "MatterSnapPreview"])
     }
 
     // Runs the End task script; one at a time, as the menu can only start one

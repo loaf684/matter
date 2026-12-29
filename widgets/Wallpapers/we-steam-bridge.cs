@@ -10,7 +10,10 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using Microsoft.Win32;
@@ -140,6 +143,209 @@ namespace WeSteamBridge
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmFlush();
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
+
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongW")]
+        private static extern int SetWindowLongW(IntPtr hWnd, int nIndex, int dwNewLong);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetLayeredWindowAttributes(IntPtr hWnd, uint crKey, byte bAlpha, uint dwFlags);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+        private const uint WM_CLOSE = 0x0010U;
+        private const int DWMWA_DISALLOW_PEEK = 11;
+        private const int DWMWA_EXCLUDED_FROM_PEEK = 12;
+
+        [ComImport]
+        [Guid("56FDF342-FD6D-11d0-958A-006097C9A090")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface ITaskbarList
+        {
+            void HrInit();
+            void AddTab(IntPtr hwnd);
+            void DeleteTab(IntPtr hwnd);
+            void ActivateTab(IntPtr hwnd);
+            void SetActiveAlt(IntPtr hwnd);
+        }
+
+        private static readonly Guid CLSID_TaskbarList = new Guid("56FDF344-FD6D-11d0-958A-006097C9A090");
+
+        private static void TryRemoveFromTaskbar(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) return;
+            ITaskbarList tb = null;
+            try
+            {
+                Type t = Type.GetTypeFromCLSID(CLSID_TaskbarList, false);
+                if (t == null) return;
+                tb = (ITaskbarList)Activator.CreateInstance(t);
+                if (tb != null)
+                {
+                    tb.HrInit();
+                    tb.DeleteTab(hwnd);
+                }
+            }
+            catch { }
+            finally
+            {
+                if (tb != null) { try { Marshal.ReleaseComObject(tb); } catch { } }
+            }
+        }
+
+        private static void TryExcludeFromPeek(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) return;
+            try
+            {
+                int one = 1;
+                DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, ref one, 4);
+                DwmSetWindowAttribute(hwnd, DWMWA_DISALLOW_PEEK, ref one, 4);
+            }
+            catch { }
+        }
+
+        // Closes ONLY a named -playInWindow preview window without touching the desktop wallpaper!
+        // Note: WE's `-control closeWallpaper` takes `-location "<name>"` (NOT `-playInWindow`, which WE
+        // ignores and treats as bare `closeWallpaper`, closing EVERY desktop wallpaper!).
+        private static void CloseNamedWeWindow(string weExe, string winName)
+        {
+            if (string.IsNullOrEmpty(winName)) return;
+            IntPtr h = FindWindowW(null, winName);
+            if (h == IntPtr.Zero) return;
+
+            if (!string.IsNullOrEmpty(weExe) && File.Exists(weExe) && IsWeUiResponsive(350))
+            {
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    if (attempt > 0) Thread.Sleep(260);
+                    if (FindWindowW(null, winName) == IntPtr.Zero) return;
+                    bool muxOk;
+                    Mutex mux = AcquireWeControlMutex(2500, out muxOk);
+                    try
+                    {
+                        InvokeWeExe(weExe, "-control closeWallpaper -location \"" + winName + "\"", 3500);
+                    }
+                    finally
+                    {
+                        ReleaseWeControlMutex(mux, muxOk);
+                    }
+                    var sw = Stopwatch.StartNew();
+                    while (sw.ElapsedMilliseconds < 400)
+                    {
+                        if (FindWindowW(null, winName) == IntPtr.Zero) return;
+                        Thread.Sleep(25);
+                    }
+                }
+            }
+
+            // Safe per-HWND fallback: never touches desktop WPELiveWallpaper
+            h = FindWindowW(null, winName);
+            if (h != IntPtr.Zero && IsWindow(h))
+            {
+                PostMessageW(h, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                var sw2 = Stopwatch.StartNew();
+                while (sw2.ElapsedMilliseconds < 350)
+                {
+                    if (FindWindowW(null, winName) == IntPtr.Zero) break;
+                    Thread.Sleep(25);
+                }
+            }
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool IsHungAppWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr SendMessageTimeoutW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+
+        [DllImport("user32.dll")]
+        private static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool bRedraw);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetDC(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+        [DllImport("user32.dll")]
+        private static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr CreateRoundRectRgn(int x1, int y1, int x2, int y2, int cx, int cy);
+
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr CreateRectRgn(int x1, int y1, int x2, int y2);
+
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr CreateEllipticRgn(int x1, int y1, int x2, int y2);
+
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr CreatePolygonRgn(POINT[] lppt, int cPoints, int fnPolyFillMode);
+
+        [DllImport("gdi32.dll")]
+        private static extern int CombineRgn(IntPtr hrgnDest, IntPtr hrgnSrc1, IntPtr hrgnSrc2, int fnCombineMode);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool DeleteObject(IntPtr hObject);
+
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr CreateCompatibleBitmap(IntPtr hdc, int nWidth, int nHeight);
+
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr SelectObject(IntPtr hdc, IntPtr hgdiobj);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool DeleteDC(IntPtr hdc);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct PROCESSENTRY32W
+        {
+            public uint dwSize;
+            public uint cntUsage;
+            public uint th32ProcessID;
+            public IntPtr th32DefaultHeapID;
+            public uint th32ModuleID;
+            public uint cntThreads;
+            public uint th32ParentProcessID;
+            public int pcPriClassBase;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string szExeFile;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool Process32FirstW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool Process32NextW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
 
         private static bool IsWpeLiveChild(IntPtr ch)
         {
@@ -894,7 +1100,7 @@ namespace WeSteamBridge
             if (tStr == "" && tRaw.StartsWith("\"")) return false;
             if (tStr == "" && !tRaw.StartsWith("\"")) tStr = tRaw;
             hasTransition = true;
-            if (tStr == "-1")
+            if (tStr == "-1" || tStr == "-2" || string.Equals(tStr, "none", StringComparison.OrdinalIgnoreCase))
             {
                 fadeMs = 0;
                 return true;
@@ -905,7 +1111,7 @@ namespace WeSteamBridge
             {
                 string ttRaw = s.Substring(tts, tte - tts).Trim().Trim('"');
                 int parsed;
-                if (int.TryParse(ttRaw, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed) && parsed > 0)
+                if (int.TryParse(ttRaw, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed) && parsed >= 0)
                     rawFade = parsed;
             }
             fadeMs = Math.Max(0, Math.Min(3000, rawFade));
@@ -937,6 +1143,7 @@ namespace WeSteamBridge
             string curUser = Environment.UserName ?? "";
             int prefStart = 0, prefEnd = 0;
             bool hasPref = false;
+            bool prefHasSelected = false;
             int ownerStart = 0, ownerEnd = 0;
             bool hasOwner = false;
             string ownerDir = "";
@@ -954,9 +1161,17 @@ namespace WeSteamBridge
                 int ve = SkipJsonValue(s, vs, limit);
                 if (!string.Equals(key, "?installdirectory", StringComparison.OrdinalIgnoreCase) && vs < ve && s[vs] == '{')
                 {
-                    if (!hasPref && !string.IsNullOrEmpty(curUser) && string.Equals(key, curUser, StringComparison.OrdinalIgnoreCase))
+                    bool isCurUser = !string.IsNullOrEmpty(curUser) && string.Equals(key, curUser, StringComparison.OrdinalIgnoreCase);
+                    string d;
+                    bool hasSel = TryReadFirstSelectedDir(s, vs, ve, out d);
+                    if (isCurUser)
                     {
                         prefStart = vs; prefEnd = ve; hasPref = true;
+                        if (hasSel)
+                        {
+                            activeDirLower = d;
+                            prefHasSelected = true;
+                        }
                     }
                     else if (!hasPref)
                     {
@@ -966,30 +1181,21 @@ namespace WeSteamBridge
                             prefStart = vs; prefEnd = ve; hasPref = true;
                         }
                     }
-                    if (!hasOwner)
+                    if (hasSel && !hasOwner)
                     {
-                        string d;
-                        if (TryReadFirstSelectedDir(s, vs, ve, out d))
-                        {
-                            ownerStart = vs; ownerEnd = ve; ownerDir = d; hasOwner = true;
-                        }
-                    }
-                    if (!string.IsNullOrEmpty(curUser) && string.Equals(key, curUser, StringComparison.OrdinalIgnoreCase))
-                    {
-                        string d;
-                        if (TryReadFirstSelectedDir(s, vs, ve, out d))
-                        {
-                            activeDirLower = d;
-                            prefStart = vs; prefEnd = ve; hasPref = true;
-                        }
+                        ownerStart = vs; ownerEnd = ve; ownerDir = d; hasOwner = true;
                     }
                 }
                 i = ve;
             }
             if (string.IsNullOrEmpty(activeDirLower)) activeDirLower = ownerDir;
             bool hasTrans = false;
-            if (hasPref) TryReadBrowseFadeMs(s, prefStart, prefEnd, out hasTrans, out fadeMs);
-            if (!hasTrans && hasOwner) TryReadBrowseFadeMs(s, ownerStart, ownerEnd, out hasTrans, out fadeMs);
+            if (hasPref && prefHasSelected)
+                TryReadBrowseFadeMs(s, prefStart, prefEnd, out hasTrans, out fadeMs);
+            if (!hasTrans && hasOwner)
+                TryReadBrowseFadeMs(s, ownerStart, ownerEnd, out hasTrans, out fadeMs);
+            if (!hasTrans && hasPref && !prefHasSelected)
+                TryReadBrowseFadeMs(s, prefStart, prefEnd, out hasTrans, out fadeMs);
             readOk = true;
         }
 
@@ -1035,6 +1241,372 @@ namespace WeSteamBridge
             catch { return null; }
         }
 
+        private const uint SMTO_BLOCK = 0x0001U;
+        private const uint SMTO_ABORTIFHUNG = 0x0002U;
+        private const string WeControlMutexName = @"Local\MatterWeControlMutex";
+
+        private static bool IsWindowResponsive(IntPtr hwnd, int timeoutMs = 450)
+        {
+            if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) return false;
+            try
+            {
+                if (IsHungAppWindow(hwnd)) return false;
+                IntPtr res;
+                IntPtr ok = SendMessageTimeoutW(hwnd, 0, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG | SMTO_BLOCK, (uint)Math.Max(50, timeoutMs), out res);
+                return ok != IntPtr.Zero;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool IsWeUiResponsive(int timeoutMs = 450)
+        {
+            IntPtr tray = FindWindowW("WPETrayWindow", null);
+            return tray != IntPtr.Zero && IsWindowResponsive(tray, timeoutMs);
+        }
+
+        private static Mutex AcquireWeControlMutex(int timeoutMs, out bool acquired)
+        {
+            acquired = false;
+            try
+            {
+                var m = new Mutex(false, WeControlMutexName);
+                try
+                {
+                    acquired = m.WaitOne(Math.Max(0, timeoutMs));
+                }
+                catch (AbandonedMutexException)
+                {
+                    acquired = true;
+                }
+                if (!acquired)
+                {
+                    try { m.Dispose(); } catch { }
+                    return null;
+                }
+                return m;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static void ReleaseWeControlMutex(Mutex m, bool acquired)
+        {
+            if (m == null) return;
+            if (acquired)
+            {
+                try { m.ReleaseMutex(); } catch { }
+            }
+            try { m.Dispose(); } catch { }
+        }
+
+        private static void ResetWeFaultyShutdownRegistry()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Software\WallpaperEngine", true))
+                {
+                    if (key != null)
+                        key.SetValue("faultyShutdown", 0, RegistryValueKind.DWord);
+                }
+            }
+            catch { }
+        }
+
+        private static bool RecoverHungWallpaperEngine(string weExe, int maxWaitMs = 5500)
+        {
+            if (string.IsNullOrEmpty(weExe) || !File.Exists(weExe)) return false;
+            bool acquired;
+            Mutex m = AcquireWeControlMutex(3000, out acquired);
+            try
+            {
+                foreach (string pname in new[] { "wallpaper64", "wallpaper32", "webwallpaper64", "webwallpaper32" })
+                {
+                    try
+                    {
+                        foreach (Process p in Process.GetProcessesByName(pname))
+                        {
+                            try { p.Kill(); } catch { }
+                            try { p.Dispose(); } catch { }
+                        }
+                    }
+                    catch { }
+                }
+
+                var exitSw = Stopwatch.StartNew();
+                while (exitSw.ElapsedMilliseconds < 2200)
+                {
+                    if (Process.GetProcessesByName("wallpaper64").Length == 0
+                        && Process.GetProcessesByName("wallpaper32").Length == 0)
+                        break;
+                    Thread.Sleep(40);
+                }
+
+                ResetWeFaultyShutdownRegistry();
+                Process launched = StartWeExeAsync(weExe, "");
+                if (launched != null) { try { launched.Dispose(); } catch { } }
+
+                var waitSw = Stopwatch.StartNew();
+                while (waitSw.ElapsedMilliseconds < maxWaitMs)
+                {
+                    if (IsWeUiResponsive(400))
+                    {
+                        Thread.Sleep(260);
+                        return true;
+                    }
+                    Thread.Sleep(80);
+                }
+                return IsWeUiResponsive(400);
+            }
+            finally
+            {
+                ReleaseWeControlMutex(m, acquired);
+            }
+        }
+
+        private static string ComputeMd5Key16(string normLower)
+        {
+            using (var md5 = MD5.Create())
+            {
+                byte[] hash = md5.ComputeHash(Encoding.UTF8.GetBytes(normLower ?? ""));
+                var sb = new StringBuilder(16);
+                for (int i = 0; i < 8 && i < hash.Length; i++)
+                    sb.Append(hash[i].ToString("x2", CultureInfo.InvariantCulture));
+                return sb.ToString();
+            }
+        }
+
+        private static bool CaptureHwndToJpeg(
+            IntPtr hwnd,
+            string outPath,
+            int maxDim,
+            out int outW,
+            out int outH,
+            out double meanLuma,
+            out double stdLuma,
+            out double meanEdge,
+            bool rejectBlank = true)
+        {
+            outW = 0;
+            outH = 0;
+            meanLuma = 0.0;
+            stdLuma = 0.0;
+            meanEdge = 0.0;
+            if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || !IsWindowResponsive(hwnd, 350)) return false;
+
+            RECT cr;
+            int w = 0, h = 0;
+            if (GetClientRect(hwnd, out cr))
+            {
+                w = cr.Right - cr.Left;
+                h = cr.Bottom - cr.Top;
+            }
+            if (w < 16 || h < 16)
+            {
+                RECT wr;
+                if (GetWindowRect(hwnd, out wr))
+                {
+                    w = wr.Right - wr.Left;
+                    h = wr.Bottom - wr.Top;
+                }
+            }
+            if (w < 16 || h < 16 || w > 8192 || h > 8192) return false;
+
+            IntPtr hdcWin = GetDC(hwnd);
+            if (hdcWin == IntPtr.Zero) return false;
+            IntPtr memDc = IntPtr.Zero;
+            IntPtr hBmp = IntPtr.Zero;
+            IntPtr oldObj = IntPtr.Zero;
+            try
+            {
+                memDc = CreateCompatibleDC(hdcWin);
+                if (memDc == IntPtr.Zero) return false;
+                hBmp = CreateCompatibleBitmap(hdcWin, w, h);
+                if (hBmp == IntPtr.Zero) return false;
+                oldObj = SelectObject(memDc, hBmp);
+
+                bool printed = PrintWindow(hwnd, memDc, 2); // PW_RENDERFULLCONTENT
+                if (!printed) printed = PrintWindow(hwnd, memDc, 0);
+                if (!printed) return false;
+
+                using (Bitmap rawBmp = Image.FromHbitmap(hBmp))
+                {
+                    // Fast 24x14 luminance mean/std probe via LockBits (avoids per-pixel GetPixel overhead)
+                    var rect = new Rectangle(0, 0, rawBmp.Width, rawBmp.Height);
+                    BitmapData bd = rawBmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+                    try
+                    {
+                        int stride = Math.Abs(bd.Stride);
+                        byte[] rowBuf = new byte[stride];
+                        const int cols = 24;
+                        const int rows = 14;
+                        double[] grid = new double[rows * cols];
+                        double sum = 0.0;
+                        double sumSq = 0.0;
+                        int count = 0;
+                        for (int r = 0; r < rows; r++)
+                        {
+                            // Sample interior 10%..90% so window chrome/borders never skew luminance variance
+                            int y = Math.Min(rawBmp.Height - 1, Math.Max(0, (int)((0.10 + 0.80 * ((r + 0.5) / rows)) * rawBmp.Height)));
+                            IntPtr rowPtr = new IntPtr(bd.Scan0.ToInt64() + (long)y * bd.Stride);
+                            Marshal.Copy(rowPtr, rowBuf, 0, stride);
+                            for (int c = 0; c < cols; c++)
+                            {
+                                int x = Math.Min(rawBmp.Width - 1, Math.Max(0, (int)((0.10 + 0.80 * ((c + 0.5) / cols)) * rawBmp.Width)));
+                                int off = x * 4;
+                                if (off + 2 >= stride) continue;
+                                double luma = 0.114 * rowBuf[off] + 0.587 * rowBuf[off + 1] + 0.299 * rowBuf[off + 2];
+                                grid[r * cols + c] = luma;
+                                sum += luma;
+                                sumSq += luma * luma;
+                                count++;
+                            }
+                        }
+                        if (count > 0)
+                        {
+                            meanLuma = sum / count;
+                            double varL = (sumSq / count) - (meanLuma * meanLuma);
+                            stdLuma = varL > 0.0 ? Math.Sqrt(varL) : 0.0;
+                            double edgeSum = 0.0;
+                            int edgeCnt = 0;
+                            for (int r = 0; r < rows; r++)
+                            {
+                                for (int c = 0; c < cols; c++)
+                                {
+                                    double cur = grid[r * cols + c];
+                                    if (c > 0) { edgeSum += Math.Abs(cur - grid[r * cols + (c - 1)]); edgeCnt++; }
+                                    if (r > 0) { edgeSum += Math.Abs(cur - grid[(r - 1) * cols + c]); edgeCnt++; }
+                                }
+                            }
+                            if (edgeCnt > 0) meanEdge = edgeSum / edgeCnt;
+                        }
+                    }
+                    finally
+                    {
+                        rawBmp.UnlockBits(bd);
+                    }
+
+                    outW = rawBmp.Width;
+                    outH = rawBmp.Height;
+                    if (string.IsNullOrEmpty(outPath)) return true;
+                    // Never write a pure-black / blank PrintWindow failure to disk!
+                    if (rejectBlank && meanLuma < 4.0 && stdLuma < 3.0) return false;
+
+                    int dstW = rawBmp.Width;
+                    int dstH = rawBmp.Height;
+                    if (maxDim > 0 && Math.Max(dstW, dstH) > maxDim)
+                    {
+                        double sc = (double)maxDim / (double)Math.Max(dstW, dstH);
+                        dstW = Math.Max(1, (int)Math.Round(dstW * sc));
+                        dstH = Math.Max(1, (int)Math.Round(dstH * sc));
+                    }
+
+                    string dir = Path.GetDirectoryName(outPath);
+                    if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                        Directory.CreateDirectory(dir);
+
+                    string tmpPath = UniqueTmpPath(outPath);
+                    try
+                    {
+                        ImageCodecInfo jpgEnc = GetJpegEncoder();
+                        if (dstW != rawBmp.Width || dstH != rawBmp.Height)
+                        {
+                            using (var scaled = new Bitmap(dstW, dstH, PixelFormat.Format24bppRgb))
+                            {
+                                using (Graphics g = Graphics.FromImage(scaled))
+                                {
+                                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                                    g.SmoothingMode = SmoothingMode.HighQuality;
+                                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                                    g.DrawImage(rawBmp, 0, 0, dstW, dstH);
+                                }
+                                if (jpgEnc != null)
+                                {
+                                    using (var ep = new EncoderParameters(1))
+                                    {
+                                        ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 92L);
+                                        scaled.Save(tmpPath, jpgEnc, ep);
+                                    }
+                                }
+                                else
+                                {
+                                    scaled.Save(tmpPath, ImageFormat.Jpeg);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            if (jpgEnc != null)
+                            {
+                                using (var ep = new EncoderParameters(1))
+                                {
+                                    ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 92L);
+                                    rawBmp.Save(tmpPath, jpgEnc, ep);
+                                }
+                            }
+                            else
+                            {
+                                rawBmp.Save(tmpPath, ImageFormat.Jpeg);
+                            }
+                        }
+                        AtomicReplaceFile(tmpPath, outPath);
+                        outW = dstW;
+                        outH = dstH;
+                        return true;
+                    }
+                    finally
+                    {
+                        try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                    }
+                }
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (memDc != IntPtr.Zero && oldObj != IntPtr.Zero) SelectObject(memDc, oldObj);
+                if (hBmp != IntPtr.Zero) DeleteObject(hBmp);
+                if (memDc != IntPtr.Zero) DeleteDC(memDc);
+                ReleaseDC(hwnd, hdcWin);
+            }
+        }
+
+        private static void RunCaptureDesktopWe(string outPath, int maxDim)
+        {
+            try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
+            if (string.IsNullOrEmpty(outPath))
+            {
+                WriteError("Missing output path");
+                return;
+            }
+            IntPtr hwnd = GetActiveWpeHwnd();
+            if (hwnd == IntPtr.Zero)
+            {
+                Console.WriteLine("{\"ok\":false,\"active\":false,\"error\":\"No active Wallpaper Engine desktop window\"}");
+                return;
+            }
+            int w, h;
+            double meanL, stdL, edgeL;
+            bool ok = CaptureHwndToJpeg(hwnd, outPath, maxDim > 0 ? maxDim : 2560, out w, out h, out meanL, out stdL, out edgeL, true);
+            var sb = new StringBuilder(256);
+            sb.Append("{\"ok\":").Append(ok ? "true" : "false")
+              .Append(",\"active\":true,\"hwnd\":").Append(hwnd.ToInt64())
+              .Append(",\"width\":").Append(w)
+              .Append(",\"height\":").Append(h)
+              .Append(",\"mean\":").Append(meanL.ToString("F1", CultureInfo.InvariantCulture))
+              .Append(",\"std\":").Append(stdL.ToString("F1", CultureInfo.InvariantCulture))
+              .Append(",\"edge\":").Append(edgeL.ToString("F1", CultureInfo.InvariantCulture))
+              .Append(",\"path\":"); AppendJsonString(sb, ok ? outPath : "");
+            sb.Append('}');
+            Console.WriteLine(sb.ToString());
+        }
+
         private static void RunApplyWe(
             string weExeHint,
             string weDir,
@@ -1045,8 +1617,11 @@ namespace WeSteamBridge
             bool paused,
             string previewHint,
             string genFile,
-            long expectedGen)
+            long expectedGen,
+            string snapDir,
+            string snapOut)
         {
+            try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
             if (IsGenSuperseded(genFile, expectedGen))
             {
                 Console.WriteLine("{\"ok\":false,\"superseded\":true}");
@@ -1068,12 +1643,6 @@ namespace WeSteamBridge
 
             bool running = Process.GetProcessesByName("wallpaper64").Length > 0
                 || Process.GetProcessesByName("wallpaper32").Length > 0;
-            bool hasTray = running && FindWindowW("WPETrayWindow", null) != IntPtr.Zero;
-            if (!running || !hasTray)
-            {
-                Console.WriteLine("{\"ok\":false,\"fallback\":true,\"reason\":\"not_ready\"}");
-                return;
-            }
             string weExe = ResolveRunningWeExe(weExeHint);
             if (string.IsNullOrEmpty(weExe))
             {
@@ -1083,6 +1652,19 @@ namespace WeSteamBridge
             if (string.IsNullOrEmpty(weDir))
             {
                 try { weDir = Path.GetDirectoryName(weExe) ?? ""; } catch { weDir = ""; }
+            }
+            bool recoveredHung = false;
+            if (running && !IsWeUiResponsive(450))
+            {
+                recoveredHung = RecoverHungWallpaperEngine(weExe, 5500);
+                running = Process.GetProcessesByName("wallpaper64").Length > 0
+                    || Process.GetProcessesByName("wallpaper32").Length > 0;
+            }
+            bool hasTray = running && FindWindowW("WPETrayWindow", null) != IntPtr.Zero;
+            if (!running || !hasTray)
+            {
+                Console.WriteLine("{\"ok\":false,\"fallback\":true,\"reason\":\"not_ready\"}");
+                return;
             }
 
             IntPtr beforeHwnd = GetActiveWpeHwnd();
@@ -1126,30 +1708,40 @@ namespace WeSteamBridge
             var launchedProcs = new List<Process>();
             Action sendOpen = () =>
             {
-                string quotedTarget = "\"" + target.Replace("\"", "\\\"") + "\"";
-                if (monitor >= 0)
+                bool muxOk;
+                Mutex mux = AcquireWeControlMutex(2500, out muxOk);
+                try
                 {
-                    var p = StartWeExeAsync(weExe, "-control openWallpaper -file " + quotedTarget + " -monitor " + monitor.ToString(CultureInfo.InvariantCulture));
-                    if (p != null) launchedProcs.Add(p);
-                }
-                else if (effScreenCount > 1)
-                {
-                    for (int m = 0; m < effScreenCount; m++)
+                    string quotedTarget = "\"" + target.Replace("\"", "\\\"") + "\"";
+                    if (monitor >= 0)
                     {
-                        string argsM = "-control openWallpaper -file " + quotedTarget + " -monitor " + m.ToString(CultureInfo.InvariantCulture);
-                        if (m < effScreenCount - 1)
-                            InvokeWeExe(weExe, argsM, 3000);
-                        else
+                        var p = StartWeExeAsync(weExe, "-control openWallpaper -file " + quotedTarget + " -monitor " + monitor.ToString(CultureInfo.InvariantCulture));
+                        if (p != null) launchedProcs.Add(p);
+                    }
+                    else if (effScreenCount > 1)
+                    {
+                        for (int m = 0; m < effScreenCount; m++)
                         {
-                            var p = StartWeExeAsync(weExe, argsM);
-                            if (p != null) launchedProcs.Add(p);
+                            string argsM = "-control openWallpaper -file " + quotedTarget + " -monitor " + m.ToString(CultureInfo.InvariantCulture);
+                            if (m < effScreenCount - 1)
+                                InvokeWeExe(weExe, argsM, 3000);
+                            else
+                            {
+                                var p = StartWeExeAsync(weExe, argsM);
+                                if (p != null) launchedProcs.Add(p);
+                            }
                         }
                     }
+                    else
+                    {
+                        var p = StartWeExeAsync(weExe, "-control openWallpaper -file " + quotedTarget);
+                        if (p != null) launchedProcs.Add(p);
+                    }
+                    Thread.Sleep(60);
                 }
-                else
+                finally
                 {
-                    var p = StartWeExeAsync(weExe, "-control openWallpaper -file " + quotedTarget);
-                    if (p != null) launchedProcs.Add(p);
+                    ReleaseWeControlMutex(mux, muxOk);
                 }
             };
 
@@ -1163,9 +1755,9 @@ namespace WeSteamBridge
             long fadeGoneAtMs = -1;
             long hwndSwappedAtMs = -1;
             int minNoFadeMs = wasActive
-                ? ((weFadeMs > 0 ? (weFadeMs + 450) : 450) + extraMs)
-                : (Math.Max(320, weFadeMs > 0 ? (weFadeMs + 120) : 320) + extraMs);
-            int maxWaitMs = Math.Max(weFadeMs + 3200, 5500);
+                ? ((weFadeMs > 0 ? (weFadeMs + 220) : 280) + extraMs)
+                : (Math.Max(220, weFadeMs > 0 ? (weFadeMs + 100) : 220) + extraMs);
+            int maxWaitMs = Math.Max(weFadeMs + 3200, 5200);
 
             var sw = Stopwatch.StartNew();
             try
@@ -1229,22 +1821,31 @@ namespace WeSteamBridge
 
                     if (!accepted)
                     {
-                        if (!played && elapsed >= 1200 && curHwnd == IntPtr.Zero)
+                        if (!played && elapsed >= 900 && curHwnd == IntPtr.Zero)
                         {
                             played = true;
                             var p = StartWeExeAsync(weExe, "-control play");
                             if (p != null) launchedProcs.Add(p);
-                            if (SleepInterruptible(550, genFile, expectedGen))
+                            if (SleepInterruptible(450, genFile, expectedGen))
                             {
                                 superseded = true;
                                 break;
                             }
                             sendOpen();
                         }
-                        else if ((retries == 0 && elapsed >= 1600) || (retries == 1 && elapsed >= 3000))
+                        else if ((retries == 0 && elapsed >= 750) || (retries == 1 && elapsed >= 1700))
                         {
                             retries++;
                             sendOpen();
+                        }
+                        else if (!recoveredHung && retries >= 2 && elapsed >= 2600 && !IsWeUiResponsive(350))
+                        {
+                            recoveredHung = true;
+                            if (RecoverHungWallpaperEngine(weExe, 5500))
+                            {
+                                maxWaitMs = (int)elapsed + Math.Max(weFadeMs + 2500, 3500);
+                                sendOpen();
+                            }
                         }
                     }
                     else if (curHwnd == IntPtr.Zero && !played && elapsed >= 850)
@@ -1287,8 +1888,38 @@ namespace WeSteamBridge
             }
             sw.Stop();
 
+            // Only capture from WPELiveWallpaper if PrintWindow returns a genuinely rich frame (never overwrite valid stills with black!)
+            string liveSnapPath = "";
+            if (!superseded && (!string.IsNullOrEmpty(snapOut) || !string.IsNullOrEmpty(snapDir)))
+            {
+                string dstSnap = snapOut;
+                if (string.IsNullOrEmpty(dstSnap) && !string.IsNullOrEmpty(snapDir) && !string.IsNullOrEmpty(targetDir))
+                    dstSnap = Path.Combine(snapDir, ComputeMd5Key16(targetDir) + "_ext.jpg");
+                bool needSnap = !string.IsNullOrEmpty(dstSnap)
+                    && (!File.Exists(dstSnap) || new FileInfo(dstSnap).Length < 5000);
+                if (!string.IsNullOrEmpty(dstSnap) && (!string.IsNullOrEmpty(snapOut) || needSnap))
+                {
+                    IntPtr liveH = GetActiveWpeHwnd();
+                    if (liveH != IntPtr.Zero)
+                    {
+                        int cw, ch;
+                        double meanL, stdL, edgeL;
+                        if (CaptureHwndToJpeg(liveH, null, 0, out cw, out ch, out meanL, out stdL, out edgeL, true)
+                            && stdL >= 18.0 && meanL >= 10.0 && edgeL >= 4.0)
+                        {
+                            if (CaptureHwndToJpeg(liveH, dstSnap, 1920, out cw, out ch, out meanL, out stdL, out edgeL, true))
+                                liveSnapPath = dstSnap;
+                        }
+                    }
+                }
+            }
+
             string outPreview = "";
-            if (!string.IsNullOrEmpty(previewHint) && File.Exists(previewHint))
+            if (!string.IsNullOrEmpty(liveSnapPath) && File.Exists(liveSnapPath))
+            {
+                outPreview = liveSnapPath;
+            }
+            else if (!string.IsNullOrEmpty(previewHint) && File.Exists(previewHint))
             {
                 try { outPreview = Path.GetFullPath(previewHint); } catch { outPreview = previewHint; }
             }
@@ -1297,19 +1928,1517 @@ namespace WeSteamBridge
                 try { outPreview = ResolveFallbackProjectPreview(Path.GetDirectoryName(target) ?? "", metaPreviewDecl); } catch { }
             }
 
-            var sb = new StringBuilder(512);
-            sb.Append("{\"ok\":").Append(superseded ? "false" : "true")
+            bool applyOk = !superseded && (accepted || (sameTarget && GetActiveWpeHwnd() != IntPtr.Zero));
+            var sb = new StringBuilder(640);
+            sb.Append("{\"ok\":").Append(applyOk ? "true" : "false")
               .Append(",\"superseded\":").Append(superseded ? "true" : "false")
               .Append(",\"accepted\":").Append(accepted ? "true" : "false")
+              .Append(",\"recoveredHung\":").Append(recoveredHung ? "true" : "false")
               .Append(",\"sameTarget\":").Append(sameTarget ? "true" : "false")
               .Append(",\"sawFade\":").Append(sawFade ? "true" : "false")
               .Append(",\"fadeMs\":").Append(weFadeMs)
               .Append(",\"waitedMs\":").Append(sw.ElapsedMilliseconds)
               .Append(",\"activeProjectPath\":"); AppendJsonString(sb, target);
             sb.Append(",\"previewPath\":"); AppendJsonString(sb, outPreview);
+            sb.Append(",\"liveSnapPath\":"); AppendJsonString(sb, liveSnapPath);
             sb.Append(",\"desktopLayout\":").Append(layoutSb.ToString())
               .Append('}');
             Console.WriteLine(sb.ToString());
+        }
+
+        // ── Native Wallpaper Engine Live Preview Host Daemon (`live-host` / `live-host-start`) ──
+
+        private static int ReadJsonIntMember(string s, int objStart, int objEnd, string key, int defVal)
+        {
+            int vs, ve;
+            if (!TryFindJsonMember(s, objStart, objEnd, key, out vs, out ve)) return defVal;
+            string raw = s.Substring(vs, ve - vs).Trim();
+            double d;
+            if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out d))
+                return (int)Math.Round(d);
+            return defVal;
+        }
+
+        private static bool ReadJsonBoolMember(string s, int objStart, int objEnd, string key, bool defVal)
+        {
+            int vs, ve;
+            if (!TryFindJsonMember(s, objStart, objEnd, key, out vs, out ve)) return defVal;
+            string raw = s.Substring(vs, ve - vs).Trim().ToLowerInvariant();
+            if (raw == "true" || raw == "1") return true;
+            if (raw == "false" || raw == "0") return false;
+            return defVal;
+        }
+
+        private static double[] ReadJsonDoubleArrayMember(string s, int objStart, int objEnd, string key)
+        {
+            int vs, ve;
+            if (!TryFindJsonMember(s, objStart, objEnd, key, out vs, out ve)) return null;
+            int i = SkipJsonWs(s, vs, ve);
+            if (i >= ve || s[i] != '[') return null;
+            i++;
+            var list = new List<double>();
+            while (i < ve)
+            {
+                i = SkipJsonWs(s, i, ve);
+                if (i >= ve || s[i] == ']') break;
+                int ns = i;
+                while (i < ve && s[i] != ',' && s[i] != ']' && !char.IsWhiteSpace(s[i])) i++;
+                double d;
+                if (double.TryParse(s.Substring(ns, i - ns), NumberStyles.Float, CultureInfo.InvariantCulture, out d))
+                    list.Add(d);
+                i = SkipJsonWs(s, i, ve);
+                if (i < ve && s[i] == ',') i++;
+            }
+            return list.Count > 0 ? list.ToArray() : null;
+        }
+
+        private static POINT[] ReadJsonPolyMember(string s, int objStart, int objEnd, string key)
+        {
+            int vs, ve;
+            if (!TryFindJsonMember(s, objStart, objEnd, key, out vs, out ve)) return null;
+            int i = SkipJsonWs(s, vs, ve);
+            if (i >= ve || s[i] != '[') return null;
+            i++;
+            var pts = new List<POINT>();
+            while (i < ve)
+            {
+                i = SkipJsonWs(s, i, ve);
+                if (i >= ve || s[i] == ']') break;
+                if (s[i] != '[') { i++; continue; }
+                int pairEnd = SkipJsonValue(s, i, ve);
+                double[] xy = ReadJsonDoubleArrayMember("{\"p\":" + s.Substring(i, pairEnd - i) + "}", 0, pairEnd - i + 6, "p");
+                if (xy != null && xy.Length >= 2)
+                {
+                    POINT pt;
+                    pt.X = (int)Math.Round(xy[0]);
+                    pt.Y = (int)Math.Round(xy[1]);
+                    pts.Add(pt);
+                }
+                i = SkipJsonWs(s, pairEnd, ve);
+                if (i < ve && s[i] == ',') i++;
+            }
+            return pts.Count >= 3 ? pts.ToArray() : null;
+        }
+
+        private static int FindAncestorHostPid()
+        {
+            var parentMap = new Dictionary<int, int>();
+            var nameMap = new Dictionary<int, string>();
+            IntPtr snap = CreateToolhelp32Snapshot(2, 0); // TH32CS_SNAPPROCESS
+            if (snap != IntPtr.Zero && snap != new IntPtr(-1))
+            {
+                try
+                {
+                    var pe = new PROCESSENTRY32W();
+                    pe.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W));
+                    if (Process32FirstW(snap, ref pe))
+                    {
+                        do
+                        {
+                            int pid = (int)pe.th32ProcessID;
+                            parentMap[pid] = (int)pe.th32ParentProcessID;
+                            nameMap[pid] = (pe.szExeFile ?? "").ToLowerInvariant();
+                        }
+                        while (Process32NextW(snap, ref pe));
+                    }
+                }
+                finally
+                {
+                    CloseHandle(snap);
+                }
+            }
+            int cur = Process.GetCurrentProcess().Id;
+            var visited = new HashSet<int>();
+            int firstParent = 0;
+            for (int depth = 0; depth < 8; depth++)
+            {
+                int ppid;
+                if (!parentMap.TryGetValue(cur, out ppid) || ppid <= 4 || visited.Contains(ppid))
+                    break;
+                visited.Add(ppid);
+                if (depth == 0) firstParent = ppid;
+                string pname;
+                if (nameMap.TryGetValue(ppid, out pname))
+                {
+                    if (pname.Contains("yasb") || pname == "pythonw.exe" || pname == "python.exe")
+                        return ppid;
+                }
+                cur = ppid;
+            }
+            return firstParent;
+        }
+
+        private static bool IsPidAlive(int pid)
+        {
+            if (pid <= 0) return true;
+            try
+            {
+                using (Process p = Process.GetProcessById(pid))
+                {
+                    return !p.HasExited;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool TryProbeLiveHostHealth(int port, string token, int timeoutMs)
+        {
+            if (port <= 0 || string.IsNullOrEmpty(token)) return false;
+            try
+            {
+                using (var client = new TcpClient())
+                {
+                    IAsyncResult ar = client.BeginConnect(IPAddress.Loopback, port, null, null);
+                    if (!ar.AsyncWaitHandle.WaitOne(timeoutMs)) return false;
+                    client.EndConnect(ar);
+                    client.ReceiveTimeout = timeoutMs;
+                    client.SendTimeout = timeoutMs;
+                    using (NetworkStream ns = client.GetStream())
+                    {
+                        string req = "GET /health?t=" + Uri.EscapeDataString(token) + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+                        byte[] reqBytes = Encoding.ASCII.GetBytes(req);
+                        ns.Write(reqBytes, 0, reqBytes.Length);
+                        var ms = new MemoryStream();
+                        byte[] buf = new byte[1024];
+                        int n;
+                        while ((n = ns.Read(buf, 0, buf.Length)) > 0)
+                        {
+                            ms.Write(buf, 0, n);
+                            if (ms.Length > 8192) break;
+                        }
+                        string resp = Encoding.UTF8.GetString(ms.ToArray());
+                        return resp.IndexOf("200 OK", StringComparison.OrdinalIgnoreCase) >= 0
+                            && resp.IndexOf("\"ok\":true", StringComparison.Ordinal) >= 0;
+                    }
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private sealed class LiveHostServer
+        {
+            private const string PreviewWinName = "MatterLivePreview";
+            private const int GWL_STYLE = -16;
+            private const int GWL_EXSTYLE = -20;
+            private const uint WS_POPUP = 0x80000000U;
+            private const uint WS_VISIBLE = 0x10000000U;
+            private const uint WS_CLIPSIBLINGS = 0x04000000U;
+            private const uint WS_CLIPCHILDREN = 0x02000000U;
+            private const uint WS_BORDER_MASK = 0x00CF0000U; // CAPTION|THICKFRAME|BORDER|DLGFRAME|SYSMENU|MIN/MAX
+            private const uint WS_EX_TOPMOST = 0x00000008U;
+            private const uint WS_EX_APPWINDOW = 0x00040000U;
+            private const uint WS_EX_TOOLWINDOW = 0x00000080U;
+            private const uint WS_EX_NOACTIVATE = 0x08000000U;
+            private const uint WS_EX_TRANSPARENT = 0x00000020U;
+            private const uint WS_EX_LAYERED = 0x00080000U;
+            private const uint SWP_NOACTIVATE = 0x0010U;
+            private const uint SWP_SHOWWINDOW = 0x0040U;
+            private const uint SWP_NOZORDER = 0x0004U;
+            private const uint SWP_NOSIZE = 0x0001U;
+            private const uint SWP_NOMOVE = 0x0002U;
+            private const uint SWP_FRAMECHANGED = 0x0020U;
+            private const uint SWP_NOSENDCHANGING = 0x0400U;
+            private const uint SWP_ASYNCWINDOWPOS = 0x4000U;
+            private const uint LWA_ALPHA = 0x0002U;
+            private const int RGN_DIFF = 4;
+
+            private readonly object _lock = new object();
+            private readonly object _weOpLock = new object();
+            private long _lastWeControlTicks = 0;
+            private readonly string _weExeHint;
+            private readonly string _stateFile;
+            private readonly int _parentPid;
+            private readonly string _token;
+            private TcpListener _listener;
+            private volatile bool _running = true;
+
+            private long _loadSeq = 0;
+            private bool _wantVisible = false;
+            private bool _ready = false;
+            private bool _snapReady = false;
+            private string _projectPath = "";
+            private string _loadedProjectPath = "";
+            private string _snapPath = "";
+            private string _lastError = "";
+            private int _x = 0, _y = 0, _w = 640, _h = 360, _radius = 0;
+            private POINT[] _poly = null;
+            private double[] _excludeCircle = null;
+            private string _anchorTitle = "";
+            private bool _aboveAnchor = true;
+            private byte _alpha = 255;
+            private IntPtr _weHwnd = IntPtr.Zero;
+            private long _hiddenSinceTicks = 0;
+            private bool _loadWorkerBusy = false;
+
+            public LiveHostServer(string weExeHint, string stateFile, int parentPid)
+            {
+                _weExeHint = weExeHint ?? "";
+                _stateFile = stateFile ?? "";
+                _parentPid = parentPid;
+                byte[] rnd = new byte[16];
+                using (var rng = new RNGCryptoServiceProvider()) { rng.GetBytes(rnd); }
+                var tsb = new StringBuilder(32);
+                for (int i = 0; i < rnd.Length; i++) tsb.Append(rnd[i].ToString("x2", CultureInfo.InvariantCulture));
+                _token = tsb.ToString();
+            }
+
+            public void Run()
+            {
+                try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
+                _listener = new TcpListener(IPAddress.Loopback, 0);
+                _listener.Start();
+                int port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+                WriteStateFile(port);
+
+                var wd = new Thread(WatchdogLoop);
+                wd.IsBackground = true;
+                wd.Start();
+
+                try
+                {
+                    while (_running)
+                    {
+                        TcpClient client;
+                        try { client = _listener.AcceptTcpClient(); }
+                        catch { if (!_running) break; continue; }
+                        ThreadPool.QueueUserWorkItem(HandleClient, client);
+                    }
+                }
+                finally
+                {
+                    _running = false;
+                    try { _listener.Stop(); } catch { }
+                    ClosePreviewWindowSync();
+                    TryDeleteStateFile();
+                }
+            }
+
+            private void WriteStateFile(int port)
+            {
+                if (string.IsNullOrEmpty(_stateFile)) return;
+                try
+                {
+                    string dir = Path.GetDirectoryName(_stateFile);
+                    if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                        Directory.CreateDirectory(dir);
+                    var sb = new StringBuilder(160);
+                    sb.Append("{\"ok\":true,\"pid\":").Append(Process.GetCurrentProcess().Id)
+                      .Append(",\"port\":").Append(port)
+                      .Append(",\"token\":"); AppendJsonString(sb, _token);
+                    sb.Append('}');
+                    string tmp = UniqueTmpPath(_stateFile);
+                    File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
+                    AtomicReplaceFile(tmp, _stateFile);
+                }
+                catch { }
+            }
+
+            private void TryDeleteStateFile()
+            {
+                if (string.IsNullOrEmpty(_stateFile)) return;
+                try
+                {
+                    if (File.Exists(_stateFile))
+                    {
+                        string raw = File.ReadAllText(_stateFile, Encoding.UTF8);
+                        if (raw.IndexOf(_token, StringComparison.Ordinal) >= 0)
+                            File.Delete(_stateFile);
+                    }
+                }
+                catch { }
+            }
+
+            private IntPtr ResolvePreviewHwndLocked()
+            {
+                if (_weHwnd != IntPtr.Zero && IsWindow(_weHwnd))
+                    return _weHwnd;
+                _weHwnd = FindWindowW(null, PreviewWinName);
+                return _weHwnd;
+            }
+
+            private static bool EnforcePreviewStyles(IntPtr hwnd, bool ensureHiddenAlpha, bool stripBorders = false)
+            {
+                if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || !IsWindowResponsive(hwnd, 250)) return false;
+                bool styleChanged = false;
+                if (stripBorders)
+                {
+                    uint st = unchecked((uint)GetWindowLongW(hwnd, GWL_STYLE));
+                    if ((st & WS_BORDER_MASK) != 0)
+                    {
+                        uint newSt = (st & ~WS_BORDER_MASK) | WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
+                        if (newSt != st)
+                        {
+                            SetWindowLongW(hwnd, GWL_STYLE, unchecked((int)newSt));
+                            styleChanged = true;
+                        }
+                    }
+                }
+
+                uint ex = unchecked((uint)GetWindowLongW(hwnd, GWL_EXSTYLE));
+                uint newEx = (ex & ~WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED;
+                if (newEx != ex)
+                {
+                    SetWindowLongW(hwnd, GWL_EXSTYLE, unchecked((int)newEx));
+                    styleChanged = true;
+                }
+
+                if (styleChanged)
+                    SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS);
+
+                TryRemoveFromTaskbar(hwnd);
+                TryExcludeFromPeek(hwnd);
+
+                if (ensureHiddenAlpha)
+                    SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+                return styleChanged;
+            }
+
+            private static void ApplyRegion(IntPtr hwnd, int w, int h, int radius, POINT[] poly, double[] excludeCircle)
+            {
+                if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || w < 2 || h < 2) return;
+                IntPtr rgn = IntPtr.Zero;
+                bool hasExclude = excludeCircle != null && excludeCircle.Length >= 3 && excludeCircle[2] > 1.0;
+
+                if (poly != null && poly.Length >= 3)
+                {
+                    rgn = CreatePolygonRgn(poly, poly.Length, 1);
+                }
+                else if (radius > 0)
+                {
+                    int rr = Math.Min(radius, Math.Min(w / 2, h / 2));
+                    rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, rr * 2, rr * 2);
+                }
+                else if (hasExclude)
+                {
+                    rgn = CreateRectRgn(0, 0, w, h);
+                }
+
+                if (hasExclude && rgn != IntPtr.Zero)
+                {
+                    int ecx = (int)Math.Round(excludeCircle[0]);
+                    int ecy = (int)Math.Round(excludeCircle[1]);
+                    int er = (int)Math.Ceiling(excludeCircle[2]);
+                    IntPtr ell = CreateEllipticRgn(ecx - er, ecy - er, ecx + er + 1, ecy + er + 1);
+                    if (ell != IntPtr.Zero)
+                    {
+                        CombineRgn(rgn, rgn, ell, RGN_DIFF);
+                        DeleteObject(ell);
+                    }
+                }
+
+                int ok = SetWindowRgn(hwnd, rgn, true);
+                if (ok == 0 && rgn != IntPtr.Zero)
+                    DeleteObject(rgn);
+            }
+
+            private static bool PositionAndShow(IntPtr hwnd, int x, int y, int w, int h, int radius, POINT[] poly, double[] excludeCircle, string anchorTitle, bool aboveAnchor, byte alpha)
+            {
+                if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || !IsWindowResponsive(hwnd, 300) || w < 8 || h < 8) return false;
+                IntPtr anchorHwnd = IntPtr.Zero;
+                if (!string.IsNullOrEmpty(anchorTitle))
+                {
+                    anchorHwnd = FindWindowW(null, anchorTitle);
+                    if (anchorHwnd == IntPtr.Zero || !IsWindowVisible(anchorHwnd))
+                        return false;
+                }
+
+                bool changed = EnforcePreviewStyles(hwnd, false, true);
+                uint flags = SWP_NOACTIVATE | SWP_SHOWWINDOW | (changed ? SWP_FRAMECHANGED : 0U);
+                if (anchorHwnd != IntPtr.Zero && !aboveAnchor)
+                {
+                    // Promote to TOPMOST band first so placing after a TOPMOST anchor keeps us above all normal app windows
+                    uint curEx = unchecked((uint)GetWindowLongW(hwnd, GWL_EXSTYLE));
+                    if ((curEx & WS_EX_TOPMOST) == 0)
+                        SetWindowPos(hwnd, new IntPtr(-1), x, y, w, h, SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+                    SetWindowPos(hwnd, anchorHwnd, x, y, w, h, flags);
+                }
+                else
+                {
+                    SetWindowPos(hwnd, new IntPtr(-1), x, y, w, h, flags);
+                }
+                ApplyRegion(hwnd, w, h, radius, poly, excludeCircle);
+                SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+                TryRemoveFromTaskbar(hwnd);
+                TryExcludeFromPeek(hwnd);
+
+                if (anchorHwnd != IntPtr.Zero && GetForegroundWindow() == hwnd)
+                    SetForegroundWindow(anchorHwnd);
+                return true;
+            }
+
+            private void HideWindowImmediateLocked()
+            {
+                // NEVER call synchronous ShowWindow(SW_HIDE) on WPEOverlappedWallpaper: toggling WS_VISIBLE
+                // cross-process while WE's child WPEDesktopDX11Window thread tears down deadlocks wallpaper64.exe!
+                // Alpha=0 + async offscreen move is instantaneous, click-through, and 100% deadlock-free.
+                IntPtr h = ResolvePreviewHwndLocked();
+                if (h != IntPtr.Zero && IsWindow(h))
+                {
+                    uint ex = unchecked((uint)GetWindowLongW(h, GWL_EXSTYLE));
+                    if ((ex & WS_EX_TOOLWINDOW) == 0 || (ex & WS_EX_APPWINDOW) != 0 || (ex & WS_EX_LAYERED) == 0)
+                        EnforcePreviewStyles(h, true, false);
+                    else
+                        SetLayeredWindowAttributes(h, 0, 0, LWA_ALPHA);
+                    SetWindowPos(h, IntPtr.Zero, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                }
+                _wantVisible = false;
+                _ready = false;
+                _hiddenSinceTicks = DateTime.UtcNow.Ticks;
+            }
+
+            private void EnforceWeControlSpacingLocked(int minGapMs)
+            {
+                long now = DateTime.UtcNow.Ticks;
+                long minTicks = TimeSpan.FromMilliseconds(minGapMs).Ticks;
+                long rem = (_lastWeControlTicks + minTicks) - now;
+                if (rem > 0)
+                    Thread.Sleep((int)Math.Min(minGapMs, rem / TimeSpan.TicksPerMillisecond + 1));
+            }
+
+            private bool ClosePreviewWindowSync(bool onlyIfHidden = false)
+            {
+                string weExe = ResolveRunningWeExe(_weExeHint);
+                IntPtr h;
+                lock (_lock)
+                {
+                    if (onlyIfHidden && _wantVisible)
+                        return false;
+                    _loadSeq++;
+                    HideWindowImmediateLocked();
+                    h = _weHwnd;
+                    _weHwnd = IntPtr.Zero;
+                    _loadedProjectPath = "";
+                    _projectPath = "";
+                    _snapReady = false;
+                    _hiddenSinceTicks = 0;
+                }
+                // Wait for any in-flight loader operation before closing preview window so open & close never race inside WE!
+                lock (_weOpLock)
+                {
+                    if (onlyIfHidden)
+                    {
+                        lock (_lock)
+                        {
+                            if (_wantVisible) return false;
+                        }
+                    }
+                    if (h != IntPtr.Zero || FindWindowW(null, PreviewWinName) != IntPtr.Zero)
+                    {
+                        EnforceWeControlSpacingLocked(320);
+                        if (onlyIfHidden)
+                        {
+                            lock (_lock)
+                            {
+                                if (_wantVisible) return false;
+                            }
+                        }
+                        CloseNamedWeWindow(weExe, PreviewWinName);
+                        _lastWeControlTicks = DateTime.UtcNow.Ticks;
+                    }
+                }
+                return true;
+            }
+
+            private static bool IsWindowAbove(IntPtr topCand, IntPtr belowCand)
+            {
+                const uint GW_HWNDPREV = 3;
+                IntPtr cur = belowCand;
+                for (int i = 0; i < 64 && cur != IntPtr.Zero; i++)
+                {
+                    cur = GetWindow(cur, GW_HWNDPREV);
+                    if (cur == topCand) return true;
+                }
+                return false;
+            }
+
+            private void WatchdogLoop()
+            {
+                while (_running)
+                {
+                    bool fastPoll;
+                    lock (_lock) { fastPoll = _wantVisible && _ready; }
+                    Thread.Sleep(fastPoll ? 100 : 350);
+                    if (!_running) break;
+
+                    if (_parentPid > 0 && !IsPidAlive(_parentPid))
+                    {
+                        _running = false;
+                        try { _listener.Stop(); } catch { }
+                        break;
+                    }
+
+                    bool needIdleClose = false;
+                    lock (_lock)
+                    {
+                        if (_wantVisible && !string.IsNullOrEmpty(_anchorTitle))
+                        {
+                            IntPtr ah = FindWindowW(null, _anchorTitle);
+                            if (ah == IntPtr.Zero || !IsWindowVisible(ah))
+                            {
+                                _loadSeq++;
+                                HideWindowImmediateLocked();
+                            }
+                            else if (_ready && _weHwnd != IntPtr.Zero && IsWindow(_weHwnd) && IsWindowResponsive(_weHwnd, 200))
+                            {
+                                uint curEx = unchecked((uint)GetWindowLongW(_weHwnd, GWL_EXSTYLE));
+                                if ((curEx & WS_EX_TOOLWINDOW) == 0 || (curEx & WS_EX_APPWINDOW) != 0)
+                                    EnforcePreviewStyles(_weHwnd, false, false);
+                                if (_aboveAnchor)
+                                {
+                                    if (!IsWindowAbove(_weHwnd, ah))
+                                        SetWindowPos(_weHwnd, new IntPtr(-1), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                                }
+                                else
+                                {
+                                    if ((curEx & WS_EX_TOPMOST) == 0)
+                                        SetWindowPos(_weHwnd, new IntPtr(-1), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS);
+                                    if (GetWindow(_weHwnd, 3) != ah)
+                                        SetWindowPos(_weHwnd, ah, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                                }
+                            }
+                        }
+                        else if (!_wantVisible && _hiddenSinceTicks > 0 && !_loadWorkerBusy)
+                        {
+                            IntPtr h = ResolvePreviewHwndLocked();
+                            if (h != IntPtr.Zero && (DateTime.UtcNow.Ticks - _hiddenSinceTicks) > TimeSpan.FromSeconds(3).Ticks)
+                                needIdleClose = true;
+                        }
+                    }
+
+                    if (needIdleClose)
+                        ClosePreviewWindowSync(true);
+                }
+            }
+
+            private void TriggerLoaderLocked()
+            {
+                if (_loadWorkerBusy) return;
+                _loadWorkerBusy = true;
+                ThreadPool.QueueUserWorkItem(_ => RunLoaderLoop());
+            }
+
+            private void RunLoaderLoop()
+            {
+                while (_running)
+                {
+                    long seq;
+                    string projPath, snapPath, anchorTitle;
+                    int x, y, w, h, radius;
+                    POINT[] poly;
+                    double[] excl;
+                    bool aboveAnchor;
+                    byte alpha;
+
+                    lock (_lock)
+                    {
+                        if (!_wantVisible || string.IsNullOrEmpty(_projectPath))
+                        {
+                            _loadWorkerBusy = false;
+                            return;
+                        }
+                        seq = _loadSeq;
+                        projPath = _projectPath;
+                        snapPath = _snapPath;
+                        anchorTitle = _anchorTitle;
+                        aboveAnchor = _aboveAnchor;
+                        x = _x; y = _y; w = _w; h = _h; radius = _radius;
+                        poly = _poly;
+                        excl = _excludeCircle;
+                        alpha = _alpha;
+                    }
+
+                    bool loadedOk = LoadProjectOnce(seq, projPath, snapPath, x, y, w, h, radius, poly, excl, anchorTitle, aboveAnchor, alpha);
+
+                    lock (_lock)
+                    {
+                        if (_loadSeq == seq)
+                        {
+                            if (!loadedOk && _wantVisible)
+                                _ready = false;
+                            _loadWorkerBusy = false;
+                            return;
+                        }
+                    }
+                }
+            }
+
+            private bool IsSeqActive(long seq)
+            {
+                lock (_lock) { return _running && _wantVisible && _loadSeq == seq; }
+            }
+
+            private bool LoadProjectOnce(
+                long seq, string projPath, string snapPath,
+                int initX, int initY, int initW, int initH, int initRadius,
+                POINT[] initPoly, double[] initExcl, string anchorTitle, bool aboveAnchor, byte alpha)
+            {
+                if (!File.Exists(projPath))
+                {
+                    lock (_lock) { if (_loadSeq == seq) _lastError = "project.json missing"; }
+                    return false;
+                }
+
+                string weExe = ResolveRunningWeExe(_weExeHint);
+                if (string.IsNullOrEmpty(weExe) || !IsWeUiResponsive(400))
+                {
+                    lock (_lock) { if (_loadSeq == seq) _lastError = "Wallpaper Engine not responsive"; }
+                    return false;
+                }
+
+                string metaType = "";
+                string metaFile = "";
+                string metaDep = "";
+                try
+                {
+                    string pj = File.ReadAllText(projPath, Encoding.UTF8);
+                    metaType = ReadJsonStringMember(pj, 0, pj.Length, "type").Trim().ToLowerInvariant();
+                    metaFile = ReadJsonStringMember(pj, 0, pj.Length, "file").Trim();
+                    metaDep = ReadJsonStringMember(pj, 0, pj.Length, "dependency").Trim();
+                }
+                catch { }
+
+                // Fast-fail preset items whose Workshop parent dependency is not installed on disk
+                if (string.IsNullOrEmpty(metaFile) && !string.IsNullOrEmpty(metaDep))
+                {
+                    try
+                    {
+                        string projDir = Path.GetDirectoryName(projPath);
+                        string parentDir = string.IsNullOrEmpty(projDir) ? "" : Path.GetDirectoryName(projDir);
+                        string depPj = string.IsNullOrEmpty(parentDir) ? "" : Path.Combine(parentDir, metaDep, "project.json");
+                        if (string.IsNullOrEmpty(depPj) || !File.Exists(depPj))
+                        {
+                            lock (_lock)
+                            {
+                                if (_loadSeq == seq)
+                                {
+                                    _lastError = "Missing workshop dependency " + metaDep;
+                                    HideWindowImmediateLocked();
+                                }
+                            }
+                            return false;
+                        }
+                    }
+                    catch { }
+                }
+
+                // Serialize all -playInWindow commands against ClosePreviewWindowSync AND cross-process apply-we
+                IntPtr hwnd = IntPtr.Zero;
+                bool reusingHwnd = false;
+                double prevMean = -1.0, prevStd = -1.0, prevEdge = -1.0;
+                var sw = Stopwatch.StartNew();
+
+                lock (_weOpLock)
+                {
+                    if (!IsSeqActive(seq)) return false;
+                    EnforceWeControlSpacingLocked(340);
+                    if (!IsSeqActive(seq) || !IsWeUiResponsive(350)) return false;
+
+                    // Cloak any existing preview HWND before switching so old wallpaper never flashes in new slot
+                    IntPtr existing = FindWindowW(null, PreviewWinName);
+                    reusingHwnd = existing != IntPtr.Zero && IsWindow(existing);
+                    if (reusingHwnd)
+                    {
+                        int pw, ph;
+                        CaptureHwndToJpeg(existing, null, 0, out pw, out ph, out prevMean, out prevStd, out prevEdge, true);
+                        EnforcePreviewStyles(existing, true, false);
+                        SetWindowPos(existing, IntPtr.Zero, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                    }
+
+                    string quotedProj = "\"" + projPath.Replace("\"", "\\\"") + "\"";
+                    int reqW = Math.Max(160, initW);
+                    int reqH = Math.Max(90, initH);
+                    string rawArgs = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "-control openWallpaper -file {0} -playInWindow \"{1}\" -x -32000 -y -32000 -width {2} -height {3} -borderless -activate 0",
+                        quotedProj, PreviewWinName, reqW, reqH);
+
+                    bool muxOk;
+                    Mutex mux = AcquireWeControlMutex(2500, out muxOk);
+                    try
+                    {
+                        if (!IsSeqActive(seq) || !IsWeUiResponsive(350)) return false;
+                        Process proc = StartWeExeAsync(weExe, rawArgs);
+                        if (proc != null) { try { proc.Dispose(); } catch { } }
+                        _lastWeControlTicks = DateTime.UtcNow.Ticks;
+                    }
+                    finally
+                    {
+                        ReleaseWeControlMutex(mux, muxOk);
+                    }
+
+                    sw.Restart();
+                    while (sw.ElapsedMilliseconds < 4000)
+                    {
+                        if (!IsSeqActive(seq)) return false;
+                        hwnd = FindWindowW(null, PreviewWinName);
+                        if (hwnd != IntPtr.Zero && IsWindow(hwnd))
+                        {
+                            EnforcePreviewStyles(hwnd, true, false);
+                            if (!string.IsNullOrEmpty(anchorTitle))
+                            {
+                                IntPtr ah = FindWindowW(null, anchorTitle);
+                                if (ah != IntPtr.Zero && GetForegroundWindow() == hwnd)
+                                    SetForegroundWindow(ah);
+                            }
+                            break;
+                        }
+                        Thread.Sleep(5);
+                    }
+                }
+                if (hwnd == IntPtr.Zero || !IsWindow(hwnd))
+                {
+                    lock (_lock) { if (_loadSeq == seq) _lastError = "Preview window did not open"; }
+                    return false;
+                }
+
+                lock (_lock)
+                {
+                    _weHwnd = hwnd;
+                    _loadedProjectPath = projPath;
+                }
+
+                // Wait for WE renderer (DX11/CEF/Video) to switch & present a real non-blank, non-loading frame while cloaked at alpha=0
+                bool isWeb = metaType == "web" || metaType == "application";
+                bool isVid = metaType == "video";
+                int minWaitMs = reusingHwnd
+                    ? (isWeb ? 1100 : (isVid ? 280 : 180))
+                    : (isWeb ? 900 : (isVid ? 220 : 140));
+                int maxReadyMs = isWeb ? 7000 : (isVid ? 3200 : 2400);
+                double minStd = isWeb ? 28.0 : 6.0;
+                double minMean = isWeb ? 18.0 : 4.0;
+                double minEdge = isWeb ? 7.0 : 2.0;
+                bool sawBlankOrSwap = !reusingHwnd;
+                bool sawRealFrame = false;
+                double lastMean = 0.0, lastStd = 0.0, lastEdge = 0.0;
+                while (sw.ElapsedMilliseconds < maxReadyMs)
+                {
+                    if (!IsSeqActive(seq)) return false;
+                    uint curEx = unchecked((uint)GetWindowLongW(hwnd, GWL_EXSTYLE));
+                    if ((curEx & WS_EX_TOOLWINDOW) == 0 || (curEx & WS_EX_APPWINDOW) != 0 || (curEx & WS_EX_LAYERED) == 0)
+                        EnforcePreviewStyles(hwnd, true, false);
+
+                    if (sw.ElapsedMilliseconds >= minWaitMs)
+                    {
+                        if (!IsWindowResponsive(hwnd, 300))
+                        {
+                            lock (_lock) { if (_loadSeq == seq) _lastError = "Preview window unresponsive"; }
+                            return false;
+                        }
+                        int cw, ch;
+                        double meanL, stdL, edgeL;
+                        if (CaptureHwndToJpeg(hwnd, null, 0, out cw, out ch, out meanL, out stdL, out edgeL, true))
+                        {
+                            lastMean = meanL; lastStd = stdL; lastEdge = edgeL;
+                            if (!sawBlankOrSwap)
+                            {
+                                bool looksBlank = stdL < 2.5 && meanL < 5.0;
+                                bool looksChanged = prevMean >= 0.0
+                                    && (Math.Abs(meanL - prevMean) > 3.5 || Math.Abs(stdL - prevStd) > 3.5 || Math.Abs(edgeL - prevEdge) > 2.5);
+                                if (looksBlank || looksChanged || sw.ElapsedMilliseconds >= 850)
+                                    sawBlankOrSwap = true;
+                            }
+                            if (sawBlankOrSwap && stdL >= minStd && meanL >= minMean && edgeL >= minEdge)
+                            {
+                                sawRealFrame = true;
+                                break;
+                            }
+                        }
+                    }
+                    Thread.Sleep(110);
+                }
+
+                if (!IsSeqActive(seq)) return false;
+
+                // If renderer timed out on a genuinely dark/minimal wallpaper, reveal only if non-blank; never reveal pure black!
+                if (!sawRealFrame && !(lastStd >= 6.0 || lastMean >= 8.0))
+                {
+                    lock (_lock)
+                    {
+                        if (_loadSeq == seq)
+                        {
+                            _lastError = "Renderer produced blank frame";
+                            HideWindowImmediateLocked();
+                        }
+                    }
+                    return false;
+                }
+
+                // Brief settle for CEF/Live2D fade-in before snapping still JPEG
+                if (sawRealFrame && isWeb)
+                    Thread.Sleep(240);
+
+                if (!IsSeqActive(seq)) return false;
+
+                // Grab crisp live still JPEG only when missing AND frame is genuinely rich (never save blank/loading gradient!)
+                bool snapSaved = false;
+                if (sawRealFrame && !string.IsNullOrEmpty(snapPath))
+                {
+                    bool needSnap = !File.Exists(snapPath);
+                    if (!needSnap)
+                    {
+                        try { if (new FileInfo(snapPath).Length < 5000) needSnap = true; } catch { needSnap = true; }
+                    }
+                    if (needSnap)
+                    {
+                        int cw, ch;
+                        double meanL, stdL, edgeL;
+                        if (CaptureHwndToJpeg(hwnd, null, 0, out cw, out ch, out meanL, out stdL, out edgeL, true)
+                            && stdL >= 20.0 && meanL >= 10.0 && edgeL >= 4.5)
+                        {
+                            if (CaptureHwndToJpeg(hwnd, snapPath, 1920, out cw, out ch, out meanL, out stdL, out edgeL, true))
+                            {
+                                try { snapSaved = File.Exists(snapPath) && new FileInfo(snapPath).Length >= 5000; } catch { snapSaved = false; }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        snapSaved = true;
+                    }
+                }
+
+                // Reveal atomically at the LATEST geometry/clip/z-order
+                lock (_lock)
+                {
+                    if (!_running || !_wantVisible || _loadSeq != seq)
+                        return false;
+                    bool shown = PositionAndShow(hwnd, _x, _y, _w, _h, _radius, _poly, _excludeCircle, _anchorTitle, _aboveAnchor, _alpha);
+                    if (!shown)
+                    {
+                        HideWindowImmediateLocked();
+                        return false;
+                    }
+                    _ready = true;
+                    _snapReady = snapSaved;
+                    _lastError = "";
+                    return true;
+                }
+            }
+
+            private void HandleClient(object state)
+            {
+                var client = (TcpClient)state;
+                try
+                {
+                    client.ReceiveTimeout = 5000;
+                    client.SendTimeout = 5000;
+                    using (client)
+                    using (NetworkStream ns = client.GetStream())
+                    {
+                        string method, path, query, body;
+                        Dictionary<string, string> headers;
+                        if (!ReadHttpRequest(ns, out method, out path, out query, out headers, out body))
+                            return;
+
+                        if (method == "OPTIONS")
+                        {
+                            WriteHttpResponse(ns, 204, "No Content", "");
+                            return;
+                        }
+
+                        string reqToken = ExtractQueryParam(query, "t");
+                        if (string.IsNullOrEmpty(reqToken))
+                            headers.TryGetValue("x-token", out reqToken);
+                        if (!string.Equals(reqToken, _token, StringComparison.Ordinal))
+                        {
+                            WriteHttpResponse(ns, 403, "Forbidden", "{\"ok\":false,\"error\":\"forbidden\"}");
+                            return;
+                        }
+
+                        if (path == "/health" || path == "/status")
+                        {
+                            string resp = BuildStatusJson();
+                            WriteHttpResponse(ns, 200, "OK", resp);
+                            return;
+                        }
+                        if (path == "/show" && method == "POST")
+                        {
+                            string resp = HandleShow(body);
+                            WriteHttpResponse(ns, 200, "OK", resp);
+                            return;
+                        }
+                        if (path == "/rect" && method == "POST")
+                        {
+                            string resp = HandleRect(body);
+                            WriteHttpResponse(ns, 200, "OK", resp);
+                            return;
+                        }
+                        if (path == "/hide" && method == "POST")
+                        {
+                            lock (_lock)
+                            {
+                                _loadSeq++;
+                                HideWindowImmediateLocked();
+                            }
+                            WriteHttpResponse(ns, 200, "OK", "{\"ok\":true}");
+                            return;
+                        }
+                        if (path == "/close" && method == "POST")
+                        {
+                            ClosePreviewWindowSync(false);
+                            WriteHttpResponse(ns, 200, "OK", "{\"ok\":true}");
+                            return;
+                        }
+                        if (path == "/close-if-hidden" && method == "POST")
+                        {
+                            bool closed = ClosePreviewWindowSync(true);
+                            WriteHttpResponse(ns, 200, "OK", closed ? "{\"ok\":true}" : "{\"ok\":true,\"skipped\":true}");
+                            return;
+                        }
+                        if (path == "/capture-desktop" && method == "POST")
+                        {
+                            string resp = HandleCaptureDesktop(body);
+                            WriteHttpResponse(ns, 200, "OK", resp);
+                            return;
+                        }
+                        if (path == "/shutdown" && method == "POST")
+                        {
+                            WriteHttpResponse(ns, 200, "OK", "{\"ok\":true}");
+                            _running = false;
+                            try { _listener.Stop(); } catch { }
+                            return;
+                        }
+
+                        WriteHttpResponse(ns, 404, "Not Found", "{\"ok\":false,\"error\":\"not_found\"}");
+                    }
+                }
+                catch { }
+            }
+
+            private string BuildStatusJson()
+            {
+                lock (_lock)
+                {
+                    var sb = new StringBuilder(320);
+                    sb.Append("{\"ok\":true,\"pid\":").Append(Process.GetCurrentProcess().Id)
+                      .Append(",\"seq\":").Append(_loadSeq)
+                      .Append(",\"visible\":").Append(_wantVisible ? "true" : "false")
+                      .Append(",\"ready\":").Append(_ready ? "true" : "false")
+                      .Append(",\"snapReady\":").Append(_snapReady ? "true" : "false")
+                      .Append(",\"hwnd\":").Append(_weHwnd.ToInt64())
+                      .Append(",\"projectPath\":"); AppendJsonString(sb, _projectPath);
+                    sb.Append(",\"snapPath\":"); AppendJsonString(sb, _snapPath);
+                    sb.Append(",\"error\":"); AppendJsonString(sb, _lastError);
+                    sb.Append('}');
+                    return sb.ToString();
+                }
+            }
+
+            private string HandleShow(string body)
+            {
+                if (string.IsNullOrEmpty(body)) return "{\"ok\":false,\"error\":\"empty body\"}";
+                string proj = ReadJsonStringMember(body, 0, body.Length, "projectPath").Trim();
+                if (string.IsNullOrEmpty(proj)) return "{\"ok\":false,\"error\":\"missing projectPath\"}";
+                try { proj = Path.GetFullPath(proj); } catch { }
+
+                int x = ReadJsonIntMember(body, 0, body.Length, "x", 0);
+                int y = ReadJsonIntMember(body, 0, body.Length, "y", 0);
+                int w = Math.Max(16, ReadJsonIntMember(body, 0, body.Length, "w", 640));
+                int h = Math.Max(16, ReadJsonIntMember(body, 0, body.Length, "h", 360));
+                int radius = Math.Max(0, ReadJsonIntMember(body, 0, body.Length, "radius", 0));
+                int alphaInt = Math.Max(0, Math.Min(255, ReadJsonIntMember(body, 0, body.Length, "alpha", 255)));
+                POINT[] poly = ReadJsonPolyMember(body, 0, body.Length, "poly");
+                double[] excl = ReadJsonDoubleArrayMember(body, 0, body.Length, "excludeCircle");
+                string anchorTitle = ReadJsonStringMember(body, 0, body.Length, "anchorTitle");
+                bool aboveAnchor = ReadJsonBoolMember(body, 0, body.Length, "aboveAnchor", true);
+                string snapPath = ReadJsonStringMember(body, 0, body.Length, "snapPath");
+
+                long seq;
+                bool readyNow = false;
+                bool sameProject = false;
+                bool snapReadyNow = false;
+
+                lock (_lock)
+                {
+                    _x = x; _y = y; _w = w; _h = h; _radius = radius;
+                    _poly = poly; _excludeCircle = excl;
+                    _anchorTitle = anchorTitle; _aboveAnchor = aboveAnchor;
+                    _snapPath = snapPath; _alpha = (byte)alphaInt;
+                    _wantVisible = true;
+                    _hiddenSinceTicks = 0;
+
+                    IntPtr liveH = ResolvePreviewHwndLocked();
+                    bool canReuse = liveH != IntPtr.Zero
+                        && IsWindow(liveH)
+                        && string.Equals(_loadedProjectPath, proj, StringComparison.OrdinalIgnoreCase)
+                        && !string.IsNullOrEmpty(_loadedProjectPath);
+
+                    if (canReuse && _ready)
+                    {
+                        sameProject = true;
+                        _projectPath = proj;
+                        seq = _loadSeq;
+                        if (PositionAndShow(liveH, _x, _y, _w, _h, _radius, _poly, _excludeCircle, _anchorTitle, _aboveAnchor, _alpha))
+                        {
+                            readyNow = true;
+                            snapReadyNow = _snapReady;
+                        }
+                        else
+                        {
+                            HideWindowImmediateLocked();
+                        }
+                    }
+                    else
+                    {
+                        // New project or cold window: cloak old frame and kick async loader
+                        if (!string.Equals(_projectPath, proj, StringComparison.OrdinalIgnoreCase) || !_loadWorkerBusy)
+                        {
+                            _loadSeq++;
+                            _projectPath = proj;
+                            _ready = false;
+                            _snapReady = false;
+                            _lastError = "";
+                            if (liveH != IntPtr.Zero && IsWindow(liveH))
+                            {
+                                SetLayeredWindowAttributes(liveH, 0, 0, LWA_ALPHA);
+                                SetWindowPos(liveH, IntPtr.Zero, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                            }
+                            TriggerLoaderLocked();
+                        }
+                        seq = _loadSeq;
+                    }
+                }
+
+                var sb = new StringBuilder(256);
+                sb.Append("{\"ok\":true,\"seq\":").Append(seq)
+                  .Append(",\"ready\":").Append(readyNow ? "true" : "false")
+                  .Append(",\"sameProject\":").Append(sameProject ? "true" : "false")
+                  .Append(",\"snapReady\":").Append(snapReadyNow ? "true" : "false")
+                  .Append(",\"snapPath\":"); AppendJsonString(sb, snapPath);
+                sb.Append('}');
+                return sb.ToString();
+            }
+
+            private string HandleRect(string body)
+            {
+                if (string.IsNullOrEmpty(body)) return "{\"ok\":false}";
+                int x = ReadJsonIntMember(body, 0, body.Length, "x", int.MinValue);
+                int y = ReadJsonIntMember(body, 0, body.Length, "y", int.MinValue);
+                int w = ReadJsonIntMember(body, 0, body.Length, "w", int.MinValue);
+                int h = ReadJsonIntMember(body, 0, body.Length, "h", int.MinValue);
+                int radius = ReadJsonIntMember(body, 0, body.Length, "radius", -1);
+                int alphaInt = ReadJsonIntMember(body, 0, body.Length, "alpha", -1);
+                POINT[] poly = ReadJsonPolyMember(body, 0, body.Length, "poly");
+                double[] excl = ReadJsonDoubleArrayMember(body, 0, body.Length, "excludeCircle");
+                bool hasPolyKey = body.IndexOf("\"poly\"", StringComparison.Ordinal) >= 0;
+                bool hasExclKey = body.IndexOf("\"excludeCircle\"", StringComparison.Ordinal) >= 0;
+                string anchorTitle = ReadJsonStringMember(body, 0, body.Length, "anchorTitle");
+                bool hasAboveKey = body.IndexOf("\"aboveAnchor\"", StringComparison.Ordinal) >= 0;
+                bool aboveAnchor = ReadJsonBoolMember(body, 0, body.Length, "aboveAnchor", _aboveAnchor);
+
+                lock (_lock)
+                {
+                    if (x != int.MinValue) _x = x;
+                    if (y != int.MinValue) _y = y;
+                    if (w != int.MinValue) _w = Math.Max(16, w);
+                    if (h != int.MinValue) _h = Math.Max(16, h);
+                    if (radius >= 0) _radius = radius;
+                    if (alphaInt >= 0) _alpha = (byte)Math.Max(0, Math.Min(255, alphaInt));
+                    if (hasPolyKey) _poly = poly;
+                    if (hasExclKey) _excludeCircle = excl;
+                    if (!string.IsNullOrEmpty(anchorTitle)) _anchorTitle = anchorTitle;
+                    if (hasAboveKey) _aboveAnchor = aboveAnchor;
+
+                    if (_wantVisible && _ready && _weHwnd != IntPtr.Zero && IsWindow(_weHwnd))
+                    {
+                        if (!PositionAndShow(_weHwnd, _x, _y, _w, _h, _radius, _poly, _excludeCircle, _anchorTitle, _aboveAnchor, _alpha))
+                            HideWindowImmediateLocked();
+                    }
+                }
+                return "{\"ok\":true}";
+            }
+
+            private string HandleCaptureDesktop(string body)
+            {
+                string outPath = ReadJsonStringMember(body ?? "", 0, (body ?? "").Length, "outPath");
+                int maxDim = ReadJsonIntMember(body ?? "", 0, (body ?? "").Length, "maxDim", 2560);
+                if (string.IsNullOrEmpty(outPath)) return "{\"ok\":false,\"error\":\"missing outPath\"}";
+                IntPtr hwnd = GetActiveWpeHwnd();
+                if (hwnd == IntPtr.Zero)
+                    return "{\"ok\":false,\"active\":false}";
+                int cw, ch;
+                double meanL, stdL, edgeL;
+                bool ok = CaptureHwndToJpeg(hwnd, outPath, maxDim, out cw, out ch, out meanL, out stdL, out edgeL, true);
+                var sb = new StringBuilder(256);
+                sb.Append("{\"ok\":").Append(ok ? "true" : "false")
+                  .Append(",\"active\":true,\"width\":").Append(cw)
+                  .Append(",\"height\":").Append(ch)
+                  .Append(",\"path\":"); AppendJsonString(sb, ok ? outPath : "");
+                sb.Append('}');
+                return sb.ToString();
+            }
+
+            private static bool ReadHttpRequest(NetworkStream ns, out string method, out string path, out string query, out Dictionary<string, string> headers, out string body)
+            {
+                method = ""; path = ""; query = ""; body = "";
+                headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+                var ms = new MemoryStream();
+                byte[] buf = new byte[4096];
+                int headerEnd = -1;
+                while (headerEnd < 0)
+                {
+                    int n = ns.Read(buf, 0, buf.Length);
+                    if (n <= 0) return false;
+                    ms.Write(buf, 0, n);
+                    byte[] arr = ms.ToArray();
+                    headerEnd = IndexOfCrLfCrLf(arr);
+                    if (arr.Length > 65536 && headerEnd < 0) return false;
+                }
+
+                byte[] all = ms.ToArray();
+                string headText = Encoding.ASCII.GetString(all, 0, headerEnd);
+                string[] lines = headText.Split(new[] { "\r\n" }, StringSplitOptions.None);
+                if (lines.Length == 0) return false;
+                string[] reqParts = lines[0].Split(' ');
+                if (reqParts.Length < 2) return false;
+                method = reqParts[0].ToUpperInvariant();
+                string rawTarget = reqParts[1];
+                int qIdx = rawTarget.IndexOf('?');
+                if (qIdx >= 0)
+                {
+                    path = rawTarget.Substring(0, qIdx);
+                    query = rawTarget.Substring(qIdx + 1);
+                }
+                else
+                {
+                    path = rawTarget;
+                }
+
+                int contentLength = 0;
+                for (int i = 1; i < lines.Length; i++)
+                {
+                    int col = lines[i].IndexOf(':');
+                    if (col <= 0) continue;
+                    string k = lines[i].Substring(0, col).Trim();
+                    string v = lines[i].Substring(col + 1).Trim();
+                    headers[k] = v;
+                    if (string.Equals(k, "Content-Length", StringComparison.OrdinalIgnoreCase))
+                        int.TryParse(v, out contentLength);
+                }
+
+                int bodyStart = headerEnd + 4;
+                int already = all.Length - bodyStart;
+                if (contentLength > 0 && contentLength <= 262144)
+                {
+                    byte[] bodyBytes = new byte[contentLength];
+                    int copied = Math.Min(already, contentLength);
+                    if (copied > 0) Buffer.BlockCopy(all, bodyStart, bodyBytes, 0, copied);
+                    int off = copied;
+                    while (off < contentLength)
+                    {
+                        int n = ns.Read(bodyBytes, off, contentLength - off);
+                        if (n <= 0) break;
+                        off += n;
+                    }
+                    body = Encoding.UTF8.GetString(bodyBytes, 0, off);
+                }
+                return true;
+            }
+
+            private static int IndexOfCrLfCrLf(byte[] a)
+            {
+                for (int i = 0; i <= a.Length - 4; i++)
+                    if (a[i] == 13 && a[i + 1] == 10 && a[i + 2] == 13 && a[i + 3] == 10)
+                        return i;
+                return -1;
+            }
+
+            private static string ExtractQueryParam(string query, string key)
+            {
+                if (string.IsNullOrEmpty(query)) return "";
+                string[] parts = query.Split('&');
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    int eq = parts[i].IndexOf('=');
+                    if (eq <= 0) continue;
+                    string k = parts[i].Substring(0, eq);
+                    if (string.Equals(k, key, StringComparison.Ordinal))
+                        return Uri.UnescapeDataString(parts[i].Substring(eq + 1));
+                }
+                return "";
+            }
+
+            private static void WriteHttpResponse(NetworkStream ns, int code, string reason, string jsonBody)
+            {
+                byte[] bodyBytes = Encoding.UTF8.GetBytes(jsonBody ?? "");
+                string hdr = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "HTTP/1.1 {0} {1}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {2}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, X-Token\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n",
+                    code, reason, bodyBytes.Length);
+                byte[] hdrBytes = Encoding.ASCII.GetBytes(hdr);
+                ns.Write(hdrBytes, 0, hdrBytes.Length);
+                if (bodyBytes.Length > 0)
+                    ns.Write(bodyBytes, 0, bodyBytes.Length);
+                ns.Flush();
+            }
+        }
+
+        private static void RunLiveHostStart(string weExeHint, string stateFile, int parentPidArg)
+        {
+            if (string.IsNullOrEmpty(stateFile))
+            {
+                string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                stateFile = Path.Combine(local, @"YASB\data\Wallpapers\live_host.json");
+            }
+
+            // 1) Reuse existing healthy daemon if already running
+            try
+            {
+                if (File.Exists(stateFile))
+                {
+                    string raw = File.ReadAllText(stateFile, Encoding.UTF8);
+                    int oldPort = ReadJsonIntMember(raw, 0, raw.Length, "port", 0);
+                    int oldPid = ReadJsonIntMember(raw, 0, raw.Length, "pid", 0);
+                    string oldTok = ReadJsonStringMember(raw, 0, raw.Length, "token");
+                    if (oldPort > 0 && !string.IsNullOrEmpty(oldTok) && TryProbeLiveHostHealth(oldPort, oldTok, 250))
+                    {
+                        var sbReuse = new StringBuilder(160);
+                        sbReuse.Append("{\"ok\":true,\"reused\":true,\"pid\":").Append(oldPid)
+                               .Append(",\"port\":").Append(oldPort)
+                               .Append(",\"token\":"); AppendJsonString(sbReuse, oldTok);
+                        sbReuse.Append('}');
+                        Console.WriteLine(sbReuse.ToString());
+                        return;
+                    }
+                }
+            }
+            catch { }
+
+            // 2) Spawn detached background `live-host` daemon
+            int watchPid = parentPidArg >= 0 ? parentPidArg : FindAncestorHostPid();
+            string selfExe = Process.GetCurrentProcess().MainModule.FileName;
+            var argSb = new StringBuilder(256);
+            if (!string.IsNullOrEmpty(weExeHint))
+                argSb.Append("--we-exe \"").Append(weExeHint.Replace("\"", "\\\"")).Append("\" ");
+            argSb.Append("--state-file \"").Append(stateFile.Replace("\"", "\\\"")).Append("\" ");
+            argSb.Append("--parent-pid ").Append(watchPid.ToString(CultureInfo.InvariantCulture)).Append(" live-host");
+
+            DateTime startUtc = DateTime.UtcNow;
+            try { if (File.Exists(stateFile)) File.Delete(stateFile); } catch { }
+
+            Process p = StartWeExeAsync(selfExe, argSb.ToString());
+            if (p != null) { try { p.Dispose(); } catch { } }
+
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < 3500)
+            {
+                try
+                {
+                    if (File.Exists(stateFile))
+                    {
+                        string raw = File.ReadAllText(stateFile, Encoding.UTF8);
+                        int port = ReadJsonIntMember(raw, 0, raw.Length, "port", 0);
+                        int pid = ReadJsonIntMember(raw, 0, raw.Length, "pid", 0);
+                        string tok = ReadJsonStringMember(raw, 0, raw.Length, "token");
+                        if (port > 0 && !string.IsNullOrEmpty(tok) && TryProbeLiveHostHealth(port, tok, 250))
+                        {
+                            var sbOk = new StringBuilder(160);
+                            sbOk.Append("{\"ok\":true,\"reused\":false,\"pid\":").Append(pid)
+                                .Append(",\"port\":").Append(port)
+                                .Append(",\"token\":"); AppendJsonString(sbOk, tok);
+                            sbOk.Append('}');
+                            Console.WriteLine(sbOk.ToString());
+                            return;
+                        }
+                    }
+                }
+                catch { }
+                Thread.Sleep(35);
+            }
+
+            WriteError("LiveHost daemon failed to start within 3.5s");
+        }
+
+        // Invisible offscreen native WE still capture (`snap-we`) for Web/Live2D or complex Scene wallpapers
+        // that have no static composite on disk. Never shows on screen, never steals focus, never saves blank/loading frames.
+        private static void RunSnapWe(string weExeHint, string snapDir, string dirsPipe)
+        {
+            try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
+            const string SnapWinName = "MatterSnapPreview";
+            const int GWL_EXSTYLE = -20;
+            const uint WS_EX_APPWINDOW = 0x00040000U;
+            const uint WS_EX_TOOLWINDOW = 0x00000080U;
+            const uint WS_EX_NOACTIVATE = 0x08000000U;
+            const uint WS_EX_TRANSPARENT = 0x00000020U;
+            const uint WS_EX_LAYERED = 0x00080000U;
+            const uint LWA_ALPHA = 0x0002U;
+
+            string weExe = ResolveRunningWeExe(weExeHint);
+            bool hasTray = !string.IsNullOrEmpty(weExe) && FindWindowW("WPETrayWindow", null) != IntPtr.Zero;
+            if (string.IsNullOrEmpty(weExe) || !hasTray)
+            {
+                Console.WriteLine("{\"ok\":false,\"error\":\"Wallpaper Engine not running\",\"results\":{}}");
+                return;
+            }
+            if (string.IsNullOrEmpty(snapDir))
+            {
+                string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                snapDir = Path.Combine(local, @"YASB\data\Wallpapers\we_hd_previews");
+            }
+            try { if (!Directory.Exists(snapDir)) Directory.CreateDirectory(snapDir); } catch { }
+
+            string[] rawDirs = (dirsPipe ?? "").Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries);
+            var outSb = new StringBuilder(1024);
+            outSb.Append("{\"ok\":true,\"results\":{");
+            bool firstRes = true;
+            bool openedAny = false;
+            double prevMean = -1.0, prevStd = -1.0, prevEdge = -1.0;
+
+            try
+            {
+                foreach (string rd in rawDirs)
+                {
+                    string dir = (rd ?? "").Trim();
+                    if (string.IsNullOrEmpty(dir)) continue;
+                    try { dir = Path.GetFullPath(dir).TrimEnd('\\', '/'); } catch { }
+                    string projPath = Path.Combine(dir, "project.json");
+                    if (!File.Exists(projPath)) continue;
+
+                    string metaType = "";
+                    try
+                    {
+                        string pj = File.ReadAllText(projPath, Encoding.UTF8);
+                        metaType = ReadJsonStringMember(pj, 0, pj.Length, "type").Trim().ToLowerInvariant();
+                    }
+                    catch { }
+                    bool isWeb = metaType == "web" || metaType == "application";
+
+                    string key = ComputeMd5Key16(dir.ToLowerInvariant());
+                    string dstPath = Path.Combine(snapDir, key + "_ext.jpg");
+
+                    IntPtr existing = FindWindowW(null, SnapWinName);
+                    bool reusing = existing != IntPtr.Zero && IsWindow(existing);
+                    if (reusing)
+                    {
+                        int pw, ph;
+                        CaptureHwndToJpeg(existing, null, 0, out pw, out ph, out prevMean, out prevStd, out prevEdge, true);
+                    }
+
+                    string quotedProj = "\"" + projPath.Replace("\"", "\\\"") + "\"";
+                    string rawArgs = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "-control openWallpaper -file {0} -playInWindow \"{1}\" -x -32000 -y -32000 -width 1280 -height 720 -borderless -activate 0",
+                        quotedProj, SnapWinName);
+                    bool muxOk;
+                    Mutex mux = AcquireWeControlMutex(2500, out muxOk);
+                    try
+                    {
+                        Process p = StartWeExeAsync(weExe, rawArgs);
+                        if (p != null) { try { p.Dispose(); } catch { } }
+                    }
+                    finally
+                    {
+                        ReleaseWeControlMutex(mux, muxOk);
+                    }
+                    openedAny = true;
+
+                    IntPtr hwnd = IntPtr.Zero;
+                    var sw = Stopwatch.StartNew();
+                    while (sw.ElapsedMilliseconds < 4000)
+                    {
+                        hwnd = FindWindowW(null, SnapWinName);
+                        if (hwnd != IntPtr.Zero && IsWindow(hwnd))
+                        {
+                            uint ex = unchecked((uint)GetWindowLongW(hwnd, GWL_EXSTYLE));
+                            uint newEx = (ex & ~WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED;
+                            if (newEx != ex)
+                            {
+                                SetWindowLongW(hwnd, GWL_EXSTYLE, unchecked((int)newEx));
+                                SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, 0x0002U | 0x0001U | 0x0004U | 0x0010U | 0x0020U | 0x4000U);
+                            }
+                            TryRemoveFromTaskbar(hwnd);
+                            TryExcludeFromPeek(hwnd);
+                            SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+                            break;
+                        }
+                        Thread.Sleep(5);
+                    }
+                    if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) continue;
+
+                    int minWaitMs = isWeb ? 800 : 280;
+                    int maxWaitMs = isWeb ? 9000 : 3800;
+                    double reqStd = isWeb ? 24.0 : 12.0;
+                    double reqMean = isWeb ? 10.0 : 6.0;
+                    double reqEdge = isWeb ? 5.0 : 3.0;
+                    bool sawSwap = !reusing;
+                    bool ready = false;
+                    while (sw.ElapsedMilliseconds < maxWaitMs)
+                    {
+                        uint ex = unchecked((uint)GetWindowLongW(hwnd, GWL_EXSTYLE));
+                        if ((ex & WS_EX_LAYERED) == 0 || (ex & WS_EX_TOOLWINDOW) == 0 || (ex & WS_EX_APPWINDOW) != 0)
+                        {
+                            SetWindowLongW(hwnd, GWL_EXSTYLE, unchecked((int)((ex & ~WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED)));
+                            SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, 0x0002U | 0x0001U | 0x0004U | 0x0010U | 0x0020U | 0x4000U);
+                            TryRemoveFromTaskbar(hwnd);
+                            TryExcludeFromPeek(hwnd);
+                        }
+                        SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+
+                        if (sw.ElapsedMilliseconds >= minWaitMs)
+                        {
+                            int cw, ch;
+                            double mL, sL, eL;
+                            if (CaptureHwndToJpeg(hwnd, null, 0, out cw, out ch, out mL, out sL, out eL, true))
+                            {
+                                if (!sawSwap)
+                                {
+                                    bool looksBlank = sL < 2.5 && mL < 5.0;
+                                    bool looksChanged = prevMean >= 0.0
+                                        && (Math.Abs(mL - prevMean) > 3.5 || Math.Abs(sL - prevStd) > 3.5 || Math.Abs(eL - prevEdge) > 2.5);
+                                    if (looksBlank || looksChanged || sw.ElapsedMilliseconds >= 950)
+                                        sawSwap = true;
+                                }
+                                if (sawSwap && sL >= reqStd && mL >= reqMean && eL >= reqEdge)
+                                {
+                                    ready = true;
+                                    break;
+                                }
+                            }
+                        }
+                        Thread.Sleep(80);
+                    }
+
+                    if (ready) Thread.Sleep(isWeb ? 450 : 140);
+
+                    int fw = 0, fh = 0;
+                    double fm = 0.0, fs = 0.0, fe = 0.0;
+                    bool saved = false;
+                    if (ready && CaptureHwndToJpeg(hwnd, null, 0, out fw, out fh, out fm, out fs, out fe, true)
+                        && fs >= 18.0 && fm >= 8.0 && fe >= 4.0)
+                    {
+                        saved = CaptureHwndToJpeg(hwnd, dstPath, 1920, out fw, out fh, out fm, out fs, out fe, true);
+                    }
+
+                    if (saved && File.Exists(dstPath))
+                    {
+                        if (!firstRes) outSb.Append(',');
+                        firstRes = false;
+                        AppendJsonString(outSb, dir.ToLowerInvariant());
+                        outSb.Append(":{\"ok\":true,\"path\":"); AppendJsonString(outSb, dstPath);
+                        outSb.Append(",\"width\":").Append(fw)
+                             .Append(",\"height\":").Append(fh)
+                             .Append(",\"mean\":").Append(fm.ToString("F1", CultureInfo.InvariantCulture))
+                             .Append(",\"std\":").Append(fs.ToString("F1", CultureInfo.InvariantCulture))
+                             .Append(",\"edge\":").Append(fe.ToString("F1", CultureInfo.InvariantCulture))
+                             .Append('}');
+                    }
+                }
+            }
+            finally
+            {
+                if (openedAny || FindWindowW(null, SnapWinName) != IntPtr.Zero)
+                    CloseNamedWeWindow(weExe, SnapWinName);
+            }
+
+            outSb.Append("}}");
+            Console.WriteLine(outSb.ToString());
         }
 
         private static void RunWeControl(string weExe, string ctlCmd, int monitor)
@@ -1564,7 +3693,16 @@ namespace WeSteamBridge
                 {
                     for (int attempt = 1; attempt <= 8; attempt++)
                     {
-                        InvokeWeExe(exe, attempt == 4 ? "-control closeWallpaper" : "-control stop", 4000);
+                        bool muxOk;
+                        Mutex mux = AcquireWeControlMutex(2500, out muxOk);
+                        try
+                        {
+                            InvokeWeExe(exe, attempt == 4 ? "-control closeWallpaper" : "-control stop", 4000);
+                        }
+                        finally
+                        {
+                            ReleaseWeControlMutex(mux, muxOk);
+                        }
                         Thread.Sleep(260);
                         if (!IsWpeDesktopActive())
                         {
@@ -2856,6 +4994,11 @@ namespace WeSteamBridge
             string previewArg = "";
             string genFileArg = "";
             long genArg = 0;
+            string snapDirArg = "";
+            string snapOutArg = "";
+            string stateFileArg = "";
+            int parentPidArg = -1;
+            int maxDimArg = 2560;
             List<string> reqTags = new List<string>();
             List<string> reqGroups = new List<string>();
             List<string> exclTags = new List<string>();
@@ -2874,6 +5017,11 @@ namespace WeSteamBridge
                 else if (a == "--preview" && i + 1 < args.Length) previewArg = args[++i];
                 else if (a == "--gen-file" && i + 1 < args.Length) genFileArg = args[++i];
                 else if (a == "--gen" && i + 1 < args.Length) long.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out genArg);
+                else if (a == "--snap-dir" && i + 1 < args.Length) snapDirArg = args[++i];
+                else if (a == "--snap-out" && i + 1 < args.Length) snapOutArg = args[++i];
+                else if (a == "--state-file" && i + 1 < args.Length) stateFileArg = args[++i];
+                else if (a == "--parent-pid" && i + 1 < args.Length) int.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out parentPidArg);
+                else if (a == "--max-dim" && i + 1 < args.Length) int.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out maxDimArg);
                 else if (a == "--sort" && i + 1 < args.Length) sort = args[++i].ToLowerInvariant();
                 else if (a == "--page" && i + 1 < args.Length) uint.TryParse(args[++i], out page);
                 else if (a == "--trend-days" && i + 1 < args.Length) uint.TryParse(args[++i], out trendDays);
@@ -2959,9 +5107,30 @@ namespace WeSteamBridge
                 RunWeControl(weExe, positional.Count > 0 ? positional[0] : "", monitor);
                 return 0;
             }
+            if (cmd == "live-host-start")
+            {
+                RunLiveHostStart(weExe, stateFileArg, parentPidArg);
+                return 0;
+            }
+            if (cmd == "live-host")
+            {
+                var srv = new LiveHostServer(weExe, stateFileArg, parentPidArg >= 0 ? parentPidArg : 0);
+                srv.Run();
+                return 0;
+            }
+            if (cmd == "capture-desktop-we")
+            {
+                RunCaptureDesktopWe(positional.Count > 0 ? positional[0] : "", maxDimArg);
+                return 0;
+            }
+            if (cmd == "snap-we")
+            {
+                RunSnapWe(weExe, snapDirArg, positional.Count > 0 ? positional[0] : "");
+                return 0;
+            }
             if (cmd == "apply-we")
             {
-                RunApplyWe(weExe, weDir, positional.Count > 0 ? positional[0] : "", monitor, Math.Max(1, screenCountArg), mutedArg, pausedArg, previewArg, genFileArg, genArg);
+                RunApplyWe(weExe, weDir, positional.Count > 0 ? positional[0] : "", monitor, Math.Max(1, screenCountArg), mutedArg, pausedArg, previewArg, genFileArg, genArg, snapDirArg, snapOutArg);
                 return 0;
             }
             if (cmd == "set-static")

@@ -20,8 +20,11 @@
 #   -SetAutostart <true|false>        Sync WE's autostart flag with the last-applied intent
 #   -SetStatic <image>                Set a static wallpaper straight via SPI (no transition)
 #   -SetGlobalSettings <json>         Save global WE settings to config.json (restarts WE cleanly)
+#   -OptimizeForMatter                Configure WE config.json so it does not interfere with Matter
+#   -BuildBridge                      Compile/verify we-steam-bridge.exe without scanning Workshop
 param(
     [switch]$Scan,
+    [switch]$BuildBridge,
     [string]$Apply = "",
     [int]$Monitor = -1,
     [int]$ScreenCount = 1,
@@ -35,6 +38,7 @@ param(
     [string]$Control = "",
     [switch]$GetGlobalSettings,
     [string]$SetGlobalSettings = "",
+    [switch]$OptimizeForMatter,
     [string]$SetAutostart = "",
     [string]$SetStatic = "",
     [string]$ScanMtimes = "",
@@ -460,34 +464,16 @@ function Get-WeHdPreviewInfo([string]$ProjectDir) {
         $cdir = Join-Path $env:LOCALAPPDATA "YASB\data\Wallpapers\we_hd_previews"
         $ext = Join-Path $cdir ($key + "_ext.jpg")
         $anim = Join-Path $cdir ($key + "_anim.webp")
-        $metaPath = Join-Path $cdir ($key + "_meta.json")
+        $none = Join-Path $cdir ($key + "_anim.none")
         $hasExt = (Test-Path -LiteralPath $ext) -and (Get-Item -LiteralPath $ext).Length -gt 5000
-        $hasAnim = (Test-Path -LiteralPath $anim) -and (Get-Item -LiteralPath $anim).Length -gt 8000
-        $quality = "extracted"
-        $metaOk = $false
-        $needsUpgrade = $true
-        if (Test-Path -LiteralPath $metaPath) {
-            try {
-                $m = [System.IO.File]::ReadAllText($metaPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
-                if ($m -and $m.quality) {
-                    $quality = [string]$m.quality
-                    $metaOk = $true
-                    $failRecent = $false
-                    if ($m.liveFailTs) {
-                        $nowEpoch = ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
-                        if (($nowEpoch - [double]$m.liveFailTs) -lt 300) { $failRecent = $true }
-                    }
-                    $needsUpgrade = ($quality -eq "fallback" -and -not $failRecent)
-                }
-            } catch {}
-        }
-        if ($hasExt) {
+        $hasAnim = (Test-Path -LiteralPath $anim) -and (Get-Item -LiteralPath $anim).Length -gt 6000
+        $hasNone = Test-Path -LiteralPath $none
+        if ($hasExt -or $hasAnim -or $hasNone) {
             return @{
-                Path         = $ext
-                AnimPath     = if ($hasAnim) { $anim } else { "" }
-                Quality      = $quality
-                MetaOk       = $metaOk
-                NeedsUpgrade = $needsUpgrade
+                Path          = if ($hasExt) { $ext } else { "" }
+                AnimPath      = if ($hasAnim) { $anim } else { "" }
+                HasAnimMarker = $hasNone
+                Quality       = if ($hasAnim) { "anim" } elseif ($hasExt) { "still" } else { "" }
             }
         }
     } catch {}
@@ -524,10 +510,39 @@ function Resolve-RawPreviewPath([string]$Dir, [string]$DeclaredPreview) {
     return ""
 }
 
+function Set-JsonProp($Obj, [string]$Name, $Val) {
+    if ($Obj.PSObject.Properties[$Name]) {
+        $Obj.$Name = $Val
+    } else {
+        $Obj | Add-Member -NotePropertyName $Name -NotePropertyValue $Val -Force
+    }
+}
+
+function Test-WeProfileHasSelected($Entry) {
+    if (-not $Entry -or -not $Entry.general -or -not $Entry.general.wallpaperconfig -or -not $Entry.general.wallpaperconfig.selectedwallpapers) {
+        return $false
+    }
+    $sel = $Entry.general.wallpaperconfig.selectedwallpapers
+    return [bool]($sel.PSObject.Properties | Where-Object { $_.Value -and $_.Value.file })
+}
+
 function Get-WeUserConfigEntry($Cfg) {
     if (-not $Cfg) { return $null }
+    $curEntry = $null
     if ($env:USERNAME -and $Cfg.PSObject.Properties[$env:USERNAME]) {
-        return $Cfg.($env:USERNAME)
+        $curEntry = $Cfg.($env:USERNAME)
+        if (Test-WeProfileHasSelected $curEntry) {
+            return $curEntry
+        }
+    }
+    foreach ($prop in $Cfg.PSObject.Properties) {
+        if ($prop.Name -eq '?installdirectory') { continue }
+        if ($prop.Value -and $prop.Value.general -and (Test-WeProfileHasSelected $prop.Value)) {
+            return $prop.Value
+        }
+    }
+    if ($curEntry -and $curEntry.general) {
+        return $curEntry
     }
     foreach ($prop in $Cfg.PSObject.Properties) {
         if ($prop.Name -eq '?installdirectory') { continue }
@@ -538,20 +553,101 @@ function Get-WeUserConfigEntry($Cfg) {
     return $null
 }
 
+function Test-WeBrowseTransitionDisabled([string]$TransVal) {
+    $t = if ($null -ne $TransVal) { $TransVal.Trim().ToLowerInvariant() } else { "" }
+    return ($t -eq "" -or $t -eq "none" -or $t -eq "-1" -or $t -eq "-2")
+}
+
+function Get-WeBrowseFadeMsFromObj($BtObj) {
+    if (-not $BtObj -or $null -eq $BtObj.transition) { return 0 }
+    $tStr = ([string]$BtObj.transition).Trim()
+    if (Test-WeBrowseTransitionDisabled $tStr) { return 0 }
+    $rawFade = 1000
+    if ($null -ne $BtObj.transitiontime) {
+        $ttParsed = 0
+        if ([int]::TryParse(([string]$BtObj.transitiontime).Trim(), [System.Globalization.NumberStyles]::Integer, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$ttParsed) -and $ttParsed -ge 0) {
+            $rawFade = $ttParsed
+        }
+    }
+    return [Math]::Min(3000, [Math]::Max(0, $rawFade))
+}
+
+function Test-HasYasbAppRules($UserObj) {
+    if (-not $UserObj -or -not $UserObj.PSObject.Properties["apprules"] -or $null -eq $UserObj.apprules) {
+        return $false
+    }
+    foreach ($cond in @("fullscreen", "maximized", "focused")) {
+        $found = $false
+        foreach ($r in @($UserObj.apprules)) {
+            if ($r -and ([string]$r.executable -ieq "yasb.exe") -and ([string]$r.condition -ieq $cond) -and ([string]$r.action -ieq "run")) {
+                $found = $true
+                break
+            }
+        }
+        if (-not $found) { return $false }
+    }
+    return $true
+}
+
+function Merge-YasbAppRules($UserObj) {
+    $existing = New-Object System.Collections.Generic.List[object]
+    if ($UserObj.PSObject.Properties["apprules"] -and $null -ne $UserObj.apprules) {
+        foreach ($r in @($UserObj.apprules)) {
+            if ($null -ne $r) { $existing.Add($r) }
+        }
+    }
+    $changed = $false
+    foreach ($cond in @("fullscreen", "maximized", "focused")) {
+        $matched = $null
+        foreach ($r in $existing) {
+            if ($r -and ([string]$r.executable -ieq "yasb.exe") -and ([string]$r.condition -ieq $cond)) {
+                $matched = $r
+                break
+            }
+        }
+        if ($null -ne $matched) {
+            if ([string]$matched.action -ine "run") {
+                Set-JsonProp $matched "action" "run"
+                $changed = $true
+            }
+        } else {
+            $existing.Add([PSCustomObject]@{
+                executable = "yasb.exe"
+                condition  = $cond
+                action     = "run"
+            })
+            $changed = $true
+        }
+    }
+    if ($changed) {
+        [object[]]$arr = $existing.ToArray()
+        Set-JsonProp $UserObj "apprules" $arr
+    }
+    return $changed
+}
+
 function Get-GlobalSettingsObj([string]$ConfigPath) {
     $defaults = @{
-        fps                = 60
-        playbackmaximized  = "pause"
-        playbackfullscreen = "pause"
-        playbackfocus      = "run"
-        playbackonbattery  = "pause"
-        playbackaudio      = "run"
-        msaa               = "none"
-        postprocessing     = "enabled"
-        resolution         = "full"
-        reflection         = $true
-        videoaudiooutput   = $true
-        autostart          = $true
+        fps                  = 60
+        playbackmaximized    = "pause"
+        playbackfullscreen   = "pause"
+        playbackfocus        = "run"
+        playbackonbattery    = "pause"
+        playbackaudio        = "run"
+        msaa                 = "none"
+        postprocessing       = "enabled"
+        resolution           = "full"
+        reflection           = $true
+        videoaudiooutput     = $true
+        autostart            = $true
+        adjustdwmcolormode   = "disabled"
+        overridewallpaper    = $false
+        slideshowkiller      = $false
+        browseTransition     = "none"
+        browseTransitionTime = 0
+        hasYasbAppRules      = $false
+        matterCompatible     = $true
+        matterConflicts      = @()
     }
     if (-not $ConfigPath -or -not (Test-Path -LiteralPath $ConfigPath)) { return $defaults }
     try {
@@ -560,11 +656,53 @@ function Get-GlobalSettingsObj([string]$ConfigPath) {
         $userEntry = Get-WeUserConfigEntry $cfg
         if ($userEntry -and $userEntry.general -and $userEntry.general.user) {
             $u = $userEntry.general.user
-            foreach ($k in @($defaults.Keys)) {
+            foreach ($k in @(
+                "fps", "playbackmaximized", "playbackfullscreen", "playbackfocus",
+                "playbackonbattery", "playbackaudio", "msaa", "postprocessing",
+                "resolution", "reflection", "videoaudiooutput", "autostart",
+                "adjustdwmcolormode", "overridewallpaper", "slideshowkiller"
+            )) {
                 if ($u.PSObject.Properties[$k] -and $null -ne $u.$k) {
                     $defaults[$k] = $u.$k
                 }
             }
+            $bt = if ($u.PSObject.Properties["browsetransition"]) { $u.browsetransition } else { $null }
+            if ($bt -and $null -ne $bt.transition -and ([string]$bt.transition).Trim() -ne "") {
+                $defaults["browseTransition"] = ([string]$bt.transition).Trim()
+            } else {
+                $defaults["browseTransition"] = "none"
+            }
+            $defaults["browseTransitionTime"] = Get-WeBrowseFadeMsFromObj $bt
+            $hasRules = Test-HasYasbAppRules $u
+            $defaults["hasYasbAppRules"] = $hasRules
+
+            $conflicts = New-Object System.Collections.Generic.List[string]
+            if (-not (Test-WeBrowseTransitionDisabled $defaults["browseTransition"]) -and [int]$defaults["browseTransitionTime"] -gt 0) {
+                $conflicts.Add("WE browse fade transition ($($defaults['browseTransitionTime'])ms)")
+            }
+            if ([bool]$defaults["overridewallpaper"]) {
+                $conflicts.Add("Override Windows wallpaper image enabled")
+            }
+            if (([string]$defaults["adjustdwmcolormode"]).Trim().ToLowerInvariant() -notin @("", "disabled")) {
+                $conflicts.Add("Adjust Windows color enabled")
+            }
+            if ([bool]$defaults["slideshowkiller"]) {
+                $conflicts.Add("Remove Windows Slideshow fade enabled")
+            }
+            if (([string]$defaults["playbackfocus"]).Trim().ToLowerInvariant() -ne "run") {
+                $conflicts.Add("Other app focused set to '$($defaults['playbackfocus'])'")
+            }
+            if (([string]$defaults["playbackmaximized"]).Trim().ToLowerInvariant() -like "stop*") {
+                $conflicts.Add("App maximized set to Stop")
+            }
+            if (([string]$defaults["playbackfullscreen"]).Trim().ToLowerInvariant() -like "stop*") {
+                $conflicts.Add("App fullscreen set to Stop")
+            }
+            if (-not $hasRules) {
+                $conflicts.Add("Missing yasb.exe Keep Running app rules")
+            }
+            $defaults["matterConflicts"] = @($conflicts.ToArray())
+            $defaults["matterCompatible"] = ($conflicts.Count -eq 0)
         }
     } catch {}
     return $defaults
@@ -811,9 +949,10 @@ function Read-WeProject([string]$ProjectDir, [string]$SourceKind) {
     $previewPath = if ($hdInfo -and $hdInfo.Path) { $hdInfo.Path } else { Resolve-PreviewPath $ProjectDir ([string]$meta.preview) }
     if (-not $previewPath) { return $null }
     $gifPreviewPath = if ($rawPreview -and $rawPreview.ToLowerInvariant().EndsWith(".gif")) { $rawPreview } else { "" }
-    $animPreviewPath = if ($hdInfo -and $hdInfo.AnimPath) { $hdInfo.AnimPath } elseif (-not ($hdInfo -and $hdInfo.Path) -and $gifPreviewPath) { $gifPreviewPath } else { "" }
+    $animPreviewPath = if ($hdInfo -and $hdInfo.AnimPath) { $hdInfo.AnimPath } else { "" }
+    $hasAnimMarker = [bool]($hdInfo -and $hdInfo.HasAnimMarker)
     $previewQuality = if ($hdInfo -and $hdInfo.Quality) { $hdInfo.Quality } elseif ($previewPath.ToLowerInvariant().EndsWith(".gif")) { "gif" } else { "original" }
-    $needsHdPreview = ($previewQuality -eq "gif") -or (($SourceKind -ne "default") -and (-not ($hdInfo -and $hdInfo.Path) -or -not ($hdInfo -and $hdInfo.AnimPath) -or ($hdInfo -and $hdInfo.NeedsUpgrade)))
+    $needsHdPreview = ($SourceKind -ne "default") -and ((-not ($hdInfo -and $hdInfo.Path)) -or (($animPreviewPath -eq "") -and (-not $hasAnimMarker)))
 
     $tags = @()
     if ($meta.tags) {
@@ -862,6 +1001,16 @@ function Read-WeProject([string]$ProjectDir, [string]$SourceKind) {
         propertyCount           = $propCount
         supportsAudioProcessing = $supportsAudio
     }
+}
+
+# ── -BuildBridge mode (compile/verify we-steam-bridge.exe without scanning) ──
+if ($BuildBridge) {
+    $bExe = Ensure-SteamBridgeExe
+    Write-Output (ConvertTo-AsciiJson @{
+        ok         = [bool]($bExe -and (Test-Path -LiteralPath $bExe))
+        bridgePath = $bExe
+    })
+    return
 }
 
 $we = Find-WallpaperEngine
@@ -1094,7 +1243,8 @@ if ($SetGlobalSettings) {
         $allowedKeys = @(
             "fps", "playbackmaximized", "playbackfullscreen", "playbackfocus",
             "playbackonbattery", "playbackaudio", "msaa", "postprocessing",
-            "resolution", "reflection", "videoaudiooutput", "autostart"
+            "resolution", "reflection", "videoaudiooutput", "autostart",
+            "adjustdwmcolormode", "overridewallpaper", "slideshowkiller"
         )
         $u = $userEntry.general.user
         foreach ($prop in $patch.PSObject.Properties) {
@@ -1103,12 +1253,27 @@ if ($SetGlobalSettings) {
                 if ($prop.Name -eq "fps") {
                     $val = [Math]::Max(10, [Math]::Min(240, [int]$val))
                 }
-                if ($u.PSObject.Properties[$prop.Name]) {
-                    $u.($prop.Name) = $val
-                } else {
-                    $u | Add-Member -NotePropertyName $prop.Name -NotePropertyValue $val -Force
-                }
+                Set-JsonProp $u $prop.Name $val
             }
+        }
+        if ($patch.PSObject.Properties["browseTransition"] -or $patch.PSObject.Properties["browseTransitionTime"]) {
+            $btObj = if ($u.PSObject.Properties["browsetransition"] -and $null -ne $u.browsetransition) {
+                $u.browsetransition
+            } else {
+                $newBt = [PSCustomObject]@{ transition = "none"; transitiontime = 0 }
+                Set-JsonProp $u "browsetransition" $newBt
+                $newBt
+            }
+            if ($patch.PSObject.Properties["browseTransition"] -and $null -ne $patch.browseTransition) {
+                Set-JsonProp $btObj "transition" ([string]$patch.browseTransition)
+            }
+            if ($patch.PSObject.Properties["browseTransitionTime"] -and $null -ne $patch.browseTransitionTime) {
+                $ttClamped = [Math]::Max(0, [Math]::Min(3000, [int]$patch.browseTransitionTime))
+                Set-JsonProp $btObj "transitiontime" $ttClamped
+            }
+        }
+        if ($patch.PSObject.Properties["ensureYasbAppRules"] -and [bool]$patch.ensureYasbAppRules) {
+            [void](Merge-YasbAppRules $u)
         }
 
         $outJson = $cfg | ConvertTo-Json -Depth 16
@@ -1136,6 +1301,174 @@ if ($SetGlobalSettings) {
     Write-Output (ConvertTo-AsciiJson @{
         ok        = $true
         restarted = $wasRunning
+        settings  = (Get-GlobalSettingsObj $we.ConfigPath)
+    })
+    return
+}
+
+# ── -OptimizeForMatter mode ──────────────────────────────────────────────────
+# Applies non-interfering Wallpaper Engine compatibility settings for Matter
+# without changing the user's FPS, graphics quality, audio, playlists, or other
+# app rules. Idempotent: does not restart WE if already optimized.
+if ($OptimizeForMatter) {
+    if (-not $we.Installed -or -not (Test-Path -LiteralPath $we.ConfigPath)) {
+        Write-Output (ConvertTo-AsciiJson @{
+            ok        = $false
+            installed = $we.Installed
+            error     = "Wallpaper Engine config.json not found"
+        })
+        return
+    }
+
+    # Pre-check if any change is needed before stopping WE
+    $needsChange = $false
+    try {
+        $preRaw = [System.IO.File]::ReadAllText($we.ConfigPath, [System.Text.Encoding]::UTF8)
+        $preCfg = $preRaw | ConvertFrom-Json
+        $preEnt = Get-WeUserConfigEntry $preCfg
+        if ($preEnt -and $preEnt.general -and $preEnt.general.user) {
+            $pu = $preEnt.general.user
+            $pbt = if ($pu.PSObject.Properties["browsetransition"]) { $pu.browsetransition } else { $null }
+            $pt = if ($pbt -and $null -ne $pbt.transition) { ([string]$pbt.transition).Trim().ToLowerInvariant() } else { "" }
+            $ptt = if ($pbt -and $null -ne $pbt.transitiontime) { [string]$pbt.transitiontime } else { "" }
+            if ($pt -notin @("none", "-2", "-1") -or $ptt -ne "0") { $needsChange = $true }
+            if ($pu.PSObject.Properties["overridewallpaper"] -and [bool]$pu.overridewallpaper) { $needsChange = $true }
+            if ($pu.PSObject.Properties["adjustdwmcolormode"] -and ([string]$pu.adjustdwmcolormode).Trim().ToLowerInvariant() -notin @("", "disabled")) { $needsChange = $true }
+            if ($pu.PSObject.Properties["slideshowkiller"] -and [bool]$pu.slideshowkiller) { $needsChange = $true }
+            if (-not $pu.PSObject.Properties["playbackfocus"] -or ([string]$pu.playbackfocus).Trim().ToLowerInvariant() -ne "run") { $needsChange = $true }
+            if ($pu.PSObject.Properties["playbackmaximized"] -and ([string]$pu.playbackmaximized).Trim().ToLowerInvariant() -like "stop*") { $needsChange = $true }
+            if ($pu.PSObject.Properties["playbackfullscreen"] -and ([string]$pu.playbackfullscreen).Trim().ToLowerInvariant() -like "stop*") { $needsChange = $true }
+            if (-not (Test-HasYasbAppRules $pu)) { $needsChange = $true }
+        }
+    } catch {
+        $needsChange = $true
+    }
+
+    if (-not $needsChange) {
+        Write-Output (ConvertTo-AsciiJson @{
+            ok        = $true
+            installed = $true
+            optimized = $true
+            changed   = $false
+            restarted = $false
+            applied   = @()
+            settings  = (Get-GlobalSettingsObj $we.ConfigPath)
+        })
+        return
+    }
+
+    $wasRunning = [bool](Get-Process -Name "wallpaper64", "wallpaper32" -ErrorAction SilentlyContinue)
+    $wasActive = Test-WeDesktopWindowActive
+
+    if ($wasRunning -and -not (Restart-WeProcess)) {
+        Write-Output (ConvertTo-AsciiJson @{
+            ok        = $false
+            installed = $true
+            error     = "Wallpaper Engine did not exit; settings not saved"
+        })
+        return
+    }
+
+    $applied = New-Object System.Collections.Generic.List[string]
+    try {
+        $backupPath = $we.ConfigPath + ".yasb.bak"
+        Copy-Item -LiteralPath $we.ConfigPath -Destination $backupPath -Force
+
+        $raw = [System.IO.File]::ReadAllText($we.ConfigPath, [System.Text.Encoding]::UTF8)
+        $cfg = $raw | ConvertFrom-Json
+        $userEntry = Get-WeUserConfigEntry $cfg
+        if (-not $userEntry -or -not $userEntry.general -or -not $userEntry.general.user) {
+            throw "User settings section missing in config.json"
+        }
+        $u = $userEntry.general.user
+
+        # 1. Disable WE's built-in browse fade so Matter transitions never stall or double-fade
+        $btObj = if ($u.PSObject.Properties["browsetransition"] -and $null -ne $u.browsetransition) {
+            $u.browsetransition
+        } else {
+            $newBt = [PSCustomObject]@{ transition = "none"; transitiontime = 0 }
+            Set-JsonProp $u "browsetransition" $newBt
+            $newBt
+        }
+        $curTrans = if ($null -ne $btObj.transition) { ([string]$btObj.transition).Trim().ToLowerInvariant() } else { "" }
+        $curTime = if ($null -ne $btObj.transitiontime) { [string]$btObj.transitiontime } else { "" }
+        if ($curTrans -notin @("none", "-2", "-1") -or $curTime -ne "0") {
+            Set-JsonProp $btObj "transition" "none"
+            Set-JsonProp $btObj "transitiontime" 0
+            $applied.Add("browsetransition=none(0ms)")
+        }
+
+        # 2. Prevent WE from overwriting Windows' static wallpaper
+        if (-not $u.PSObject.Properties["overridewallpaper"] -or [bool]$u.overridewallpaper) {
+            Set-JsonProp $u "overridewallpaper" $false
+            $applied.Add("overridewallpaper=false")
+        }
+
+        # 3. Prevent WE from overwriting Windows DWM accent colors (fighting Matugen)
+        if (-not $u.PSObject.Properties["adjustdwmcolormode"] -or ([string]$u.adjustdwmcolormode).Trim().ToLowerInvariant() -ne "disabled") {
+            Set-JsonProp $u "adjustdwmcolormode" "disabled"
+            $applied.Add("adjustdwmcolormode=disabled")
+        }
+
+        # 4. Prevent WE from hooking Windows static wallpaper fade/slideshow
+        if ($u.PSObject.Properties["slideshowkiller"] -and [bool]$u.slideshowkiller) {
+            Set-JsonProp $u "slideshowkiller" $false
+            $applied.Add("slideshowkiller=false")
+        }
+
+        # 5. Keep wallpapers running when other windows / Matter bar are focused; avoid Stop unloading
+        if (-not $u.PSObject.Properties["playbackfocus"] -or ([string]$u.playbackfocus).Trim().ToLowerInvariant() -ne "run") {
+            Set-JsonProp $u "playbackfocus" "run"
+            $applied.Add("playbackfocus=run")
+        }
+        if ($u.PSObject.Properties["playbackmaximized"] -and ([string]$u.playbackmaximized).Trim().ToLowerInvariant() -like "stop*") {
+            Set-JsonProp $u "playbackmaximized" "pause"
+            $applied.Add("playbackmaximized=pause")
+        }
+        if ($u.PSObject.Properties["playbackfullscreen"] -and ([string]$u.playbackfullscreen).Trim().ToLowerInvariant() -like "stop*") {
+            Set-JsonProp $u "playbackfullscreen" "pause"
+            $applied.Add("playbackfullscreen=pause")
+        }
+
+        # 6. Exempt yasb.exe so Matter's fullscreen Desktop Picker, Manager, and TransitionOverlay never pause/stop WE
+        if (Merge-YasbAppRules $u) {
+            $applied.Add("apprules+=yasb.exe(run)")
+        }
+
+        if ($applied.Count -gt 0) {
+            $outJson = $cfg | ConvertTo-Json -Depth 16
+            $tmpCfg = "$($we.ConfigPath).$PID.tmp"
+            [System.IO.File]::WriteAllText($tmpCfg, $outJson, [System.Text.UTF8Encoding]::new($false))
+            Move-Item -LiteralPath $tmpCfg -Destination $we.ConfigPath -Force
+        }
+    } catch {
+        Write-Output (ConvertTo-AsciiJson @{
+            ok        = $false
+            installed = $true
+            error     = $_.Exception.Message
+        })
+        return
+    }
+
+    if ($wasRunning) {
+        Start-Process -FilePath $we.Exe -WindowStyle Hidden
+        for ($i = 0; $i -lt 25; $i++) {
+            Start-Sleep -Milliseconds 200
+            if (Test-WeTrayWindow) { break }
+        }
+        if (-not $wasActive) {
+            Start-Sleep -Milliseconds 350
+            [void](Invoke-WeExeRaw $we.Exe "-control stop")
+        }
+    }
+
+    Write-Output (ConvertTo-AsciiJson @{
+        ok        = $true
+        installed = $true
+        optimized = $true
+        changed   = ($applied.Count -gt 0)
+        restarted = $wasRunning
+        applied   = @($applied.ToArray())
         settings  = (Get-GlobalSettingsObj $we.ConfigPath)
     })
     return
@@ -1569,10 +1902,7 @@ if ($Apply) {
                     }
                 }
             }
-            if ($bt -and $null -ne $bt.transition -and [string]$bt.transition -ne "" -and [string]$bt.transition -ne "-1") {
-                $rawFade = if ($null -ne $bt.transitiontime -and [int]$bt.transitiontime -gt 0) { [int]$bt.transitiontime } else { 1000 }
-                $weFadeMs = [Math]::Min(3000, [Math]::Max(0, $rawFade))
-            }
+            $weFadeMs = Get-WeBrowseFadeMsFromObj $bt
         }
     } catch {}
 
