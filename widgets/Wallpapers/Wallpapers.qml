@@ -252,6 +252,7 @@ Item {
     property int galleryThumbCacheRev: 0
     property int wsEnhRev: 0
     property int weAnimCacheRev: 0
+    property var wePathProbeCache: ({})
     property bool galleryCachePrunedOnce: false
     property bool weCachePrunedOnce: false
     // Live Windows desktop wallpaper placement config (HKCU\Control Panel\Desktop + Colors + physical monitors)
@@ -3121,7 +3122,7 @@ Item {
             if (!it) { next.push(it); continue }
             const k = normalizePath(it.dir || folderDirOf(it.projectPath || ""))
             if (k === normDir) {
-                if (normalizePath(it.previewPath || "") !== normalizePath(snapPath) || !it.previewRev) {
+                if (normalizePath(it.previewPath || "") !== normalizePath(snapPath)) {
                     const keepAnim = String(it.animPreviewPath || "")
                     next.push(Object.assign({}, it, {
                         previewPath: snapPath,
@@ -3140,6 +3141,7 @@ Item {
             }
         }
         if (changed) {
+            invalidateWePathProbeCache()
             weItems = next
             stateRev++
         }
@@ -3857,15 +3859,54 @@ Item {
         localMtimeProc.run()
     }
 
+    function invalidateWePathProbeCache() {
+        wePathProbeCache = ({})
+    }
+
+    function weItemsSame(a: var, b: var): bool {
+        if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length)
+            return false
+        for (let i = 0; i < a.length; i++) {
+            const x = a[i], y = b[i]
+            if (!x || !y)
+                return false
+            if (String(x.projectPath || "") !== String(y.projectPath || "")
+                || String(x.previewPath || "") !== String(y.previewPath || "")
+                || String(x.animPreviewPath || "") !== String(y.animPreviewPath || "")
+                || String(x.title || "") !== String(y.title || "")
+                || String(x.type || "") !== String(y.type || "")
+                || !!x.builtin !== !!y.builtin
+                || Number(x.modified || 0) !== Number(y.modified || 0)
+                || Number(x.propertyCount || 0) !== Number(y.propertyCount || 0)
+                || !!x.needsHdPreview !== !!y.needsHdPreview
+                || String(x.workshopId || "") !== String(y.workshopId || "")
+                || String(x.previewQuality || "") !== String(y.previewQuality || "")
+                || !!x.supportsAudioProcessing !== !!y.supportsAudioProcessing)
+                return false
+            const tx = Array.isArray(x.tags) ? x.tags : []
+            const ty = Array.isArray(y.tags) ? y.tags : []
+            if (tx.length !== ty.length)
+                return false
+            for (let t = 0; t < tx.length; t++) {
+                if (String(tx[t]) !== String(ty[t]))
+                    return false
+            }
+        }
+        return true
+    }
+
     function weHdPreviewForDir(projectDir: string): string {
         const norm = cleanDirPath(projectDir || "")
         if (norm === "")
             return ""
         const key = String(Qt.md5(norm.toLowerCase())).slice(0, 16)
+        const ck = "hd:" + key
+        if (wePathProbeCache.hasOwnProperty(ck))
+            return wePathProbeCache[ck]
         const ext = dataStore.file("we_hd_previews\\" + key + "_ext.jpg")
-        if (FileStore.exists(ext))
-            return ext
-        return ""
+        const res = FileStore.exists(ext) ? ext : ""
+        wePathProbeCache[ck] = res
+        return res
     }
 
     function weAnimPreviewForDir(projectDir: string): string {
@@ -3873,10 +3914,13 @@ Item {
         if (norm === "")
             return ""
         const key = String(Qt.md5(norm.toLowerCase())).slice(0, 16)
+        const ck = "anim:" + key
+        if (wePathProbeCache.hasOwnProperty(ck))
+            return wePathProbeCache[ck]
         const anim = dataStore.file("we_hd_previews\\" + key + "_anim.webp")
-        if (FileStore.exists(anim))
-            return anim
-        return ""
+        const res = FileStore.exists(anim) ? anim : ""
+        wePathProbeCache[ck] = res
+        return res
     }
 
     function weAnimNoneForDir(projectDir: string): bool {
@@ -3884,7 +3928,12 @@ Item {
         if (norm === "")
             return false
         const key = String(Qt.md5(norm.toLowerCase())).slice(0, 16)
-        return FileStore.exists(dataStore.file("we_hd_previews\\" + key + "_anim.none"))
+        const ck = "none:" + key
+        if (wePathProbeCache.hasOwnProperty(ck))
+            return !!wePathProbeCache[ck]
+        const res = FileStore.exists(dataStore.file("we_hd_previews\\" + key + "_anim.none"))
+        wePathProbeCache[ck] = res
+        return res
     }
 
     function weAnimPathOf(item: var): string {
@@ -3892,8 +3941,15 @@ Item {
             return ""
         void weAnimCacheRev
         const direct = cleanDirPath(item.animPreviewPath || "")
-        if (direct !== "" && FileStore.exists(direct))
-            return direct
+        if (direct !== "") {
+            const dk = "ex:" + direct.toLowerCase()
+            if (!wePathProbeCache.hasOwnProperty(dk))
+                wePathProbeCache[dk] = FileStore.exists(direct)
+            if (wePathProbeCache[dk])
+                return direct
+        }
+        if (item.builtin)
+            return ""
         const dir = cleanDirPath(item.openDir || item.dir || folderDirOf(item.path || item.projectPath || ""))
         if (dir === "")
             return ""
@@ -4331,22 +4387,20 @@ Item {
         const st = weWsStateMap[id]
         if (st)
             return st
-        // Fallback: check local scanned weItems
-        const list = weItems || []
-        for (let i = 0; i < list.length; i++) {
-            if (String(list[i].workshopId || "") === id) {
-                return {
-                    subscribed: true,
-                    installed: true,
-                    downloading: false,
-                    downloadPending: false,
-                    needsUpdate: false,
-                    progress: 1,
-                    bytesDownloaded: 0,
-                    bytesTotal: 0,
-                    installFolder: list[i].dir || "",
-                    busyAction: ""
-                }
+        // Fallback: O(1) lookup against local scanned weItems index
+        const inst = weInstalledByWsId[id]
+        if (inst) {
+            return {
+                subscribed: true,
+                installed: true,
+                downloading: false,
+                downloadPending: false,
+                needsUpdate: false,
+                progress: 1,
+                bytesDownloaded: 0,
+                bytesTotal: 0,
+                installFolder: inst.openDir || "",
+                busyAction: ""
             }
         }
         return { subscribed: false, installed: false, downloading: false, downloadPending: false, needsUpdate: false, progress: 0, bytesDownloaded: 0, bytesTotal: 0, installFolder: "", busyAction: "" }
@@ -5705,9 +5759,13 @@ Item {
     function ensureWindowForMode(surfaceMode: string, settingsSection: string) {
         if (desktopPickerVisible && desktopPicker)
             desktopPicker.dismiss()
-        library.refresh()
-        scanWallpaperEngine()
-        refreshLocalMtimes()
+        const nowMs = Date.now()
+        if (library.images.length === 0 || lastTab === "gallery" || lastTab === "favorites" || nowMs - lastLocalMtimeMs > 15000)
+            library.refresh()
+        if (weItems.length === 0 || nowMs - lastWeScanMs > 15000)
+            scanWallpaperEngine()
+        if (nowMs - lastLocalMtimeMs > 15000)
+            refreshLocalMtimes()
         if (lastTab === "hidden" || isTabHidden(lastTab))
             lastTab = firstVisibleTab()
         if (lastTab === "wallhaven" && whItems.length === 0 && !whLoading)
@@ -5769,8 +5827,6 @@ Item {
 
     // Full boxed Wallpapers Manager window (Ctrl+Alt+M or Control Center -> Wallpapers)
     function openManagerWindow() {
-        if (isFancyTransition(activeTransition))
-            ensureSubjectWorker(false)
         ensureWindowForMode("manager", "")
     }
 
@@ -6433,6 +6489,14 @@ Item {
             if (!d || typeof d !== "object")
                 return
             const switchInFlight = weApplyProc.running || weCloseProc.running || staticSetProc.running || wallpapers.pendingTransitionJob !== null || wallpapers.pendingLiveApplyJob !== null || transitionOverlay.active
+            const prevInstalled = wallpapers.weInstalled
+            const prevRunning = wallpapers.weRunning
+            const prevActive = wallpapers.weActive
+            const prevActiveProj = wallpapers.weActiveProjectPath
+            const prevActivePrev = wallpapers.weActivePreviewPath
+            const prevSteam = wallpapers.weSteamRunning
+            const prevWsCount = wallpapers.weWorkshopCount
+            const prevDefCount = wallpapers.weDefaultCount
             wallpapers.weInstalled = !!d.installed
             if (!switchInFlight) {
                 wallpapers.weRunning = !!d.running
@@ -6458,8 +6522,22 @@ Item {
             wallpapers.weDefaultCount = d.defaultCount || 0
             if (d.globalSettings && typeof d.globalSettings === "object")
                 wallpapers.weGlobalSettings = Object.assign({}, wallpapers.weGlobalSettings, d.globalSettings)
-            wallpapers.weItems = wallpapers.toJsArray(d.items)
-            wallpapers.stateRev++
+            const nextWeItems = wallpapers.toJsArray(d.items)
+            const itemsChanged = !wallpapers.weItemsSame(wallpapers.weItems, nextWeItems)
+            const stateChanged = wallpapers.weInstalled !== prevInstalled
+                || wallpapers.weRunning !== prevRunning
+                || wallpapers.weActive !== prevActive
+                || wallpapers.weActiveProjectPath !== prevActiveProj
+                || wallpapers.weActivePreviewPath !== prevActivePrev
+                || wallpapers.weSteamRunning !== prevSteam
+                || wallpapers.weWorkshopCount !== prevWsCount
+                || wallpapers.weDefaultCount !== prevDefCount
+            if (itemsChanged) {
+                wallpapers.invalidateWePathProbeCache()
+                wallpapers.weItems = nextWeItems
+            }
+            if (itemsChanged || stateChanged)
+                wallpapers.stateRev++
             if (wallpapers.weConfigPath !== "") {
                 const seenNow = wallpapers.extractWeSelectedFile(FileStore.read(wallpapers.weConfigPath))
                 if (!switchInFlight && wallpapers.lastSeenWeFile !== "" && seenNow !== "" && seenNow !== wallpapers.lastSeenWeFile)
@@ -6528,8 +6606,9 @@ Item {
                 wallpapers.fetchWeWorkshop(1, false)
             if (wallpapers.weSteamBridgePath !== "" && wallpapers.opened && wallpapers.galleryVisible)
                 wallpapers.opened.refreshSelectedAuthor()
-            // Kick off background HD preview extraction for any WE items still showing blurry GIFs!
-            wallpapers.triggerWeHdBatchExtract()
+            // Kick off background HD preview extraction only when items changed or extraction is still pending
+            if (itemsChanged || !wallpapers.weCachePrunedOnce || wallpapers.pendingWeHdExtract)
+                wallpapers.triggerWeHdBatchExtract()
         }
     }
 
@@ -6581,6 +6660,8 @@ Item {
                         next.push(it)
                     }
                 }
+                if (changed || animUpdated || (d.count && d.count > 0))
+                    wallpapers.invalidateWePathProbeCache()
                 if (changed) {
                     wallpapers.weItems = next
                     wallpapers.stateRev++
@@ -8383,7 +8464,7 @@ Item {
                     continue
                 const title = we.title || "Wallpaper Engine"
                 const tagList = wallpapers.toJsArray(we.tags)
-                const animP = String(we.animPreviewPath || wallpapers.weAnimPreviewForDir(we.dir || wallpapers.folderDirOf(we.projectPath)))
+                const animP = String(we.animPreviewPath || (we.builtin ? "" : wallpapers.weAnimPreviewForDir(we.dir || wallpapers.folderDirOf(we.projectPath))))
                 out.push({
                     kind: "we",
                     id: norm,
@@ -8506,7 +8587,7 @@ Item {
                 if (!wallpapers.isFavorite(norm) && !(canon !== "" && wallpapers.isFavorite(canon)))
                     continue
                 const title = we.title || "Wallpaper Engine"
-                const favAnimP = String(we.animPreviewPath || wallpapers.weAnimPreviewForDir(we.dir || wallpapers.folderDirOf(we.projectPath)))
+                const favAnimP = String(we.animPreviewPath || (we.builtin ? "" : wallpapers.weAnimPreviewForDir(we.dir || wallpapers.folderDirOf(we.projectPath))))
                 tryPush({
                     kind: "we",
                     id: norm,
@@ -10630,8 +10711,12 @@ Item {
             duration: wallpapers.settings.animationDuration
             easing.type: Easing.OutCubic
             onFinished: {
-                if (window.visible && !window.closing && mediaLightbox.open && mediaLightbox.isPlayableMedia)
-                    mediaLightbox.syncVideoPlayback()
+                if (window.visible && !window.closing) {
+                    if (mediaLightbox.open && mediaLightbox.isPlayableMedia)
+                        mediaLightbox.syncVideoPlayback()
+                    if (window.windowSurfaceMode === "manager" && wallpapers.isFancyTransition(wallpapers.activeTransition))
+                        wallpapers.ensureSubjectWorker(false)
+                }
             }
         }
 
@@ -11463,26 +11548,34 @@ Item {
                                                 asynchronous: true
                                             }
 
-                                            // Isolated HD animated WebP loader for installed WE (instant while LiveHost loads) & Steam Workshop previews
+                                            // Isolated HD animated WebP loader for installed WE (unloads once LiveHost takes over) & Steam Workshop previews
                                             Loader {
                                                 id: heroAnimLoader
                                                 anchors.fill: parent
-                                                readonly property string animUrl: wallpapers.weAnimUrlOf(window.selectedItem)
                                                 readonly property bool nativeLiveReady: wallpapers.livePreviewOwner === "gallery"
                                                     && wallpapers.livePreviewReady
                                                     && window.selectedItem !== null
                                                     && window.selectedItem.kind === "we"
                                                     && wallpapers.normalizePath(window.selectedItem.path || "") === wallpapers.livePreviewProjectPath
-                                                active: heroMediaWrap.heroActive && animUrl !== ""
+                                                readonly property bool allowAnim: heroMediaWrap.heroActive
+                                                    && window.reveal >= 0.92
+                                                    && !nativeLiveReady
+                                                readonly property string animUrl: allowAnim ? wallpapers.weAnimUrlOf(window.selectedItem) : ""
+                                                active: allowAnim && animUrl !== ""
                                                 sourceComponent: AnimatedImage {
+                                                    readonly property real heroDpr: Math.max(1.0, Screen.devicePixelRatio || 1.0)
                                                     anchors.fill: parent
                                                     source: heroAnimLoader.animUrl
+                                                    sourceSize: Qt.size(
+                                                        Math.min(1280, Math.max(480, Math.round(heroMediaWrap.width * heroDpr))),
+                                                        Math.min(720, Math.max(270, Math.round(heroMediaWrap.height * heroDpr)))
+                                                    )
                                                     fillMode: Image.PreserveAspectFit
-                                                    playing: heroMediaWrap.heroActive && !heroAnimLoader.nativeLiveReady
+                                                    playing: heroAnimLoader.allowAnim
                                                     smooth: true
                                                     asynchronous: true
                                                     cache: false
-                                                    opacity: (!heroAnimLoader.nativeLiveReady && status === AnimatedImage.Ready) ? 1 : 0
+                                                    opacity: status === AnimatedImage.Ready ? 1 : 0
                                                     Behavior on opacity { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
                                                 }
                                             }
@@ -16278,12 +16371,20 @@ Item {
                                         readonly property int cols: width >= 660 ? 5 : width >= 460 ? 4 : 3
                                         readonly property int gap: 6
                                         property bool scrollPaused: false
+                                        property bool selAnimPaused: false
 
                                         Timer {
                                             id: thumbGridResumeTimer
                                             interval: 160
                                             repeat: false
                                             onTriggered: thumbGrid.scrollPaused = false
+                                        }
+
+                                        Timer {
+                                            id: thumbGridSelAnimTimer
+                                            interval: 100
+                                            repeat: false
+                                            onTriggered: thumbGrid.selAnimPaused = false
                                         }
 
                                         onMovingChanged: {
@@ -16300,7 +16401,15 @@ Item {
                                             function onVisibleChanged() {
                                                 if (!window.visible) {
                                                     thumbGrid.scrollPaused = false
+                                                    thumbGrid.selAnimPaused = false
                                                     thumbGridResumeTimer.stop()
+                                                    thumbGridSelAnimTimer.stop()
+                                                }
+                                            }
+                                            function onSelectedItemChanged() {
+                                                if (window.visible && !window.closing && window.reveal >= 0.92) {
+                                                    thumbGrid.selAnimPaused = true
+                                                    thumbGridSelAnimTimer.restart()
                                                 }
                                             }
                                         }
@@ -16311,7 +16420,7 @@ Item {
                                         cellWidth: Math.floor((width - 14) / cols)
                                         cellHeight: Math.round((cellWidth - gap) * 9 / 16) + gap
                                         boundsBehavior: Flickable.StopAtBounds
-                                        cacheBuffer: cellHeight * 4
+                                        cacheBuffer: cellHeight * 2
                                         model: gridModel
 
                                         onWidthChanged: if (window.pendingRestoreScrollY >= 0) window.applyPendingScrollRestore()
@@ -16454,19 +16563,25 @@ Item {
                                                     cornerRadius: wallpapers.settings.cornerRadius
                                                 }
 
-                                                // Live animated WebP on ALL visible installed Wallpaper Engine cards (pauses while scrolling grid!)
+                                                // Live animated WebP ONLY on the selected card (pauses while scrolling or rapidly changing selection)
                                                 Loader {
                                                     id: cardAnimGifLoader
                                                     anchors.fill: parent
-                                                    readonly property string animUrl: wallpapers.weAnimUrlOf(cardCell.itemData)
-                                                    active: window.visible
+                                                    readonly property bool allowPreview: window.visible
                                                         && !window.closing
                                                         && !window.fullScreenPreview
-                                                        && animUrl !== ""
-                                                        && (cardCell.isWe || cardCell.hovered || cardCell.selected)
+                                                        && window.reveal >= 0.92
+                                                        && cardCell.selected
+                                                        && !thumbGrid.selAnimPaused
+                                                    readonly property string animUrl: allowPreview ? wallpapers.weAnimUrlOf(cardCell.itemData) : ""
+                                                    active: allowPreview && animUrl !== ""
                                                     sourceComponent: Item {
                                                         id: gifCardRoot
                                                         anchors.fill: parent
+
+                                                        readonly property real cardDpr: Math.max(1.0, Screen.devicePixelRatio || 1.0)
+                                                        readonly property int texW: Math.min(640, Math.max(128, Math.round(cardFrame.width * cardDpr)))
+                                                        readonly property int texH: Math.min(360, Math.max(72, Math.round(cardFrame.height * cardDpr)))
 
                                                         property string latchedUrl: ""
                                                         function syncUrl() {
@@ -16483,37 +16598,28 @@ Item {
                                                             function onAnimUrlChanged() { gifCardRoot.syncUrl() }
                                                         }
 
-                                                        readonly property bool animActive: window.visible
-                                                            && !window.closing
-                                                            && !window.fullScreenPreview
+                                                        readonly property bool animActive: cardAnimGifLoader.allowPreview
                                                             && !thumbGrid.scrollPaused
                                                             && latchedUrl !== ""
                                                             && latchedUrl === cardAnimGifLoader.animUrl
 
                                                         Item {
                                                             id: gifCardWrap
-                                                            readonly property real cardDpr: Math.max(1.0, Screen.devicePixelRatio || 1.0)
                                                             anchors.fill: parent
                                                             visible: false
                                                             layer.enabled: gifCardRoot.animActive
                                                             layer.smooth: true
-                                                            layer.textureSize: Qt.size(
-                                                                Math.min(960, Math.max(256, Math.round(cardFrame.width * cardDpr))),
-                                                                Math.min(540, Math.max(144, Math.round(cardFrame.height * cardDpr)))
-                                                            )
+                                                            layer.textureSize: Qt.size(gifCardRoot.texW, gifCardRoot.texH)
                                                             AnimatedImage {
                                                                 id: gifCardImg
                                                                 anchors.fill: parent
                                                                 source: gifCardRoot.latchedUrl
-                                                                sourceSize: Qt.size(
-                                                                    Math.min(1280, Math.max(480, Math.round(Math.max(cardFrame.width, cardFrame.height * 1.8) * gifCardWrap.cardDpr))),
-                                                                    Math.min(720, Math.max(270, Math.round(Math.max(cardFrame.height, cardFrame.width / 1.8) * gifCardWrap.cardDpr)))
-                                                                )
+                                                                sourceSize: Qt.size(gifCardRoot.texW, gifCardRoot.texW)
                                                                 fillMode: Image.PreserveAspectCrop
                                                                 playing: gifCardRoot.animActive
                                                                 smooth: true
                                                                 asynchronous: true
-                                                                cache: false
+                                                                cache: true
                                                             }
                                                         }
                                                         Item {
@@ -16522,10 +16628,7 @@ Item {
                                                             visible: false
                                                             layer.enabled: gifCardRoot.animActive
                                                             layer.smooth: true
-                                                            layer.textureSize: Qt.size(
-                                                                Math.min(960, Math.max(256, Math.round(cardFrame.width * gifCardWrap.cardDpr))),
-                                                                Math.min(540, Math.max(144, Math.round(cardFrame.height * gifCardWrap.cardDpr)))
-                                                            )
+                                                            layer.textureSize: Qt.size(gifCardRoot.texW, gifCardRoot.texH)
                                                             Shape {
                                                                 anchors.fill: parent
                                                                 preferredRendererType: Shape.CurveRenderer
@@ -16695,17 +16798,6 @@ Item {
                                                     hoverEnabled: true
                                                     acceptedButtons: Qt.LeftButton | Qt.RightButton
                                                     cursorShape: Qt.PointingHandCursor
-                                                    onEntered: {
-                                                        const it = cardCell.itemData
-                                                        if (it && (it.kind === "static" || it.kind === "we")) {
-                                                            wallpapers.scheduleSubjectPrewarm(
-                                                                wallpapers.subjectPreviewPathForItem(it),
-                                                                it.kind === "we",
-                                                                it.title || "",
-                                                                Array.isArray(it.tags) ? it.tags.join(",") : ""
-                                                            )
-                                                        }
-                                                    }
                                                     // Close any open menu on PRESS: while the Popup window is up, Qt delivers
                                                     // mouse coords to this window skewed by (mainWinPos - menuPos), which would
                                                     // teleport a newly opened menu. Closing at press makes release coords correct.
@@ -19521,22 +19613,26 @@ Item {
                         id: fsAnimLoader
                         anchors.fill: parent
                         anchors.margins: 24
-                        readonly property string animUrl: wallpapers.weAnimUrlOf(window.selectedItem)
                         readonly property bool nativeLiveReady: wallpapers.livePreviewOwner === "gallery_fs"
                             && wallpapers.livePreviewReady
                             && window.selectedItem !== null
                             && window.selectedItem.kind === "we"
                             && wallpapers.normalizePath(window.selectedItem.path || "") === wallpapers.livePreviewProjectPath
-                        active: window.visible && window.fullScreenPreview && animUrl !== ""
+                        readonly property bool allowAnim: window.visible
+                            && window.fullScreenPreview
+                            && !nativeLiveReady
+                        readonly property string animUrl: allowAnim ? wallpapers.weAnimUrlOf(window.selectedItem) : ""
+                        active: allowAnim && animUrl !== ""
                         sourceComponent: AnimatedImage {
                             anchors.fill: parent
                             source: fsAnimLoader.animUrl
+                            sourceSize: Qt.size(window.previewMaxDim, window.previewMaxDim)
                             fillMode: Image.PreserveAspectFit
-                            playing: window.visible && window.fullScreenPreview && !fsAnimLoader.nativeLiveReady
+                            playing: fsAnimLoader.allowAnim
                             smooth: true
                             asynchronous: true
                             cache: false
-                            opacity: (!fsAnimLoader.nativeLiveReady && status === AnimatedImage.Ready) ? 1 : 0
+                            opacity: status === AnimatedImage.Ready ? 1 : 0
                             Behavior on opacity { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
                         }
                     }
