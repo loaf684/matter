@@ -104,6 +104,9 @@ Item {
     property var removedFolders: []
     property bool includeWeDefaults: false
     property bool closePreviewOnApply: true
+    // Run the real wallpaper in Wallpaper Engine (MatterLivePreview window, with audio) on the
+    // focused Installed item. Off = only the silent cached _ext.jpg / _anim.webp previews.
+    property bool weLivePreview: true
     property string sortMode: "default"
     property var localMtimeMap: ({})
     property int localMtimeRev: 0
@@ -1050,6 +1053,8 @@ Item {
                 includeWeDefaults = parsed.includeWeDefaults
             if (typeof parsed.closePreviewOnApply === "boolean")
                 closePreviewOnApply = parsed.closePreviewOnApply
+            if (typeof parsed.weLivePreview === "boolean")
+                weLivePreview = parsed.weLivePreview
             if (typeof parsed.transition === "string")
                 activeTransition = parsed.transition
             if (typeof parsed.transitionDuration === "number")
@@ -1112,6 +1117,7 @@ Item {
             removed: removedFolders,
             includeWeDefaults: includeWeDefaults,
             closePreviewOnApply: closePreviewOnApply,
+            weLivePreview: weLivePreview,
             transition: activeTransition,
             transitionDuration: activeTransitionDuration,
             viewMode: viewMode,
@@ -1646,6 +1652,15 @@ Item {
             return
         closePreviewOnApply = enabled
         saveFolders()
+    }
+
+    function setWeLivePreview(enabled: bool) {
+        if (weLivePreview === enabled)
+            return
+        weLivePreview = enabled
+        saveFolders()
+        if (!enabled)
+            hideLiveWePreview("", true)
     }
 
     function openInExplorer(dirPath: string) {
@@ -3069,6 +3084,8 @@ Item {
     // ── Native LiveHost Client (on-focus WE rendering + 10ms live desktop capture) ──
 
     function ensureLiveHost(ignoreDiskState: bool) {
+        if (!weLivePreview)
+            return
         if (liveHostPort > 0 && liveHostToken !== "")
             return
         if (liveHostStarting || liveHostStartProc.running)
@@ -3213,7 +3230,7 @@ Item {
     }
 
     function showLiveWePreview(owner: string, item: var, geom: var) {
-        if (!item || item.kind !== "we") {
+        if (!weLivePreview || !item || item.kind !== "we") {
             hideLiveWePreview(owner, false)
             return
         }
@@ -18537,6 +18554,37 @@ Item {
                                                     AccentSwitch {
                                                         checked: wallpapers.includeWeDefaults
                                                         onToggled: nextVal => wallpapers.setIncludeWeDefaults(nextVal)
+                                                    }
+                                                }
+
+                                                RowLayout {
+                                                    Layout.fillWidth: true
+                                                    visible: wallpapers.weInstalled
+                                                    spacing: 8
+
+                                                    ColumnLayout {
+                                                        Layout.fillWidth: true
+                                                        spacing: 2
+
+                                                        Text {
+                                                            Layout.fillWidth: true
+                                                            text: qsTr("Live preview on focus")
+                                                            color: wallpapers.settings.textColor
+                                                            font: wallpapers.settings.popupSmallFont
+                                                        }
+
+                                                        Text {
+                                                            Layout.fillWidth: true
+                                                            wrapMode: Text.WordWrap
+                                                            text: qsTr("Runs the real wallpaper in Wallpaper Engine (60 fps, audio) on the focused item. Off: silent cached animated preview, no extra load.")
+                                                            color: wallpapers.settings.secondaryTextColor
+                                                            font: wallpapers.settings.popupMicroFont
+                                                        }
+                                                    }
+
+                                                    AccentSwitch {
+                                                        checked: wallpapers.weLivePreview
+                                                        onToggled: nextVal => wallpapers.setWeLivePreview(nextVal)
                                                     }
                                                 }
 
