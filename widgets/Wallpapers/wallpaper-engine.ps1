@@ -895,6 +895,29 @@ function Normalize-BoolVal($Val, [bool]$Fallback = $false) {
     return $Fallback
 }
 
+function Normalize-WeAlignmentVal($Val, [int]$Fallback = 0) {
+    if ($null -eq $Val) { return $Fallback }
+    if ($Val -is [int] -or $Val -is [long] -or $Val -is [double]) {
+        $n = [int][Math]::Round([double]$Val)
+        if ($n -ge 0 -and $n -le 4) { return $n }
+        return $Fallback
+    }
+    $s = ([string]$Val).Trim().ToLowerInvariant()
+    switch ($s) {
+        "cover"   { return 0 }
+        "0"       { return 0 }
+        "fill"    { return 1 }
+        "1"       { return 1 }
+        "stretch" { return 2 }
+        "2"       { return 2 }
+        "center"  { return 3 }
+        "3"       { return 3 }
+        "free"    { return 4 }
+        "4"       { return 4 }
+    }
+    return $Fallback
+}
+
 function Get-SavedWProperties([string]$ConfigPath, [string]$ProjectDir, [int]$MonitorIdx = 0) {
     $saved = @{}
     if (-not $ConfigPath -or -not (Test-Path -LiteralPath $ConfigPath) -or -not $ProjectDir) { return $saved }
@@ -1633,22 +1656,112 @@ if ($GetProperties) {
     }
 
     if ($rawType -in @("video", "scene") -and -not $seenKeys.Contains("alignment")) {
-        $alVal = if ($saved.ContainsKey("alignment")) { [string]$saved["alignment"] } else { "cover" }
+        $alVal = if ($saved.ContainsKey("alignment")) { Normalize-WeAlignmentVal $saved["alignment"] 0 } else { 0 }
         $builtinList.Add([PSCustomObject]@{
             key          = "alignment"
             type         = "combo"
             label        = "Alignment"
             order        = 4
             builtin      = $true
-            defaultValue = "cover"
+            defaultValue = 0
             value        = $alVal
             options      = @(
-                @{ label = "Cover";   value = "cover" },
-                @{ label = "Center";  value = "center" },
-                @{ label = "Stretch"; value = "stretch" },
-                @{ label = "Free";    value = "free" }
+                @{ label = "Cover";   value = 0 },
+                @{ label = "Fill";    value = 1 },
+                @{ label = "Center";  value = 3 },
+                @{ label = "Stretch"; value = 2 },
+                @{ label = "Free";    value = 4 }
             )
         })
+
+        if (-not $seenKeys.Contains("alignmentposition")) {
+            $posVal = 50
+            if ($saved.ContainsKey("alignmentposition")) { try { $posVal = [int][Math]::Round([double]$saved["alignmentposition"]) } catch { $posVal = 50 } }
+            $builtinList.Add([PSCustomObject]@{
+                key          = "alignmentposition"
+                type         = "slider"
+                label        = "Position"
+                order        = 5
+                builtin      = $true
+                condition    = "alignment.value < 2"
+                min          = 0
+                max          = 100
+                step         = 1
+                precision    = 0
+                defaultValue = 50
+                value        = $posVal
+            })
+        }
+
+        if (-not $seenKeys.Contains("alignmentx")) {
+            $axVal = 50
+            if ($saved.ContainsKey("alignmentx")) { try { $axVal = [int][Math]::Round([double]$saved["alignmentx"]) } catch { $axVal = 50 } }
+            $builtinList.Add([PSCustomObject]@{
+                key          = "alignmentx"
+                type         = "slider"
+                label        = "Horizontal"
+                order        = 6
+                builtin      = $true
+                condition    = "alignment.value == 3 || alignment.value == 4"
+                min          = 0
+                max          = 100
+                step         = 1
+                precision    = 0
+                defaultValue = 50
+                value        = $axVal
+            })
+        }
+
+        if (-not $seenKeys.Contains("alignmenty")) {
+            $ayVal = 50
+            if ($saved.ContainsKey("alignmenty")) { try { $ayVal = [int][Math]::Round([double]$saved["alignmenty"]) } catch { $ayVal = 50 } }
+            $builtinList.Add([PSCustomObject]@{
+                key          = "alignmenty"
+                type         = "slider"
+                label        = "Vertical"
+                order        = 7
+                builtin      = $true
+                condition    = "alignment.value == 3 || alignment.value == 4"
+                min          = 0
+                max          = 100
+                step         = 1
+                precision    = 0
+                defaultValue = 50
+                value        = $ayVal
+            })
+        }
+
+        if (-not $seenKeys.Contains("alignmentz")) {
+            $azVal = 100
+            if ($saved.ContainsKey("alignmentz")) { try { $azVal = [int][Math]::Round([double]$saved["alignmentz"]) } catch { $azVal = 100 } }
+            $builtinList.Add([PSCustomObject]@{
+                key          = "alignmentz"
+                type         = "slider"
+                label        = "Zoom"
+                order        = 8
+                builtin      = $true
+                condition    = "alignment.value == 4"
+                min          = 0
+                max          = 200
+                step         = 1
+                precision    = 0
+                defaultValue = 100
+                value        = $azVal
+            })
+        }
+
+        if (-not $seenKeys.Contains("alignmentfliph")) {
+            $flipVal = if ($saved.ContainsKey("alignmentfliph")) { Normalize-BoolVal $saved["alignmentfliph"] $false } else { $false }
+            $builtinList.Add([PSCustomObject]@{
+                key          = "alignmentfliph"
+                type         = "bool"
+                label        = "Flip horizontally"
+                order        = 9
+                builtin      = $true
+                defaultValue = $false
+                value        = $flipVal
+            })
+        }
     }
 
     $activeInfo = Get-ActiveWeFromConfig $we.ConfigPath
@@ -1682,6 +1795,9 @@ if ($ApplyProperties) {
     # Validate and re-serialize strict double-quoted JSON before passing to wallpaper64.exe
     try {
         $parsedProps = $cleanJson | ConvertFrom-Json
+        if ($parsedProps -and $parsedProps.PSObject.Properties["alignment"]) {
+            $parsedProps.alignment = Normalize-WeAlignmentVal $parsedProps.alignment 0
+        }
         $cleanJson = ConvertTo-AsciiJson $parsedProps 6
     } catch {
         Write-Output (ConvertTo-AsciiJson @{ ok = $false; error = "Invalid properties JSON" })

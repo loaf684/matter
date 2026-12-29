@@ -340,16 +340,10 @@ Item {
         return null
     }
 
-    onActiveItemChanged: {
-        if (activeVisible && activeItem && activeItem.kind === "we_workshop")
-            wallpapers.requestWorkshopEnhance(activeItem)
-    }
     onActiveVisibleChanged: {
         if (!activeVisible) {
             _scrollHold = false
             scrollResumeTimer.stop()
-        } else if (activeItem && activeItem.kind === "we_workshop") {
-            wallpapers.requestWorkshopEnhance(activeItem)
         }
     }
 
@@ -394,16 +388,9 @@ Item {
     function itemThumbUrl(it: var): string {
         if (!it)
             return ""
-        void wallpapers.wsEnhRev
         if (it.hdPreviewPath && it.hdPreviewPath !== "")
             return wallpapers.pathToFileUrl(it.hdPreviewPath)
-        if (it.kind === "we_workshop") {
-            const enhStill = wallpapers.wsEnhancedStillForId(it.wsId)
-            if (enhStill !== "")
-                return wallpapers.pathToFileUrl(enhStill)
-            return it.fullUrl || it.thumbUrl || ""
-        }
-        if (it.kind === "wallhaven")
+        if (it.kind === "we_workshop" || it.kind === "wallhaven")
             return it.fullUrl || it.thumbUrl || ""
         if (it.kind === "we" && (!it.path || it.path === ""))
             return it.thumbUrl || ""
@@ -413,18 +400,11 @@ Item {
     function itemFastThumbUrl(it: var): string {
         if (!it)
             return ""
-        void wallpapers.wsEnhRev
         if (it.fastThumbPath && it.fastThumbPath !== "")
             return wallpapers.pathToFileUrl(it.fastThumbPath)
         if (it.hdPreviewPath && it.hdPreviewPath !== "")
             return wallpapers.pathToFileUrl(it.hdPreviewPath)
-        if (it.kind === "we_workshop") {
-            const enhStill = wallpapers.wsEnhancedStillForId(it.wsId)
-            if (enhStill !== "")
-                return wallpapers.pathToFileUrl(enhStill)
-            return it.thumbUrl || it.fullUrl || ""
-        }
-        if (it.kind === "wallhaven")
+        if (it.kind === "we_workshop" || it.kind === "wallhaven")
             return it.thumbUrl || it.fullUrl || ""
         if (it.kind === "we" && (!it.path || it.path === ""))
             return it.thumbUrl || ""
@@ -688,7 +668,7 @@ Item {
                     maskSource: rcmMaskWrap.layer.enabled ? rcmMaskWrap : null
                     maskThresholdMin: 0.5
                     maskSpreadAtMin: 1.0
-                    opacity: (rcmAnimRoot.animActive && rcmAnimImg.status === AnimatedImage.Ready) ? 1.0 : 0.0
+                    opacity: (rcmAnimRoot.animActive && rcmAnimImg.status === AnimatedImage.Ready && rcmAnimImg.frameCount > 1) ? 1.0 : 0.0
                     visible: rcmAnimRoot.animActive && rcmAnimWrap.layer.enabled && rcmMaskWrap.layer.enabled && opacity > 0.004
                     Behavior on opacity { enabled: rcmAnimRoot.animActive; NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
                 }
@@ -1040,7 +1020,7 @@ Item {
                                 maskSource: skMaskWrap.layer.enabled ? skMaskWrap : null
                                 maskThresholdMin: 0.5
                                 maskSpreadAtMin: 1.0
-                                opacity: (skAnimRoot.animActive && skAnimImg.status === AnimatedImage.Ready) ? 1.0 : 0.0
+                                opacity: (skAnimRoot.animActive && skAnimImg.status === AnimatedImage.Ready && skAnimImg.frameCount > 1) ? 1.0 : 0.0
                                 visible: skAnimRoot.animActive && skAnimWrap.layer.enabled && skMaskWrap.layer.enabled && opacity > 0.004
                                 Behavior on opacity { enabled: skAnimRoot.animActive; NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
                             }
@@ -1538,7 +1518,7 @@ Item {
                             maskSource: wMaskWrap.layer.enabled ? wMaskWrap : null
                             maskThresholdMin: 0.5
                             maskSpreadAtMin: 1.0
-                            opacity: (wAnimRoot.animActive && wAnimImg.status === AnimatedImage.Ready) ? 1.0 : 0.0
+                            opacity: (wAnimRoot.animActive && wAnimImg.status === AnimatedImage.Ready && wAnimImg.frameCount > 1) ? 1.0 : 0.0
                             visible: wAnimRoot.animActive && wAnimWrap.layer.enabled && wMaskWrap.layer.enabled && opacity > 0.004
                             Behavior on opacity { enabled: wAnimRoot.animActive; NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
                         }
@@ -2016,7 +1996,7 @@ Item {
                             maskSource: hMaskWrap.layer.enabled ? hMaskWrap : null
                             maskThresholdMin: 0.5
                             maskSpreadAtMin: 1.0
-                            opacity: (hAnimRoot.animActive && hAnimImg.status === AnimatedImage.Ready) ? 1.0 : 0.0
+                            opacity: (hAnimRoot.animActive && hAnimImg.status === AnimatedImage.Ready && hAnimImg.frameCount > 1) ? 1.0 : 0.0
                             visible: hAnimRoot.animActive && hAnimWrap.layer.enabled && hMaskWrap.layer.enabled && opacity > 0.004
                             Behavior on opacity { enabled: hAnimRoot.animActive; NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
                         }
@@ -2631,7 +2611,7 @@ Item {
                             maskSource: mMaskWrap.layer.enabled ? mMaskWrap : null
                             maskThresholdMin: 0.5
                             maskSpreadAtMin: 1.0
-                            opacity: (mAnimRoot.animActive && mAnimImg.status === AnimatedImage.Ready) ? 1.0 : 0.0
+                            opacity: (mAnimRoot.animActive && mAnimImg.status === AnimatedImage.Ready && mAnimImg.frameCount > 1) ? 1.0 : 0.0
                             visible: mAnimRoot.animActive && mAnimWrap.layer.enabled && mMaskWrap.layer.enabled && opacity > 0.004
                             Behavior on opacity { enabled: mAnimRoot.animActive; NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
                         }

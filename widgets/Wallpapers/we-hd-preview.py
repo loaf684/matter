@@ -8,7 +8,6 @@ Installed Wallpaper Engine items combine:
                         while the focused tile seamlessly upgrades to full native 60-120fps `LiveHost`.
   - `<key>_anim.none` : marker for truly static wallpapers or presets with missing Workshop dependencies.
   - `--prune-we`      : prune orphaned/corrupt WE cache files within a bounded byte budget.
-  - `--enhance-ws`    : 3x Lanczos upscale & de-dither for remote Steam Workshop preview GIFs (`ws_hd_cache/`).
   - `--gallery-thumbs`: fast/HD JPEG caches for local static Gallery images (`gallery_thumbs/`).
 """
 
@@ -25,7 +24,6 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.request
 import numpy as np
 import cv2
 from PIL import Image
@@ -55,35 +53,6 @@ def gallery_thumb_dir() -> str:
     d = os.path.join(local, "YASB", "data", "Wallpapers", "gallery_thumbs")
     os.makedirs(d, exist_ok=True)
     return d
-
-
-def ws_hd_cache_dir() -> str:
-    local = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    d = os.path.join(local, "YASB", "data", "Wallpapers", "ws_hd_cache")
-    os.makedirs(d, exist_ok=True)
-    return d
-
-
-def _prune_lru_dir(d: str, max_files: int = 40, max_bytes: int = 25 * 1024 * 1024):
-    try:
-        entries = []
-        total_bytes = 0
-        for fn in os.listdir(d):
-            fp = os.path.join(d, fn)
-            if os.path.isfile(fp):
-                sz = os.path.getsize(fp)
-                total_bytes += sz
-                entries.append((os.path.getmtime(fp), sz, fp))
-        entries.sort(key=lambda x: x[0])
-        while len(entries) > max_files or (max_bytes > 0 and total_bytes > max_bytes and len(entries) > 2):
-            _, sz, fp = entries.pop(0)
-            total_bytes -= sz
-            try:
-                os.remove(fp)
-            except Exception:
-                pass
-    except Exception:
-        pass
 
 
 def prune_orphaned_by_keys(d: str, valid_keys: set, max_bytes: int = 360 * 1024 * 1024, validate_we: bool = False) -> int:
@@ -145,99 +114,6 @@ def prune_orphaned_by_keys(d: str, valid_keys: set, max_bytes: int = 360 * 1024 
     except Exception:
         pass
     return removed
-
-
-def enhance_workshop_gif(ws_id: str, url: str, target_dim: int = 768, max_frames: int = 22) -> dict:
-    """
-    Enhance a remote Steam Workshop 256x256 preview GIF in real time (~0.4s):
-      1. Edge-preserving bilateral filter at native res (clears 256-color GIF dithering noise)
-      2. Lanczos4 3x upscale to 768px
-      3. Subtle unsharp mask (restores crisp linework clarity without halos)
-    Cached in bounded LRU `ws_hd_cache/` (max 40 items). Only used for uninstalled Workshop browsing.
-    """
-    safe_id = "".join(ch for ch in str(ws_id or "") if ch.isalnum() or ch in ("_", "-"))
-    if not safe_id or not url:
-        return {"ok": False, "error": "invalid args"}
-
-    cdir = ws_hd_cache_dir()
-    anim_out = os.path.join(cdir, f"{safe_id}_enh.webp")
-    still_out = os.path.join(cdir, f"{safe_id}_enh.jpg")
-    if os.path.isfile(anim_out) and os.path.getsize(anim_out) > 8000 and os.path.isfile(still_out):
-        try:
-            os.utime(anim_out, None)
-            os.utime(still_out, None)
-        except Exception:
-            pass
-        return {"ok": True, "wsId": safe_id, "animPath": anim_out, "stillPath": still_out, "cached": True}
-
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            raw = resp.read()
-    except Exception as ex:
-        return {"ok": False, "wsId": safe_id, "error": str(ex)}
-
-    try:
-        im = Image.open(io.BytesIO(raw))
-        n_total = max(1, int(getattr(im, "n_frames", 1)))
-        stride = max(1, int(round(n_total / float(max_frames)))) if n_total > max_frames else 1
-        out_frames = []
-        durs = []
-        first_bgr = None
-
-        for fi in range(0, n_total, stride):
-            if len(out_frames) >= max_frames:
-                break
-            im.seek(fi)
-            dur = int(im.info.get("duration") or 60) * stride
-            durs.append(max(35, min(140, dur)))
-            rgb = np.array(im.convert("RGB"))
-            bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-            h, w = bgr.shape[:2]
-            if max(w, h) < target_dim:
-                den = cv2.bilateralFilter(bgr, d=5, sigmaColor=24, sigmaSpace=24)
-                sc = float(target_dim) / float(max(w, h))
-                up = cv2.resize(
-                    den,
-                    (max(1, int(round(w * sc))), max(1, int(round(h * sc)))),
-                    interpolation=cv2.INTER_LANCZOS4,
-                )
-                blur = cv2.GaussianBlur(up, (0, 0), 1.35)
-                sharp = cv2.addWeighted(up, 1.55, blur, -0.55, 0)
-            else:
-                sharp = bgr
-            if first_bgr is None:
-                first_bgr = sharp
-            out_frames.append(Image.fromarray(cv2.cvtColor(sharp, cv2.COLOR_BGR2RGB)))
-
-        if first_bgr is not None:
-            save_jpeg_atomic(still_out, first_bgr, is_bgr=True, max_dim=target_dim, quality=92)
-
-        if len(out_frames) >= 2:
-            tmp = _unique_tmp(anim_out)
-            try:
-                out_frames[0].save(
-                    tmp,
-                    format="WEBP",
-                    save_all=True,
-                    append_images=out_frames[1:],
-                    duration=durs,
-                    loop=0,
-                    quality=80,
-                    method=2,
-                )
-                os.replace(tmp, anim_out)
-            finally:
-                _cleanup_tmp(tmp)
-            _prune_lru_dir(cdir, max_files=40, max_bytes=20 * 1024 * 1024)
-            return {"ok": True, "wsId": safe_id, "animPath": anim_out, "stillPath": still_out, "cached": False}
-        elif os.path.isfile(still_out):
-            _prune_lru_dir(cdir, max_files=40, max_bytes=20 * 1024 * 1024)
-            return {"ok": True, "wsId": safe_id, "animPath": "", "stillPath": still_out, "cached": False}
-    except Exception as ex:
-        return {"ok": False, "wsId": safe_id, "error": str(ex)}
-
-    return {"ok": False, "wsId": safe_id, "error": "empty gif"}
 
 
 def norm_file_path(p: str) -> str:
@@ -1844,8 +1720,6 @@ def main():
     parser.add_argument("--extract", default="", help="Single WE project directory to extract static unfocused still for")
     parser.add_argument("--we-exe", default="", help="Wallpaper Engine executable path for native offscreen web/scene still snap")
     parser.add_argument("--bridge", default="", help="Path to we-steam-bridge.exe")
-    parser.add_argument("--enhance-ws", default="", help="Workshop ID to 3x-upscale & de-dither Steam preview GIF for")
-    parser.add_argument("--enhance-url", default="", help="Steam preview GIF URL paired with --enhance-ws")
     parser.add_argument("--gallery-thumbs", default="", help="Path to newline-separated list file of local Gallery images to cache fast/HD JPEG thumbnails for")
     parser.add_argument("--prune-gallery", action="store_true", help="Remove orphaned gallery_thumbs not present in the --gallery-thumbs list")
     parser.add_argument("--prune-we", default="", help="Pipe-separated list of ALL currently installed WE project dirs to prune orphaned we_hd_previews")
@@ -1854,9 +1728,7 @@ def main():
     args = parser.parse_args()
 
     try:
-        if args.enhance_ws and args.enhance_url:
-            res = enhance_workshop_gif(args.enhance_ws, args.enhance_url)
-        elif args.gallery_thumbs:
+        if args.gallery_thumbs:
             paths = []
             if os.path.isfile(args.gallery_thumbs):
                 with open(args.gallery_thumbs, "r", encoding="utf-8", errors="replace") as f:
@@ -1932,7 +1804,7 @@ def main():
             pruned = prune_orphaned_by_keys(cache_dir(), valid_keys, max_bytes=360 * 1024 * 1024, validate_we=True)
             res = {"ok": True, "count": len(results), "pruned": pruned, "hasMore": has_more, "remaining": remaining, "results": results}
         else:
-            res = {"ok": False, "error": "Specify --batch, --extract, --prune-we, --enhance-ws, or --gallery-thumbs"}
+            res = {"ok": False, "error": "Specify --batch, --extract, --prune-we, or --gallery-thumbs"}
     except Exception as ex:
         res = {"ok": False, "error": str(ex)}
 

@@ -250,7 +250,6 @@ Item {
     property var pendingWeApply: null
     property int stateRev: 0
     property int galleryThumbCacheRev: 0
-    property int wsEnhRev: 0
     property int weAnimCacheRev: 0
     property var wePathProbeCache: ({})
     property bool galleryCachePrunedOnce: false
@@ -3956,46 +3955,11 @@ Item {
         return weAnimPreviewForDir(dir)
     }
 
-    function wsSafeCacheId(wsId: string): string {
-        return String(wsId || "").replace(/[^a-zA-Z0-9_-]/g, "")
-    }
-
-    function wsEnhancedAnimForId(wsId: string): string {
-        const sid = wsSafeCacheId(wsId)
-        if (sid === "")
-            return ""
-        const p = dataStore.file("ws_hd_cache\\" + sid + "_enh.webp")
-        return FileStore.exists(p) ? p : ""
-    }
-
-    function wsEnhancedStillForId(wsId: string): string {
-        const sid = wsSafeCacheId(wsId)
-        if (sid === "")
-            return ""
-        const p = dataStore.file("ws_hd_cache\\" + sid + "_enh.jpg")
-        return FileStore.exists(p) ? p : ""
-    }
-
-    function requestWorkshopEnhance(item: var) {
-        if (!item || item.kind !== "we_workshop")
-            return
-        const wid = wsSafeCacheId(item.wsId || "")
-        const url = String(item.fullUrl || "").trim()
-        if (wid === "" || url === "")
-            return
-        if (wsEnhancedAnimForId(wid) !== "" || wsEnhancedStillForId(wid) !== "")
-            return
-        wsEnhanceTimer.pendingWsId = wid
-        wsEnhanceTimer.pendingUrl = url
-        wsEnhanceTimer.restart()
-    }
-
     function weAnimUrlOf(item: var): string {
         if (!item)
             return ""
-        void wsEnhRev
-        void weAnimCacheRev
         if (item.kind === "we") {
+            void weAnimCacheRev
             const animP = weAnimPathOf(item)
             if (animP !== "") {
                 const rev = Number(item.previewRev || 0)
@@ -4003,11 +3967,8 @@ Item {
             }
             return ""
         }
-        if (item.kind === "we_workshop") {
-            const enhAnim = wsEnhancedAnimForId(item.wsId || "")
-            if (enhAnim !== "")
-                return pathToFileUrl(enhAnim)
-        }
+        if (item.kind === "we_workshop")
+            return String(item.fullUrl || item.thumbUrl || "")
         return ""
     }
 
@@ -5315,14 +5276,38 @@ Item {
         wePropsLoadProc.run()
     }
 
+    function normalizeWeAlignmentVal(val: var): int {
+        if (typeof val === "number" && !isNaN(val))
+            return Math.max(0, Math.min(4, Math.round(val)))
+        const s = String(val === undefined || val === null ? "" : val).trim().toLowerCase()
+        if (s === "cover" || s === "0") return 0
+        if (s === "fill" || s === "1") return 1
+        if (s === "stretch" || s === "2") return 2
+        if (s === "center" || s === "3") return 3
+        if (s === "free" || s === "4") return 4
+        const n = parseInt(s, 10)
+        return !isNaN(n) ? Math.max(0, Math.min(4, n)) : 0
+    }
+
     function loadWePropsOverrides() {
         try {
             const raw = FileStore.read(wePropsOverridesPath)
             if (!raw)
                 return
             const parsed = JSON.parse(raw)
-            if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                let migrated = false
+                for (const pk in parsed) {
+                    const entry = parsed[pk]
+                    if (entry && typeof entry === "object" && entry.hasOwnProperty("alignment") && typeof entry.alignment !== "number") {
+                        entry.alignment = normalizeWeAlignmentVal(entry.alignment)
+                        migrated = true
+                    }
+                }
                 wePropsOverrides = parsed
+                if (migrated)
+                    saveWePropsOverrides()
+            }
         } catch (e) {}
     }
 
@@ -5335,8 +5320,9 @@ Item {
     function weUpdateProperty(key: string, val: var, immediate: bool) {
         if (!key)
             return
+        const cleanVal = (key === "alignment") ? normalizeWeAlignmentVal(val) : val
         const nextVals = Object.assign({}, wePropsValues)
-        nextVals[key] = val
+        nextVals[key] = cleanVal
         wePropsValues = nextVals
         wePropsRev++
 
@@ -5345,14 +5331,14 @@ Item {
         if (projKey !== "") {
             const nextOv = Object.assign({}, wePropsOverrides)
             const entry = Object.assign({}, nextOv[projKey] || {})
-            entry[key] = val
+            entry[key] = cleanVal
             nextOv[projKey] = entry
             wePropsOverrides = nextOv
             saveWePropsOverrides()
         }
 
         const nextPatch = Object.assign({}, wePendingPropsPatch)
-        nextPatch[key] = val
+        nextPatch[key] = cleanVal
         wePendingPropsPatch = nextPatch
 
         if (immediate) {
@@ -6685,62 +6671,6 @@ Item {
             const d = galleryThumbProc.data
             if (d && d.ok && d.count > 0)
                 wallpapers.galleryThumbCacheRev++
-        }
-    }
-
-    Timer {
-        id: wsEnhanceTimer
-
-        property string pendingWsId: ""
-        property string pendingUrl: ""
-
-        interval: 180
-        repeat: false
-        onTriggered: {
-            if (pendingWsId === "" || pendingUrl === "")
-                return
-            if (wsEnhanceProc.running) {
-                wsEnhanceProc.queuedWsId = pendingWsId
-                wsEnhanceProc.queuedUrl = pendingUrl
-                return
-            }
-            const script = wallpapers.widgetFile("we-hd-preview.py")
-            if (script === "")
-                return
-            wsEnhanceProc.command = ["python", script, "--enhance-ws", pendingWsId, "--enhance-url", pendingUrl]
-            wsEnhanceProc.run()
-        }
-    }
-
-    Process {
-        id: wsEnhanceProc
-
-        property string queuedWsId: ""
-        property string queuedUrl: ""
-
-        format: "json"
-        timeout: 20000
-        onFinished: {
-            const d = wsEnhanceProc.data
-            if (d && d.ok)
-                wallpapers.wsEnhRev++
-            if (queuedWsId !== "" && queuedUrl !== "") {
-                const nw = queuedWsId
-                const nu = queuedUrl
-                queuedWsId = ""
-                queuedUrl = ""
-                if (wallpapers.wsEnhancedAnimForId(nw) === "" && wallpapers.wsEnhancedStillForId(nw) === "") {
-                    const script = wallpapers.widgetFile("we-hd-preview.py")
-                    if (script !== "") {
-                        wsEnhanceProc.command = ["python", script, "--enhance-ws", nw, "--enhance-url", nu]
-                        wsEnhanceProc.run()
-                    }
-                }
-            }
-        }
-        onFailed: {
-            queuedWsId = ""
-            queuedUrl = ""
         }
     }
 
@@ -9086,8 +9016,6 @@ Item {
         onSelectedItemChanged: {
             weColorPickerKey = ""
             galleryLiveSyncTimer.restart()
-            if (visible && selectedItem && selectedItem.kind === "we_workshop")
-                wallpapers.requestWorkshopEnhance(selectedItem)
             if (selectedItem && selectedItem.kind === "wallhaven") {
                 if (!wallpapers.whDetailCache[selectedItem.whId])
                     whDetailTimer.restart()
@@ -11490,30 +11418,22 @@ Item {
                                                     && window.selectedItem !== null
                                                     && (window.selectedItem.kind === "wallhaven" || window.selectedItem.kind === "we_workshop")
                                                     && heroWhFull.status !== Image.Ready
-                                                source: {
-                                                    if (!(heroMediaWrap.heroActive && window.selectedItem !== null && (window.selectedItem.kind === "wallhaven" || window.selectedItem.kind === "we_workshop")))
-                                                        return ""
-                                                    if (window.selectedItem.kind === "we_workshop") {
-                                                        void wallpapers.wsEnhRev
-                                                        const enh = wallpapers.wsEnhancedStillForId(window.selectedItem.wsId || "")
-                                                        if (enh !== "")
-                                                            return wallpapers.pathToFileUrl(enh)
-                                                        return window.selectedItem.thumbUrl || window.selectedItem.fullUrl || ""
-                                                    }
-                                                    return window.selectedItem.thumbUrl || ""
-                                                }
+                                                source: (heroMediaWrap.heroActive && window.selectedItem !== null && (window.selectedItem.kind === "wallhaven" || window.selectedItem.kind === "we_workshop"))
+                                                    ? (window.selectedItem.thumbUrl || window.selectedItem.fullUrl || "") : ""
                                                 fillMode: Image.PreserveAspectFit
                                                 smooth: true
                                                 asynchronous: true
                                                 cache: true
                                             }
 
-                                            // Remote full-resolution crisp progressive upgrade for static Wallhaven (we_workshop animates via Loader below!)
+                                            // Remote full-resolution crisp progressive upgrade (Wallhaven & Steam Workshop default preview)
                                             Image {
                                                 id: heroWhFull
 
                                                 anchors.fill: parent
-                                                visible: heroMediaWrap.heroActive && window.selectedItem !== null && window.selectedItem.kind === "wallhaven"
+                                                visible: heroMediaWrap.heroActive
+                                                    && window.selectedItem !== null
+                                                    && (window.selectedItem.kind === "wallhaven" || window.selectedItem.kind === "we_workshop")
                                                 source: visible ? (window.selectedItem.fullUrl || "") : ""
                                                 sourceSize: Qt.size(window.previewMaxDim, window.previewMaxDim)
                                                 fillMode: Image.PreserveAspectFit
@@ -11548,7 +11468,7 @@ Item {
                                                 asynchronous: true
                                             }
 
-                                            // Isolated HD animated WebP loader for installed WE (unloads once LiveHost takes over) & Steam Workshop previews
+                                            // Animated preview loader for installed WE (_anim.webp, unloads once LiveHost takes over) and default Steam Workshop GIFs
                                             Loader {
                                                 id: heroAnimLoader
                                                 anchors.fill: parent
@@ -11558,24 +11478,21 @@ Item {
                                                     && window.selectedItem.kind === "we"
                                                     && wallpapers.normalizePath(window.selectedItem.path || "") === wallpapers.livePreviewProjectPath
                                                 readonly property bool allowAnim: heroMediaWrap.heroActive
+                                                    && window.selectedItem !== null
+                                                    && (window.selectedItem.kind === "we" || window.selectedItem.kind === "we_workshop")
                                                     && window.reveal >= 0.92
                                                     && !nativeLiveReady
                                                 readonly property string animUrl: allowAnim ? wallpapers.weAnimUrlOf(window.selectedItem) : ""
                                                 active: allowAnim && animUrl !== ""
                                                 sourceComponent: AnimatedImage {
-                                                    readonly property real heroDpr: Math.max(1.0, Screen.devicePixelRatio || 1.0)
                                                     anchors.fill: parent
                                                     source: heroAnimLoader.animUrl
-                                                    sourceSize: Qt.size(
-                                                        Math.min(1280, Math.max(480, Math.round(heroMediaWrap.width * heroDpr))),
-                                                        Math.min(720, Math.max(270, Math.round(heroMediaWrap.height * heroDpr)))
-                                                    )
                                                     fillMode: Image.PreserveAspectFit
-                                                    playing: heroAnimLoader.allowAnim
+                                                    playing: heroAnimLoader.allowAnim && frameCount > 1
                                                     smooth: true
                                                     asynchronous: true
-                                                    cache: false
-                                                    opacity: status === AnimatedImage.Ready ? 1 : 0
+                                                    cache: window.selectedItem !== null && window.selectedItem.kind === "we_workshop"
+                                                    opacity: (status === AnimatedImage.Ready && frameCount > 1) ? 1 : 0
                                                     Behavior on opacity { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
                                                 }
                                             }
@@ -12955,7 +12872,11 @@ Item {
                                                                                     anchors.fill: parent
                                                                                     hoverEnabled: true
                                                                                     cursorShape: Qt.PointingHandCursor
-                                                                                    onClicked: wallpapers.weUpdateProperty(propItem.pKey, String(cmbOpt.modelData.value), true)
+                                                                                    onClicked: wallpapers.weUpdateProperty(
+                                                                                        propItem.pKey,
+                                                                                        typeof cmbOpt.modelData.value === "number" ? cmbOpt.modelData.value : String(cmbOpt.modelData.value),
+                                                                                        true
+                                                                                    )
                                                                                 }
                                                                             }
                                                                         }
@@ -16563,7 +16484,7 @@ Item {
                                                     cornerRadius: wallpapers.settings.cornerRadius
                                                 }
 
-                                                // Live animated WebP ONLY on the selected card (pauses while scrolling or rapidly changing selection)
+                                                // Animated preview ONLY on the selected WE / Workshop card (pauses while scrolling or rapidly changing selection)
                                                 Loader {
                                                     id: cardAnimGifLoader
                                                     anchors.fill: parent
@@ -16571,6 +16492,7 @@ Item {
                                                         && !window.closing
                                                         && !window.fullScreenPreview
                                                         && window.reveal >= 0.92
+                                                        && (cardCell.isWe || cardCell.isWeWs)
                                                         && cardCell.selected
                                                         && !thumbGrid.selAnimPaused
                                                     readonly property string animUrl: allowPreview ? wallpapers.weAnimUrlOf(cardCell.itemData) : ""
@@ -16614,7 +16536,6 @@ Item {
                                                                 id: gifCardImg
                                                                 anchors.fill: parent
                                                                 source: gifCardRoot.latchedUrl
-                                                                sourceSize: Qt.size(gifCardRoot.texW, gifCardRoot.texW)
                                                                 fillMode: Image.PreserveAspectCrop
                                                                 playing: gifCardRoot.animActive
                                                                 smooth: true
@@ -16650,7 +16571,7 @@ Item {
                                                             maskSource: gifCardMask.layer.enabled ? gifCardMask : null
                                                             maskThresholdMin: 0.5
                                                             maskSpreadAtMin: 1.0
-                                                            opacity: (gifCardRoot.animActive && gifCardImg.status === AnimatedImage.Ready) ? 1 : 0
+                                                            opacity: (gifCardRoot.animActive && gifCardImg.status === AnimatedImage.Ready && gifCardImg.frameCount > 1) ? 1 : 0
                                                             visible: gifCardRoot.animActive && gifCardWrap.layer.enabled && gifCardMask.layer.enabled && opacity > 0.004
                                                             Behavior on opacity { enabled: gifCardRoot.animActive; NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
                                                         }
@@ -19590,15 +19511,8 @@ Item {
                         source: {
                             if (!visible)
                                 return ""
-                            if (window.selectedItem.kind === "wallhaven")
+                            if (window.selectedItem.kind === "wallhaven" || window.selectedItem.kind === "we_workshop")
                                 return window.selectedItem.fullUrl || window.selectedItem.thumbUrl || ""
-                            if (window.selectedItem.kind === "we_workshop") {
-                                void wallpapers.wsEnhRev
-                                const enh = wallpapers.wsEnhancedStillForId(window.selectedItem.wsId || "")
-                                if (enh !== "")
-                                    return wallpapers.pathToFileUrl(enh)
-                                return window.selectedItem.thumbUrl || window.selectedItem.fullUrl || ""
-                            }
                             const base = wallpapers.pathToFileUrl(window.selectedItem.hdPreviewPath || window.selectedItem.previewPath || window.selectedItem.path)
                             const r = Number(window.selectedItem.previewRev || 0)
                             return (base !== "" && r > 0) ? (base + "?v=" + r) : base
@@ -19620,19 +19534,20 @@ Item {
                             && wallpapers.normalizePath(window.selectedItem.path || "") === wallpapers.livePreviewProjectPath
                         readonly property bool allowAnim: window.visible
                             && window.fullScreenPreview
+                            && window.selectedItem !== null
+                            && (window.selectedItem.kind === "we" || window.selectedItem.kind === "we_workshop")
                             && !nativeLiveReady
                         readonly property string animUrl: allowAnim ? wallpapers.weAnimUrlOf(window.selectedItem) : ""
                         active: allowAnim && animUrl !== ""
                         sourceComponent: AnimatedImage {
                             anchors.fill: parent
                             source: fsAnimLoader.animUrl
-                            sourceSize: Qt.size(window.previewMaxDim, window.previewMaxDim)
                             fillMode: Image.PreserveAspectFit
-                            playing: fsAnimLoader.allowAnim
+                            playing: fsAnimLoader.allowAnim && frameCount > 1
                             smooth: true
                             asynchronous: true
-                            cache: false
-                            opacity: status === AnimatedImage.Ready ? 1 : 0
+                            cache: window.selectedItem !== null && window.selectedItem.kind === "we_workshop"
+                            opacity: (status === AnimatedImage.Ready && frameCount > 1) ? 1 : 0
                             Behavior on opacity { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
                         }
                     }
