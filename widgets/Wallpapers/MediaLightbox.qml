@@ -1284,6 +1284,7 @@ Rectangle {
                                     box.videoSeeking = false
                                     box.sendVideoCmd("seek", target)
                                 }
+                                onCanceled: box.videoSeeking = false
                             }
                         }
 

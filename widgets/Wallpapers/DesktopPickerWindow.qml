@@ -364,7 +364,7 @@ Window {
                 return
             if (dWin.wallpapers.weInstalled && dWin.wallpapers.weRunning)
                 dWin.wallpapers.ensureLiveHost(false)
-            if (dWin.wallpapers.isFancyTransition(dWin.wallpapers.activeTransition))
+            if (dWin.wallpapers.transitionPoolNeedsPrep(dWin.wallpapers.activeTransition, ""))
                 dWin.wallpapers.ensureSubjectWorker(false)
             if (dWin.safeIndex >= 0)
                 dWin.wallpapers.prewarmItemAndNeighbors(dWin.desktopItems, dWin.safeIndex, dWin.wallpapers.viewMode === "radial")
@@ -462,8 +462,10 @@ Window {
                 item = it
                 const estW = 196
                 const estH = (it.openDir ? 4 : 3) * 32 + 12
-                menuX = Math.max(12, Math.min(dWin.width - estW - 12, sx))
-                menuY = Math.max(12, Math.min(dWin.height - estH - 12, sy))
+                const lx = sx - dWin.x
+                const ly = sy - dWin.y
+                menuX = Math.max(12, Math.min(dWin.width - estW - 12, lx))
+                menuY = Math.max(12, Math.min(dWin.height - estH - 12, ly))
                 open = true
             }
 

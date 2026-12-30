@@ -6,23 +6,27 @@ import QtQuick.Effects
 import QtQuick.Layouts
 import QtQuick.Shapes
 
-// ALL 7 Desktop Preview Styles floating directly on the unblurred transparent desktop,
+// ALL 11 Desktop Preview Styles floating directly on the unblurred transparent desktop,
 // driven by cyclic persistent delegate pools + SpringAnimation cameras for silky 60fps
 // continuous motion (zero slot-teleporting, zero texture-flush flicker, exact geometry hit-tests):
-//   - "slices":    skwd-wall skewed parallelogram accordion strip
-//   - "carousel":  straight rounded pill-sliver accordion dock
-//   - "radial":    100% GAPLESS full-360° infinite rotating pie-slice wheel & right hub
-//   - "hex":       floating honeycomb hexagon grid with smooth row camera & optional arc
-//   - "wall":      borderless floating 16:9 wallpaper grid with smooth vertical scroll
-//   - "mosaic":    true Sutherland-Hodgman Voronoi polygon mosaic with C1-smooth spotlight
-//   - "coverflow": smooth 3D perspective carousel with continuous tanh angle curve
+//   - "slices":     skwd-wall skewed parallelogram accordion strip
+//   - "carousel":   straight rounded pill-sliver accordion dock
+//   - "radial":     100% GAPLESS full-360° infinite rotating pie-slice wheel & right hub
+//   - "hex":        floating honeycomb hexagon grid with smooth row camera & optional arc
+//   - "wall":       borderless floating 16:9 wallpaper grid with smooth vertical scroll
+//   - "mosaic":     true Sutherland-Hodgman Voronoi polygon mosaic with C1-smooth spotlight
+//   - "coverflow":  smooth 3D perspective carousel with continuous tanh angle curve
+//   - "depth":      skwd-wall logarithmic receding depth row with card parallax
+//   - "hand":       skwd-wall fanned 3D playing-card arch with pointer tilt
+//   - "sandy":      skwd-wall hero showcase above skewed thumbnail filmstrip
+//   - "collection": skwd-wall tilted 3D vertical card stack
 Item {
     id: views
 
     required property var wallpapers
     required property var items
     property int selectedIndex: 0
-    property string viewMode: "slices" // "slices" | "carousel" | "radial" | "hex" | "wall" | "mosaic" | "coverflow"
+    property string viewMode: "slices" // "slices" | "carousel" | "radial" | "hex" | "wall" | "mosaic" | "coverflow" | "depth" | "hand" | "sandy" | "collection"
     property string currentWallpaperNorm: ""
     property bool activeVisible: true
     property bool stageMounted: true
@@ -63,6 +67,14 @@ Item {
             return Math.abs(safeIndex - mosaicStage.scrollPos) > 0.012
         if (viewMode === "coverflow")
             return Math.abs(safeIndex - coverStage.scrollPos) > 0.012
+        if (viewMode === "depth")
+            return Math.abs(safeIndex - depthStage.scrollPos) > 0.012
+        if (viewMode === "hand")
+            return Math.abs(safeIndex - handStage.scrollPos) > 0.012
+        if (viewMode === "sandy")
+            return Math.abs(safeIndex - sandyStage.scrollPos) > 0.012
+        if (viewMode === "collection")
+            return Math.abs(safeIndex - collectionStage.scrollPos) > 0.012
         return false
     }
 
@@ -177,6 +189,14 @@ Item {
             return Math.min(height - 64, Math.round(wallStage.originY + wallStage.gridH + 8))
         if (viewMode === "mosaic")
             return Math.min(height - 64, Math.round(mosaicStage.boxY + mosaicStage.boxH + 8))
+        if (viewMode === "depth")
+            return Math.min(height - 64, Math.round((height + depthStage.cardH) * 0.5))
+        if (viewMode === "hand")
+            return Math.min(height - 64, Math.round(handStage.baseY + handStage.cardH * 0.5 + handStage.archPx * 0.72))
+        if (viewMode === "sandy")
+            return Math.min(height - 64, Math.round(sandyStage.stripBottomY + 2))
+        if (viewMode === "collection")
+            return Math.min(height - 64, Math.round(collectionStage.stackBottomY + 8))
         return height - 76
     }
 
@@ -276,6 +296,24 @@ Item {
         return coverMatrixRect(iw, ih, 0, 0, tw, th)
     }
 
+    function coverMatrixParallax(iw: real, ih: real, tw: real, th: real, parallaxNorm: real): matrix4x4 {
+        if (iw <= 0 || ih <= 0 || tw <= 0 || th <= 0)
+            return Qt.matrix4x4()
+        const sc = Math.max((tw * dpr) / iw, (th * dpr) / ih)
+        const drawnW = (iw / dpr) * sc
+        const drawnH = (ih / dpr) * sc
+        const extraX = Math.max(0.0, (drawnW - tw) * 0.5)
+        const shiftX = Math.max(-extraX, Math.min(extraX, parallaxNorm * extraX * 0.85))
+        const ox = (tw - drawnW) * 0.5 + shiftX
+        const oy = (th - drawnH) * 0.5
+        return Qt.matrix4x4(
+            sc, 0, 0, ox,
+            0, sc, 0, oy,
+            0, 0, 1, 0,
+            0, 0, 0, 1
+        )
+    }
+
     function coverMatrixRect(iw: real, ih: real, rx: real, ry: real, rw: real, rh: real): matrix4x4 {
         if (iw <= 0 || ih <= 0 || rw <= 0 || rh <= 0)
             return Qt.matrix4x4()
@@ -341,6 +379,7 @@ Item {
         property color borderColor: Qt.alpha("#FFFFFF", 0.22)
         property real borderWidth: 1
         property real dimOpacity: 0
+        property real parallaxX: 0
         property int decodeW: 720
         property int decodeH: 405
 
@@ -376,7 +415,7 @@ Item {
             ShapePath {
                 strokeColor: "transparent"
                 fillItem: fastImg
-                fillTransform: views.coverMatrix(fastImg.implicitWidth, fastImg.implicitHeight, rcm.width, rcm.height)
+                fillTransform: views.coverMatrixParallax(fastImg.implicitWidth, fastImg.implicitHeight, rcm.width, rcm.height, rcm.parallaxX)
                 PathRectangle { width: rcm.width; height: rcm.height; radius: rcm.radius }
             }
         }
@@ -402,7 +441,7 @@ Item {
             ShapePath {
                 strokeColor: "transparent"
                 fillItem: hiImg
-                fillTransform: views.coverMatrix(hiImg.implicitWidth, hiImg.implicitHeight, rcm.width, rcm.height)
+                fillTransform: views.coverMatrixParallax(hiImg.implicitWidth, hiImg.implicitHeight, rcm.width, rcm.height, rcm.parallaxX)
                 PathRectangle { width: rcm.width; height: rcm.height; radius: rcm.radius }
             }
         }
@@ -672,9 +711,9 @@ Item {
                     itemData: slot.itemData
                     focused: slot.isCenter
                     allowHiRes: slot.allowHiRes
-                    allowAnim: slot.valid && Math.abs(slot.relPos) <= 4.5
+                    allowAnim: slot.valid && slot.isCenter
                     activeStage: slicesStage.visible
-                    animTier: views.animTierForDist(slot.relPos)
+                    animTier: 1
                     radius: views.sliceRoundCorners ? (12 + 4 * slot.focusAmt) : 0
                     decodeW: 960
                     decodeH: 540
@@ -691,7 +730,7 @@ Item {
                     visible: slot.valid && slot.sk > 0.5
 
                     readonly property string aSrc: slot.itemData ? views.itemAnimUrl(slot.itemData) : ""
-                    readonly property bool isGif: slot.valid && Math.abs(slot.relPos) <= 4.5 && aSrc !== ""
+                    readonly property bool isGif: slot.valid && slot.isCenter && aSrc !== ""
                     readonly property string fSrc: slot.itemData ? views.itemFastThumbUrl(slot.itemData) : ""
                     readonly property string hSrc: slot.itemData ? views.itemThumbUrl(slot.itemData) : ""
 
@@ -762,7 +801,7 @@ Item {
 
                     Loader {
                         id: skAnimLoader
-                        readonly property int tier: views.animTierForDist(slot.relPos)
+                        readonly property int tier: 1
                         readonly property bool stageOn: views.activeVisible && slicesStage.visible && skewBox.visible && skewBox.isGif && skewBox.aSrc !== ""
                         readonly property bool waveHit: !views.animPaused && views.animWave >= tier
                         property bool animMounted: false
@@ -1653,7 +1692,7 @@ Item {
                 readonly property string aSrc: itemData ? views.itemAnimUrl(itemData) : ""
                 readonly property real relRow: rowIdx - hexStage.scrollRow
                 readonly property real edgeFade: views.clamp01(1.0 - Math.max(0.0, -relRow, relRow - (hexStage.rows - 1)) * 1.15)
-                readonly property bool isGif: valid && edgeFade > 0.15 && aSrc !== ""
+                readonly property bool isGif: valid && isSel && aSrc !== ""
                 readonly property string fSrc: itemData ? views.itemFastThumbUrl(itemData) : ""
                 readonly property string hSrc: itemData ? views.itemThumbUrl(itemData) : ""
 
@@ -1740,7 +1779,7 @@ Item {
 
                 Loader {
                     id: hAnimLoader
-                    readonly property int tier: hexTile.isSel ? 1 : views.animTierForDist(Math.abs(hexTile.itemIdx - views.safeIndex) * 0.5)
+                    readonly property int tier: 1
                     readonly property bool stageOn: views.activeVisible && hexStage.visible && hexTile.isGif && hexTile.aSrc !== ""
                     readonly property bool waveHit: !views.animPaused && views.animWave >= tier
                     property bool animMounted: false
@@ -1999,9 +2038,9 @@ Item {
                     itemData: wTile.itemData
                     focused: wTile.isSel
                     allowHiRes: !views.animPaused
-                    allowAnim: wTile.valid && wTile.edgeFade > 0.15
+                    allowAnim: wTile.valid && wTile.isSel
                     activeStage: wallStage.visible
-                    animTier: wTile.isSel ? 1 : views.animTierForDist(Math.abs(wTile.itemIdx - views.safeIndex) * 0.5)
+                    animTier: 1
                     radius: 12
                     decodeW: 960
                     decodeH: 540
@@ -2292,7 +2331,7 @@ Item {
                 readonly property bool isSel: valid && itemIdx === views.safeIndex
                 readonly property bool isHovered: valid && itemIdx === mosaicStage.hoveredIdx
                 readonly property string aSrc: itemData ? views.itemAnimUrl(itemData) : ""
-                readonly property bool isGif: valid && cell !== null && closedPts.length >= 4 && aSrc !== ""
+                readonly property bool isGif: valid && isSel && cell !== null && closedPts.length >= 4 && aSrc !== ""
                 readonly property string fSrc: itemData ? views.itemFastThumbUrl(itemData) : ""
                 readonly property string hSrc: itemData ? views.itemThumbUrl(itemData) : ""
 
@@ -2364,7 +2403,7 @@ Item {
 
                 Loader {
                     id: mAnimLoader
-                    readonly property int tier: mCell.isSel ? 1 : views.animTierForDist(Math.abs(mCell.itemIdx - views.safeIndex) * 0.5)
+                    readonly property int tier: 1
                     readonly property bool stageOn: views.activeVisible && mosaicStage.visible && mCell.isGif && mCell.aSrc !== ""
                     readonly property bool waveHit: !views.animPaused && views.animWave >= tier
                     property bool animMounted: false
@@ -2626,9 +2665,9 @@ Item {
                     itemData: cfCard.itemData
                     focused: cfCard.isCenter
                     allowHiRes: cfCard.allowHiRes
-                    allowAnim: cfCard.valid && Math.abs(cfCard.relPos) <= 3.5
+                    allowAnim: cfCard.valid && cfCard.isCenter
                     activeStage: coverStage.visible
-                    animTier: views.animTierForDist(cfCard.relPos)
+                    animTier: 1
                     radius: 16
                     decodeW: 960
                     decodeH: 540
@@ -2687,6 +2726,1102 @@ Item {
                             views.activateItem(cfCard.itemData)
                         else
                             views.selectIndex(cfCard.itemIdx)
+                    }
+                }
+            }
+        }
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    // 7) DEPTH STACK ("depth" — skwd-wall logarithmic receding depth row + parallax)
+    // ════════════════════════════════════════════════════════════════════════
+    Item {
+        id: depthStage
+        anchors.fill: parent
+        visible: views.stageMounted && views.viewMode === "depth" && views.totalCount > 0
+        clip: true
+
+        property real scrollPos: Math.max(0, views.safeIndex)
+        property bool _snapScroll: false
+        readonly property int centerIdx: Math.round(scrollPos)
+        readonly property int poolSize: 11
+        readonly property real visRadius: 4.0
+        readonly property real falloff: 0.24
+
+        Behavior on scrollPos {
+            enabled: !depthStage._snapScroll && depthStage.visible && views.activeVisible
+            SpringAnimation { spring: 4.8; damping: 0.42; epsilon: 0.002 }
+        }
+
+        function syncScroll(target: int, immediate: bool) {
+            const t = Math.max(0, target)
+            if (immediate || !visible || !views.activeVisible) {
+                _snapScroll = true; scrollPos = t; _snapScroll = false
+                return
+            }
+            if (Math.abs(t - scrollPos) > 7) {
+                _snapScroll = true
+                scrollPos = t - Math.sign(t - scrollPos) * 4
+                _snapScroll = false
+            }
+            scrollPos = t
+        }
+
+        onVisibleChanged: if (visible) syncScroll(views.safeIndex, true)
+        Connections {
+            target: views
+            function onSafeIndexChanged() { depthStage.syncScroll(views.safeIndex, false) }
+            function onItemsChanged() { depthStage.syncScroll(views.safeIndex, true) }
+        }
+
+        function depthOffset(n: real): real {
+            const a = Math.abs(n)
+            if (a < 1e-5)
+                return 0.0
+            const sgn = n < 0 ? -1.0 : 1.0
+            return sgn * Math.log(1.0 + falloff * a) / falloff
+        }
+
+        readonly property real rawCardH: Math.max(260, Math.min(480, Math.round(height * 0.50)))
+        readonly property real rawCardW: Math.max(360, Math.min(Math.round(width * 0.44), Math.round(rawCardH * 1.48)))
+        readonly property real rawSpacing: Math.round(rawCardW * 0.40)
+        readonly property real naturalSpan: depthOffset(visRadius) * rawSpacing + rawCardW * 0.5
+        readonly property real fitScale: Math.min(1.0, Math.max(1.0, width * 0.5 - 48.0) / Math.max(1.0, naturalSpan))
+        readonly property real cardW: rawCardW * fitScale
+        readonly property real cardH: rawCardH * fitScale
+        readonly property real maxParallaxOff: Math.max(0.01, depthOffset(visRadius + 1.0))
+
+        MouseArea { anchors.fill: parent; acceptedButtons: Qt.LeftButton | Qt.RightButton; onClicked: views.backgroundClicked() }
+        WheelHandler {
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+            onWheel: event => views.handleWheel(event, 1)
+        }
+
+        Repeater {
+            model: depthStage.visible ? depthStage.poolSize : 0
+
+            delegate: Item {
+                id: dCard
+                required property int index
+
+                readonly property int itemIdx: {
+                    const c = depthStage.centerIdx
+                    const P = depthStage.poolSize
+                    const half = Math.floor(P / 2)
+                    const cm = ((c % P) + P) % P
+                    let d = ((index - cm) % P + P) % P
+                    if (d > half) d -= P
+                    return c + d
+                }
+                readonly property real relPos: itemIdx - depthStage.scrollPos
+                readonly property bool valid: itemIdx >= 0 && itemIdx < views.totalCount
+                readonly property var itemData: valid ? views.items[itemIdx] : null
+                readonly property real focusAmt: views.focusWeight(relPos)
+                readonly property bool isCenter: itemIdx === views.safeIndex
+                readonly property bool allowHiRes: !views.animPaused && Math.abs(relPos) < 0.32
+                readonly property bool isCur: itemData ? views.itemIsCurrent(itemData) : false
+                readonly property real dScale: 1.0 / (1.0 + depthStage.falloff * Math.abs(relPos))
+                readonly property real dOff: depthStage.depthOffset(relPos)
+                readonly property real parallaxNorm: Math.max(-1.0, Math.min(1.0, dOff / depthStage.maxParallaxOff))
+                readonly property real edgeT: views.clamp01(depthStage.visRadius + 1.0 - Math.abs(relPos))
+                readonly property real edgeAlpha: edgeT * edgeT * (3.0 - 2.0 * edgeT)
+                property real hoverAmt: dHover.containsMouse ? 1.0 : 0.0
+                Behavior on hoverAmt { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+
+                width: depthStage.cardW * dScale
+                height: depthStage.cardH * dScale
+                x: depthStage.width * 0.5 + dOff * depthStage.rawSpacing * depthStage.fitScale - width * 0.5
+                y: (depthStage.height - height) * 0.5 - hoverAmt * 12.0 * (1.0 - focusAmt)
+                z: 100 - Math.round(Math.abs(relPos) * 18) + (isCenter ? 10 : 0)
+                scale: 1.0 + 0.03 * hoverAmt * (1.0 - focusAmt)
+                opacity: valid ? edgeAlpha : 0.0
+                visible: valid && opacity > 0.008
+
+                RoundedCardMedia {
+                    anchors.fill: parent
+                    itemData: dCard.itemData
+                    focused: dCard.isCenter
+                    allowHiRes: dCard.allowHiRes
+                    allowAnim: dCard.valid && dCard.isCenter
+                    activeStage: depthStage.visible
+                    animTier: 1
+                    parallaxX: dCard.parallaxNorm
+                    radius: views.sliceRoundCorners ? Math.max(4, Math.round(14 * dCard.dScale)) : 0
+                    decodeW: 960
+                    decodeH: 540
+                    dimOpacity: Math.max(0.0, (1.0 - dCard.focusAmt) * (0.30 - 0.20 * dCard.hoverAmt))
+                    borderWidth: 1.0 + 1.3 * dCard.focusAmt + 0.5 * dCard.hoverAmt * (1.0 - dCard.focusAmt)
+                    borderColor: dCard.focusAmt > 0.55
+                        ? (dCard.isCur ? views.wallpapers.settings.accentColor : Qt.alpha("#FFFFFF", 0.94))
+                        : (dHover.containsMouse ? Qt.alpha("#FFFFFF", 0.65) : Qt.alpha("#FFFFFF", 0.20))
+                }
+
+                readonly property real badgeAlpha: views.clamp01((focusAmt - 0.62) / 0.34)
+                Rectangle {
+                    opacity: dCard.badgeAlpha
+                    visible: opacity > 0.01 && views.itemBadgeText(dCard.itemData) !== ""
+                    anchors.left: parent.left; anchors.leftMargin: 14
+                    anchors.top: parent.top; anchors.topMargin: 12
+                    height: 22; width: dBadgeTxt.implicitWidth + 14; radius: 7
+                    color: Qt.alpha("#090B12", 0.82); border.width: 1; border.color: Qt.alpha("#FFFFFF", 0.16)
+                    Text { id: dBadgeTxt; anchors.centerIn: parent; text: views.itemBadgeText(dCard.itemData); color: "#FFFFFF"; font: views.wallpapers.settings.popupMicroFont }
+                }
+
+                Rectangle {
+                    opacity: dCard.badgeAlpha
+                    visible: opacity > 0.01 && views.itemIsLiveWe(dCard.itemData)
+                    anchors.right: parent.right; anchors.rightMargin: 14
+                    anchors.top: parent.top; anchors.topMargin: 12
+                    height: 22; width: dLiveRow.implicitWidth + 14; radius: 11
+                    color: Qt.alpha("#090B12", 0.82); border.width: 1; border.color: Qt.alpha(views.wallpapers.settings.accentColor, 0.65)
+                    Row {
+                        id: dLiveRow; anchors.centerIn: parent; spacing: 5
+                        Rectangle { anchors.verticalCenter: parent.verticalCenter; width: 6; height: 6; radius: 3; color: views.wallpapers.settings.accentColor }
+                        Text { anchors.verticalCenter: parent.verticalCenter; text: qsTr("LIVE"); color: "#FFFFFF"; font: views.wallpapers.settings.popupMicroFont }
+                    }
+                }
+
+                Rectangle {
+                    opacity: dCard.badgeAlpha
+                    visible: opacity > 0.01 && dCard.isCur
+                    anchors.left: parent.left; anchors.leftMargin: 14
+                    anchors.bottom: parent.bottom; anchors.bottomMargin: 12
+                    height: 24; width: dActTxt.implicitWidth + 16; radius: 7
+                    color: views.wallpapers.settings.accentColor
+                    Text { id: dActTxt; anchors.centerIn: parent; text: qsTr("✓ Active"); color: views.wallpapers.settings.textOnAccentColor; font: views.wallpapers.settings.popupMicroFont }
+                }
+
+                MouseArea {
+                    id: dHover
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    acceptedButtons: Qt.LeftButton | Qt.RightButton
+                    cursorShape: Qt.PointingHandCursor
+                    onEntered: {
+                        if (dCard.valid && dCard.itemIdx >= 0)
+                            views.hoverIndex(dCard.itemIdx)
+                    }
+                    onClicked: mouse => {
+                        if (!dCard.valid || !dCard.itemData)
+                            return
+                        if (mouse.button === Qt.RightButton) {
+                            views.selectIndex(dCard.itemIdx)
+                            const pt = mapToGlobal(mouse.x, mouse.y)
+                            views.openContextMenu(dCard.itemData, pt.x, pt.y)
+                            return
+                        }
+                        if (dCard.isCenter)
+                            views.activateItem(dCard.itemData)
+                        else
+                            views.selectIndex(dCard.itemIdx)
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            z: 120
+            visible: views.safeIndex > 0
+            anchors.left: parent.left; anchors.leftMargin: 22; anchors.verticalCenter: parent.verticalCenter
+            width: 36; height: 48; radius: 12
+            color: dPrevH.containsMouse ? Qt.alpha("#FFFFFF", 0.22) : Qt.alpha("#0B0D14", 0.74)
+            border.width: 1; border.color: Qt.alpha("#FFFFFF", dPrevH.containsMouse ? 0.36 : 0.18)
+            scale: dPrevH.containsMouse ? 1.06 : 1.0
+            Behavior on color { ColorAnimation { duration: 140 } }
+            Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+            Text { anchors.centerIn: parent; text: views.wallpapers.theme.icons.chevronLeft; color: "#FFFFFF"; font.family: views.wallpapers.theme.iconFontFamily; font.pixelSize: 18 + views.wallpapers.theme.iconSizeAdjust }
+            MouseArea { id: dPrevH; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: views.stepBy(-1) }
+        }
+        Rectangle {
+            z: 120
+            visible: views.safeIndex >= 0 && views.safeIndex < views.totalCount - 1
+            anchors.right: parent.right; anchors.rightMargin: 22; anchors.verticalCenter: parent.verticalCenter
+            width: 36; height: 48; radius: 12
+            color: dNextH.containsMouse ? Qt.alpha("#FFFFFF", 0.22) : Qt.alpha("#0B0D14", 0.74)
+            border.width: 1; border.color: Qt.alpha("#FFFFFF", dNextH.containsMouse ? 0.36 : 0.18)
+            scale: dNextH.containsMouse ? 1.06 : 1.0
+            Behavior on color { ColorAnimation { duration: 140 } }
+            Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+            Text { anchors.centerIn: parent; text: views.wallpapers.theme.icons.chevronRight; color: "#FFFFFF"; font.family: views.wallpapers.theme.iconFontFamily; font.pixelSize: 18 + views.wallpapers.theme.iconSizeAdjust }
+            MouseArea { id: dNextH; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: views.stepBy(1) }
+        }
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    // 8) CARD HAND ("hand" — skwd-wall fanned 3D playing-card arch + pointer tilt)
+    // ════════════════════════════════════════════════════════════════════════
+    Item {
+        id: handStage
+        anchors.fill: parent
+        visible: views.stageMounted && views.viewMode === "hand" && views.totalCount > 0
+        clip: true
+
+        property real scrollPos: Math.max(0, views.safeIndex)
+        property bool _snapScroll: false
+        property int hoveredIdx: -1
+        property real ptrX: 0.0
+        property real ptrY: 0.0
+        readonly property int centerIdx: Math.round(scrollPos)
+        readonly property int poolSize: 9
+
+        Behavior on scrollPos {
+            enabled: !handStage._snapScroll && handStage.visible && views.activeVisible
+            SpringAnimation { spring: 4.8; damping: 0.42; epsilon: 0.002 }
+        }
+        Behavior on ptrX {
+            enabled: handStage.visible && views.activeVisible
+            SpringAnimation { spring: 3.5; damping: 0.55; epsilon: 0.004 }
+        }
+        Behavior on ptrY {
+            enabled: handStage.visible && views.activeVisible
+            SpringAnimation { spring: 3.5; damping: 0.55; epsilon: 0.004 }
+        }
+
+        function syncScroll(target: int, immediate: bool) {
+            const t = Math.max(0, target)
+            if (immediate || !visible || !views.activeVisible) {
+                _snapScroll = true; scrollPos = t; _snapScroll = false
+                return
+            }
+            if (Math.abs(t - scrollPos) > 7) {
+                _snapScroll = true
+                scrollPos = t - Math.sign(t - scrollPos) * 4
+                _snapScroll = false
+            }
+            scrollPos = t
+        }
+
+        onVisibleChanged: {
+            hoveredIdx = -1
+            ptrX = 0.0
+            ptrY = 0.0
+            if (visible)
+                syncScroll(views.safeIndex, true)
+        }
+        Connections {
+            target: views
+            function onSafeIndexChanged() { handStage.syncScroll(views.safeIndex, false) }
+            function onItemsChanged() { handStage.syncScroll(views.safeIndex, true) }
+            function onActiveVisibleChanged() {
+                if (!views.activeVisible) {
+                    handStage.hoveredIdx = -1
+                    handStage.ptrX = 0.0
+                    handStage.ptrY = 0.0
+                }
+            }
+        }
+
+        readonly property real k: Math.max(0.55, Math.min(height / 900.0, width / 1440.0))
+        readonly property real cardW: Math.round(230 * k)
+        readonly property real cardH: Math.round(450 * k)
+        readonly property real spread: Math.round(156 * k)
+        readonly property real fanRoll: 8.5
+        readonly property real fanAngle: 11.5
+        readonly property real archPx: Math.round(28 * k)
+        readonly property real baseY: Math.round(height * 0.48)
+        readonly property real tiltRoll: ptrX * 2.2
+        readonly property real tiltShiftX: ptrX * 16.0 * k
+        readonly property real tiltShiftY: ptrY * 10.0 * k
+
+        function cardMetrics(idx: int): var {
+            const u = idx - scrollPos
+            const f = views.focusWeight(u)
+            const hAmt = (idx === hoveredIdx) ? 1.0 : 0.0
+            const lift = f * 38.0 * k + hAmt * 26.0 * k * (1.0 - f)
+            const cx = width * 0.5 + u * spread + tiltShiftX * (0.4 + 0.6 * f)
+            const cy = baseY + Math.pow(Math.abs(u), 1.7) * archPx - lift + tiltShiftY * (0.4 + 0.6 * f)
+            const roll = u * fanRoll * (1.0 - 0.65 * f - 0.30 * hAmt * (1.0 - f)) + tiltRoll
+            const sc = (0.90 + 0.14 * f - Math.min(0.10, Math.abs(u) * 0.022)) * (1.0 + 0.04 * hAmt * (1.0 - f))
+            const cz = 100 - Math.round(Math.abs(u) * 16) + Math.round(f * 35) + (idx === hoveredIdx ? 12 : 0)
+            return { cx: cx, cy: cy, roll: roll, sc: sc, z: cz, u: u }
+        }
+
+        function hitTestHand(mx: real, my: real): int {
+            const c = centerIdx
+            const half = Math.floor(poolSize / 2)
+            let bestIdx = -1
+            let bestZ = -9999
+            for (let d = -half; d <= half; d++) {
+                const idx = c + d
+                if (idx < 0 || idx >= views.totalCount)
+                    continue
+                const m = cardMetrics(idx)
+                if (Math.abs(m.u) > 3.9)
+                    continue
+                const dx = mx - m.cx
+                const dy = my - m.cy
+                const rad = -m.roll * Math.PI / 180.0
+                const cr = Math.cos(rad)
+                const sr = Math.sin(rad)
+                const lx = dx * cr - dy * sr
+                const ly = dx * sr + dy * cr
+                const hw = cardW * m.sc * 0.5
+                const hh = cardH * m.sc * 0.5
+                if (Math.abs(lx) <= hw && Math.abs(ly) <= hh && m.z > bestZ) {
+                    bestZ = m.z
+                    bestIdx = idx
+                }
+            }
+            return bestIdx
+        }
+
+        WheelHandler {
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+            onWheel: event => views.handleWheel(event, 1)
+        }
+
+        Repeater {
+            model: handStage.visible ? handStage.poolSize : 0
+
+            delegate: Item {
+                id: hCard
+                required property int index
+
+                readonly property int itemIdx: {
+                    const c = handStage.centerIdx
+                    const P = handStage.poolSize
+                    const half = Math.floor(P / 2)
+                    const cm = ((c % P) + P) % P
+                    let d = ((index - cm) % P + P) % P
+                    if (d > half) d -= P
+                    return c + d
+                }
+                readonly property real relPos: itemIdx - handStage.scrollPos
+                readonly property bool valid: itemIdx >= 0 && itemIdx < views.totalCount
+                readonly property var itemData: valid ? views.items[itemIdx] : null
+                readonly property real focusAmt: views.focusWeight(relPos)
+                readonly property bool isCenter: itemIdx === views.safeIndex
+                readonly property bool allowHiRes: !views.animPaused && Math.abs(relPos) < 0.32
+                readonly property bool isCur: itemData ? views.itemIsCurrent(itemData) : false
+                readonly property bool isHovered: valid && itemIdx === handStage.hoveredIdx
+                property real hoverAmt: isHovered ? 1.0 : 0.0
+                Behavior on hoverAmt { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+
+                readonly property real lift: focusAmt * 38.0 * handStage.k + hoverAmt * 26.0 * handStage.k * (1.0 - focusAmt)
+                readonly property real cx: handStage.width * 0.5 + relPos * handStage.spread + handStage.tiltShiftX * (0.4 + 0.6 * focusAmt)
+                readonly property real cy: handStage.baseY + Math.pow(Math.abs(relPos), 1.7) * handStage.archPx - lift + handStage.tiltShiftY * (0.4 + 0.6 * focusAmt)
+                readonly property real rollDeg: relPos * handStage.fanRoll * (1.0 - 0.65 * focusAmt - 0.30 * hoverAmt * (1.0 - focusAmt)) + handStage.tiltRoll
+                readonly property real yawDeg: -relPos * handStage.fanAngle * (1.0 - 0.70 * focusAmt)
+                readonly property real edgeT: views.clamp01(4.1 - Math.abs(relPos))
+                readonly property real edgeAlpha: edgeT * edgeT * (3.0 - 2.0 * edgeT)
+
+                width: handStage.cardW
+                height: handStage.cardH
+                x: cx - width * 0.5
+                y: cy - height * 0.5
+                z: 100 - Math.round(Math.abs(relPos) * 16) + Math.round(focusAmt * 35) + (isHovered ? 12 : 0)
+                scale: (0.90 + 0.14 * focusAmt - Math.min(0.10, Math.abs(relPos) * 0.022)) * (1.0 + 0.04 * hoverAmt * (1.0 - focusAmt))
+                opacity: valid ? edgeAlpha : 0.0
+                visible: valid && opacity > 0.008
+
+                transform: [
+                    Rotation {
+                        origin.x: hCard.width * 0.5
+                        origin.y: hCard.height * 0.5
+                        axis { x: 0; y: 1; z: 0 }
+                        angle: hCard.yawDeg
+                    },
+                    Rotation {
+                        origin.x: hCard.width * 0.5
+                        origin.y: hCard.height * 0.5
+                        axis { x: 0; y: 0; z: 1 }
+                        angle: hCard.rollDeg
+                    }
+                ]
+
+                RoundedCardMedia {
+                    anchors.fill: parent
+                    itemData: hCard.itemData
+                    focused: hCard.isCenter
+                    allowHiRes: hCard.allowHiRes
+                    allowAnim: hCard.valid && hCard.isCenter
+                    activeStage: handStage.visible
+                    animTier: 1
+                    radius: views.sliceRoundCorners ? 16 : 0
+                    decodeW: 720
+                    decodeH: 960
+                    dimOpacity: Math.max(0.0, (1.0 - hCard.focusAmt) * (0.28 - 0.18 * hCard.hoverAmt))
+                    borderWidth: 1.0 + 1.4 * hCard.focusAmt + 0.5 * hCard.hoverAmt * (1.0 - hCard.focusAmt)
+                    borderColor: hCard.focusAmt > 0.55
+                        ? (hCard.isCur ? views.wallpapers.settings.accentColor : Qt.alpha("#FFFFFF", 0.94))
+                        : (hCard.isHovered ? Qt.alpha("#FFFFFF", 0.68) : Qt.alpha("#FFFFFF", 0.22))
+                }
+
+                readonly property real badgeAlpha: views.clamp01((focusAmt - 0.62) / 0.34)
+                Rectangle {
+                    opacity: hCard.badgeAlpha
+                    visible: opacity > 0.01 && views.itemIsLiveWe(hCard.itemData)
+                    anchors.right: parent.right; anchors.rightMargin: 10
+                    anchors.top: parent.top; anchors.topMargin: 10
+                    height: 22; width: hLiveRow.implicitWidth + 14; radius: 11
+                    color: Qt.alpha("#090B12", 0.82); border.width: 1; border.color: Qt.alpha(views.wallpapers.settings.accentColor, 0.65)
+                    Row {
+                        id: hLiveRow; anchors.centerIn: parent; spacing: 5
+                        Rectangle { anchors.verticalCenter: parent.verticalCenter; width: 6; height: 6; radius: 3; color: views.wallpapers.settings.accentColor }
+                        Text { anchors.verticalCenter: parent.verticalCenter; text: qsTr("LIVE"); color: "#FFFFFF"; font: views.wallpapers.settings.popupMicroFont }
+                    }
+                }
+
+                Rectangle {
+                    opacity: hCard.badgeAlpha
+                    visible: opacity > 0.01 && hCard.isCur
+                    anchors.left: parent.left; anchors.leftMargin: 10
+                    anchors.bottom: parent.bottom; anchors.bottomMargin: 10
+                    height: 24; width: hActTxt.implicitWidth + 16; radius: 7
+                    color: views.wallpapers.settings.accentColor
+                    Text { id: hActTxt; anchors.centerIn: parent; text: qsTr("✓ Active"); color: views.wallpapers.settings.textOnAccentColor; font: views.wallpapers.settings.popupMicroFont }
+                }
+            }
+        }
+
+        MouseArea {
+            anchors.fill: parent
+            z: 180
+            hoverEnabled: true
+            acceptedButtons: Qt.LeftButton | Qt.RightButton
+            cursorShape: handStage.hoveredIdx >= 0 ? Qt.PointingHandCursor : Qt.ArrowCursor
+            onPositionChanged: mouse => {
+                handStage.ptrX = Math.max(-1.0, Math.min(1.0, (mouse.x / Math.max(1, width)) * 2.0 - 1.0))
+                handStage.ptrY = Math.max(-1.0, Math.min(1.0, (mouse.y / Math.max(1, height)) * 2.0 - 1.0))
+                const idx = handStage.hitTestHand(mouse.x, mouse.y)
+                if (idx !== handStage.hoveredIdx) {
+                    handStage.hoveredIdx = idx
+                    if (idx >= 0)
+                        views.hoverIndex(idx)
+                }
+            }
+            onExited: {
+                handStage.hoveredIdx = -1
+                handStage.ptrX = 0.0
+                handStage.ptrY = 0.0
+            }
+            onClicked: mouse => {
+                const idx = handStage.hitTestHand(mouse.x, mouse.y)
+                if (idx < 0 || idx >= views.totalCount) {
+                    views.backgroundClicked()
+                    return
+                }
+                const it = views.items[idx]
+                if (!it)
+                    return
+                if (mouse.button === Qt.RightButton) {
+                    views.selectIndex(idx)
+                    const pt = mapToGlobal(mouse.x, mouse.y)
+                    views.openContextMenu(it, pt.x, pt.y)
+                    return
+                }
+                if (idx === views.safeIndex)
+                    views.activateItem(it)
+                else
+                    views.selectIndex(idx)
+            }
+        }
+
+        Rectangle {
+            z: 200
+            visible: views.safeIndex > 0
+            anchors.left: parent.left; anchors.leftMargin: 22; anchors.verticalCenter: parent.verticalCenter
+            width: 36; height: 48; radius: 12
+            color: hPrevH.containsMouse ? Qt.alpha("#FFFFFF", 0.22) : Qt.alpha("#0B0D14", 0.74)
+            border.width: 1; border.color: Qt.alpha("#FFFFFF", hPrevH.containsMouse ? 0.36 : 0.18)
+            scale: hPrevH.containsMouse ? 1.06 : 1.0
+            Behavior on color { ColorAnimation { duration: 140 } }
+            Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+            Text { anchors.centerIn: parent; text: views.wallpapers.theme.icons.chevronLeft; color: "#FFFFFF"; font.family: views.wallpapers.theme.iconFontFamily; font.pixelSize: 18 + views.wallpapers.theme.iconSizeAdjust }
+            MouseArea { id: hPrevH; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: views.stepBy(-1) }
+        }
+        Rectangle {
+            z: 200
+            visible: views.safeIndex >= 0 && views.safeIndex < views.totalCount - 1
+            anchors.right: parent.right; anchors.rightMargin: 22; anchors.verticalCenter: parent.verticalCenter
+            width: 36; height: 48; radius: 12
+            color: hNextH.containsMouse ? Qt.alpha("#FFFFFF", 0.22) : Qt.alpha("#0B0D14", 0.74)
+            border.width: 1; border.color: Qt.alpha("#FFFFFF", hNextH.containsMouse ? 0.36 : 0.18)
+            scale: hNextH.containsMouse ? 1.06 : 1.0
+            Behavior on color { ColorAnimation { duration: 140 } }
+            Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+            Text { anchors.centerIn: parent; text: views.wallpapers.theme.icons.chevronRight; color: "#FFFFFF"; font.family: views.wallpapers.theme.iconFontFamily; font.pixelSize: 18 + views.wallpapers.theme.iconSizeAdjust }
+            MouseArea { id: hNextH; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: views.stepBy(1) }
+        }
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    // 9) SANDY STAGE ("sandy" — skwd-wall hero showcase above skewed thumbnail strip)
+    // ════════════════════════════════════════════════════════════════════════
+    Item {
+        id: sandyStage
+        anchors.fill: parent
+        visible: views.stageMounted && views.viewMode === "sandy" && views.totalCount > 0
+        clip: true
+
+        property real scrollPos: Math.max(0, views.safeIndex)
+        property bool _snapScroll: false
+        property int hoveredIdx: -1
+        property real swapProg: 1.0
+        property string outgoingFastSrc: ""
+        property string _lastHeroFastSrc: ""
+        readonly property int centerIdx: Math.round(scrollPos)
+
+        Behavior on scrollPos {
+            enabled: !sandyStage._snapScroll && sandyStage.visible && views.activeVisible
+            SpringAnimation { spring: 4.8; damping: 0.42; epsilon: 0.002 }
+        }
+
+        NumberAnimation {
+            id: sandySwapAnim
+            target: sandyStage
+            property: "swapProg"
+            from: 0.0
+            to: 1.0
+            duration: 240
+            easing.type: Easing.OutCubic
+        }
+
+        function syncScroll(target: int, immediate: bool) {
+            const t = Math.max(0, target)
+            if (immediate || !visible || !views.activeVisible) {
+                _snapScroll = true; scrollPos = t; _snapScroll = false
+                const curSrc = views.activeItem ? views.itemFastThumbUrl(views.activeItem) : ""
+                _lastHeroFastSrc = curSrc
+                outgoingFastSrc = ""
+                swapProg = 1.0
+                return
+            }
+            if (Math.abs(t - scrollPos) > 7) {
+                _snapScroll = true
+                scrollPos = t - Math.sign(t - scrollPos) * 4
+                _snapScroll = false
+            }
+            scrollPos = t
+            const nextSrc = views.activeItem ? views.itemFastThumbUrl(views.activeItem) : ""
+            if (nextSrc !== "" && _lastHeroFastSrc !== "" && nextSrc !== _lastHeroFastSrc) {
+                outgoingFastSrc = _lastHeroFastSrc
+                sandySwapAnim.restart()
+            }
+            _lastHeroFastSrc = nextSrc
+        }
+
+        onVisibleChanged: {
+            hoveredIdx = -1
+            if (visible)
+                syncScroll(views.safeIndex, true)
+        }
+        Connections {
+            target: views
+            function onSafeIndexChanged() { sandyStage.syncScroll(views.safeIndex, false) }
+            function onItemsChanged() { sandyStage.syncScroll(views.safeIndex, true) }
+            function onActiveVisibleChanged() { if (!views.activeVisible) sandyStage.hoveredIdx = -1 }
+        }
+
+        readonly property real stripH: Math.max(76, Math.min(104, Math.round(height * 0.095)))
+        readonly property real stripBottomY: height - 80
+        readonly property real stripTopY: stripBottomY - stripH
+        readonly property real skewPx: 18
+        readonly property real thumbW: Math.round(stripH * 1.48)
+        readonly property real stride: thumbW + 10
+        readonly property int sideSlots: Math.max(5, Math.min(10, Math.ceil((width * 0.5) / Math.max(60, stride)) + 1))
+        readonly property int poolSize: sideSlots * 2 + 3
+
+        readonly property real heroAvailH: Math.max(200, stripTopY - 64)
+        readonly property real heroMaxH: Math.min(Math.round(heroAvailH * 0.88), Math.round(height * 0.56), 580)
+        readonly property real heroW: Math.min(Math.round(width * 0.72), Math.round(heroMaxH * 16 / 9))
+        readonly property real heroH: Math.round(heroW * 9 / 16)
+        readonly property real heroX: Math.round((width - heroW) * 0.5)
+        readonly property real heroY: Math.round(30 + (stripTopY - 46 - heroH) * 0.5)
+
+        function hitTestStrip(mx: real, my: real): int {
+            if (my < stripTopY - 14 || my > stripBottomY + 12)
+                return -1
+            const c = centerIdx
+            const half = Math.floor(poolSize / 2)
+            let bestIdx = -1
+            let bestZ = -1
+            for (let d = -half; d <= half; d++) {
+                const idx = c + d
+                if (idx < 0 || idx >= views.totalCount)
+                    continue
+                const u = idx - scrollPos
+                const cx = width * 0.5 + u * stride
+                const isC = idx === views.safeIndex
+                const isH = idx === hoveredIdx
+                const sc = isH ? 1.12 : (isC ? 1.07 : 1.0)
+                const cw = (thumbW + skewPx) * sc
+                const ch = stripH * sc
+                const lx = cx - cw * 0.5
+                const ly = my - (stripTopY + stripH * 0.5 - ch * 0.5)
+                if (ly < 0 || ly > ch)
+                    continue
+                const sk = skewPx * sc
+                const xL = lx + sk * (1.0 - ly / ch)
+                const xR = lx + cw - sk * (ly / ch)
+                if (mx >= xL && mx <= xR) {
+                    const cz = isH ? 30 : (isC ? 20 : 10)
+                    if (cz > bestZ) {
+                        bestZ = cz
+                        bestIdx = idx
+                    }
+                }
+            }
+            return bestIdx
+        }
+
+        MouseArea {
+            anchors.fill: parent
+            acceptedButtons: Qt.LeftButton | Qt.RightButton
+            onClicked: views.backgroundClicked()
+        }
+        WheelHandler {
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+            onWheel: event => views.handleWheel(event, 1)
+        }
+
+        // Upper Centered 16:9 Hero Showcase (ONLY focused item plays live preview here!)
+        Item {
+            id: sandyHeroBox
+            x: sandyStage.heroX
+            y: sandyStage.heroY
+            width: sandyStage.heroW
+            height: sandyStage.heroH
+            z: 20
+
+            readonly property bool isCur: views.activeItem ? views.itemIsCurrent(views.activeItem) : false
+
+            // Soft drop shadow beneath floating hero card
+            Rectangle {
+                anchors.centerIn: parent
+                anchors.verticalCenterOffset: 10
+                width: parent.width + 18
+                height: parent.height + 18
+                radius: views.sliceRoundCorners ? 22 : 6
+                color: Qt.rgba(0, 0, 0, 0.42)
+            }
+
+            // Outgoing hero backdrop during swap dissolve (zero dark flash!)
+            Image {
+                id: sandyOutImg
+                visible: false
+                source: (sandyStage.swapProg < 0.995 && sandyStage.outgoingFastSrc !== "") ? sandyStage.outgoingFastSrc : ""
+                sourceSize: views.decodeSize(1280, 720)
+                smooth: true; asynchronous: true; cache: true
+            }
+            Shape {
+                anchors.fill: parent
+                visible: sandyStage.swapProg < 0.995 && sandyOutImg.status === Image.Ready
+                opacity: 1.0 - sandyStage.swapProg
+                preferredRendererType: Shape.CurveRenderer
+                ShapePath {
+                    strokeColor: "transparent"
+                    fillItem: sandyOutImg
+                    fillTransform: views.coverMatrix(sandyOutImg.implicitWidth, sandyOutImg.implicitHeight, sandyHeroBox.width, sandyHeroBox.height)
+                    PathRectangle { width: sandyHeroBox.width; height: sandyHeroBox.height; radius: views.sliceRoundCorners ? 16 : 0 }
+                }
+            }
+
+            RoundedCardMedia {
+                id: sandyHeroMedia
+                anchors.fill: parent
+                itemData: views.activeItem
+                focused: true
+                allowHiRes: !views.animPaused
+                allowAnim: views.activeItem !== null
+                activeStage: sandyStage.visible
+                animTier: 1
+                radius: views.sliceRoundCorners ? 16 : 0
+                decodeW: 1280
+                decodeH: 720
+                dimOpacity: 0.0
+                borderWidth: 2.2
+                borderColor: sandyHeroBox.isCur ? views.wallpapers.settings.accentColor : Qt.alpha("#FFFFFF", 0.92)
+                opacity: 0.25 + 0.75 * sandyStage.swapProg
+                scale: 0.975 + 0.025 * sandyStage.swapProg
+            }
+
+            // Subtle sand-grain accent sweep shimmer during hero swap
+            Rectangle {
+                anchors.fill: parent
+                radius: views.sliceRoundCorners ? 16 : 0
+                visible: sandyStage.swapProg > 0.01 && sandyStage.swapProg < 0.99
+                opacity: Math.sin(sandyStage.swapProg * Math.PI) * 0.22
+                gradient: Gradient {
+                    orientation: Gradient.Horizontal
+                    GradientStop { position: 0.0; color: "transparent" }
+                    GradientStop { position: Math.max(0.05, Math.min(0.95, sandyStage.swapProg)); color: views.wallpapers.settings.accentColor }
+                    GradientStop { position: 1.0; color: "transparent" }
+                }
+            }
+
+            Rectangle {
+                visible: views.itemBadgeText(views.activeItem) !== ""
+                anchors.left: parent.left; anchors.leftMargin: 14
+                anchors.top: parent.top; anchors.topMargin: 12
+                height: 22; width: sBadgeTxt.implicitWidth + 14; radius: 7
+                color: Qt.alpha("#090B12", 0.82); border.width: 1; border.color: Qt.alpha("#FFFFFF", 0.16)
+                Text { id: sBadgeTxt; anchors.centerIn: parent; text: views.itemBadgeText(views.activeItem); color: "#FFFFFF"; font: views.wallpapers.settings.popupMicroFont }
+            }
+
+            Rectangle {
+                visible: views.itemIsLiveWe(views.activeItem)
+                anchors.right: parent.right; anchors.rightMargin: 14
+                anchors.top: parent.top; anchors.topMargin: 12
+                height: 22; width: sLiveRow.implicitWidth + 14; radius: 11
+                color: Qt.alpha("#090B12", 0.82); border.width: 1; border.color: Qt.alpha(views.wallpapers.settings.accentColor, 0.65)
+                Row {
+                    id: sLiveRow; anchors.centerIn: parent; spacing: 5
+                    Rectangle { anchors.verticalCenter: parent.verticalCenter; width: 6; height: 6; radius: 3; color: views.wallpapers.settings.accentColor }
+                    Text { anchors.verticalCenter: parent.verticalCenter; text: qsTr("LIVE"); color: "#FFFFFF"; font: views.wallpapers.settings.popupMicroFont }
+                }
+            }
+
+            Rectangle {
+                visible: sandyHeroBox.isCur
+                anchors.left: parent.left; anchors.leftMargin: 14
+                anchors.bottom: parent.bottom; anchors.bottomMargin: 12
+                height: 24; width: sActTxt.implicitWidth + 16; radius: 7
+                color: views.wallpapers.settings.accentColor
+                Text { id: sActTxt; anchors.centerIn: parent; text: qsTr("✓ Active"); color: views.wallpapers.settings.textOnAccentColor; font: views.wallpapers.settings.popupMicroFont }
+            }
+
+            MouseArea {
+                anchors.fill: parent
+                hoverEnabled: true
+                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                cursorShape: Qt.PointingHandCursor
+                onClicked: mouse => {
+                    if (!views.activeItem)
+                        return
+                    if (mouse.button === Qt.RightButton) {
+                        const pt = mapToGlobal(mouse.x, mouse.y)
+                        views.openContextMenu(views.activeItem, pt.x, pt.y)
+                        return
+                    }
+                    views.activateItem(views.activeItem)
+                }
+            }
+        }
+
+        // Bottom Skewed Parallelogram Thumbnail Strip (static fast thumbs only — zero AnimatedImage lag!)
+        Repeater {
+            model: sandyStage.visible ? sandyStage.poolSize : 0
+
+            delegate: Item {
+                id: sThumb
+                required property int index
+
+                readonly property int itemIdx: {
+                    const c = sandyStage.centerIdx
+                    const P = sandyStage.poolSize
+                    const half = Math.floor(P / 2)
+                    const cm = ((c % P) + P) % P
+                    let d = ((index - cm) % P + P) % P
+                    if (d > half) d -= P
+                    return c + d
+                }
+                readonly property real relPos: itemIdx - sandyStage.scrollPos
+                readonly property bool valid: itemIdx >= 0 && itemIdx < views.totalCount
+                readonly property var itemData: valid ? views.items[itemIdx] : null
+                readonly property bool isCenter: itemIdx === views.safeIndex
+                readonly property bool isHovered: valid && itemIdx === sandyStage.hoveredIdx
+                readonly property real cx: sandyStage.width * 0.5 + relPos * sandyStage.stride
+                readonly property real edgeDist: Math.min(cx - 24, sandyStage.width - 24 - cx)
+                readonly property real edgeFade: views.clamp01(edgeDist / Math.max(60, sandyStage.stride))
+                readonly property string fSrc: itemData ? views.itemFastThumbUrl(itemData) : ""
+
+                width: sandyStage.thumbW + sandyStage.skewPx
+                height: sandyStage.stripH
+                x: cx - width * 0.5
+                y: sandyStage.stripTopY
+                z: isHovered ? 35 : (isCenter ? 25 : 10)
+                scale: isHovered ? 1.12 : (isCenter ? 1.07 : 1.0)
+                opacity: valid ? edgeFade : 0.0
+                visible: valid && opacity > 0.01
+                Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+
+                Image {
+                    id: sFast
+                    visible: false
+                    source: sThumb.fSrc
+                    sourceSize: views.decodeSize(400, 225)
+                    smooth: true; asynchronous: true; cache: true
+                }
+
+                Shape {
+                    anchors.fill: parent
+                    preferredRendererType: Shape.CurveRenderer
+                    ShapePath {
+                        strokeColor: "transparent"
+                        fillColor: "#0C101A"
+                        startX: sandyStage.skewPx + 1; startY: 1
+                        PathLine { x: sThumb.width - 1; y: 1 }
+                        PathLine { x: sThumb.width - sandyStage.skewPx - 1; y: sThumb.height - 1 }
+                        PathLine { x: 1; y: sThumb.height - 1 }
+                        PathLine { x: sandyStage.skewPx + 1; y: 1 }
+                    }
+                }
+
+                Shape {
+                    anchors.fill: parent
+                    opacity: sFast.status === Image.Ready ? 1.0 : 0.0
+                    visible: opacity > 0.004
+                    preferredRendererType: Shape.CurveRenderer
+                    Behavior on opacity { enabled: !views.opening; NumberAnimation { duration: 75; easing.type: Easing.OutCubic } }
+                    ShapePath {
+                        strokeColor: "transparent"
+                        fillItem: sFast
+                        fillTransform: views.coverMatrix(sFast.implicitWidth, sFast.implicitHeight, sThumb.width, sThumb.height)
+                        startX: sandyStage.skewPx + 1; startY: 1
+                        PathLine { x: sThumb.width - 1; y: 1 }
+                        PathLine { x: sThumb.width - sandyStage.skewPx - 1; y: sThumb.height - 1 }
+                        PathLine { x: 1; y: sThumb.height - 1 }
+                        PathLine { x: sandyStage.skewPx + 1; y: 1 }
+                    }
+                }
+
+                Shape {
+                    anchors.fill: parent
+                    preferredRendererType: Shape.CurveRenderer
+                    ShapePath {
+                        fillColor: Qt.rgba(0, 0, 0, sThumb.isCenter ? 0.0 : (sThumb.isHovered ? 0.04 : 0.24))
+                        strokeColor: sThumb.isCenter
+                            ? views.wallpapers.settings.accentColor
+                            : (sThumb.isHovered ? Qt.alpha("#FFFFFF", 0.78) : Qt.alpha("#FFFFFF", 0.22))
+                        strokeWidth: sThumb.isCenter ? 2.4 : (sThumb.isHovered ? 1.6 : 1.0)
+                        startX: sandyStage.skewPx + 1; startY: 1
+                        PathLine { x: sThumb.width - 1; y: 1 }
+                        PathLine { x: sThumb.width - sandyStage.skewPx - 1; y: sThumb.height - 1 }
+                        PathLine { x: 1; y: sThumb.height - 1 }
+                        PathLine { x: sandyStage.skewPx + 1; y: 1 }
+                    }
+                }
+            }
+        }
+
+        MouseArea {
+            x: 0
+            y: sandyStage.stripTopY - 14
+            width: parent.width
+            height: sandyStage.stripH + 26
+            z: 60
+            hoverEnabled: true
+            acceptedButtons: Qt.LeftButton | Qt.RightButton
+            cursorShape: sandyStage.hoveredIdx >= 0 ? Qt.PointingHandCursor : Qt.ArrowCursor
+            onPositionChanged: mouse => {
+                const idx = sandyStage.hitTestStrip(mouse.x, mouse.y + y)
+                if (idx !== sandyStage.hoveredIdx) {
+                    sandyStage.hoveredIdx = idx
+                    if (idx >= 0)
+                        views.hoverIndex(idx)
+                }
+            }
+            onExited: sandyStage.hoveredIdx = -1
+            onClicked: mouse => {
+                const idx = sandyStage.hitTestStrip(mouse.x, mouse.y + y)
+                if (idx < 0 || idx >= views.totalCount) {
+                    views.backgroundClicked()
+                    return
+                }
+                const it = views.items[idx]
+                if (!it)
+                    return
+                if (mouse.button === Qt.RightButton) {
+                    views.selectIndex(idx)
+                    const pt = mapToGlobal(mouse.x, mouse.y)
+                    views.openContextMenu(it, pt.x, pt.y)
+                    return
+                }
+                if (idx === views.safeIndex)
+                    views.activateItem(it)
+                else
+                    views.selectIndex(idx)
+            }
+        }
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    // 10) COLLECTION STACK ("collection" — skwd-wall tilted 3D vertical card stack)
+    // ════════════════════════════════════════════════════════════════════════
+    Item {
+        id: collectionStage
+        anchors.fill: parent
+        visible: views.stageMounted && views.viewMode === "collection" && views.totalCount > 0
+        clip: true
+
+        property real scrollPos: Math.max(0, views.safeIndex)
+        property bool _snapScroll: false
+        readonly property int centerIdx: Math.round(scrollPos)
+        readonly property int poolSize: 11
+        readonly property real visRadius: 4.0
+
+        Behavior on scrollPos {
+            enabled: !collectionStage._snapScroll && collectionStage.visible && views.activeVisible
+            SpringAnimation { spring: 4.8; damping: 0.42; epsilon: 0.002 }
+        }
+
+        function syncScroll(target: int, immediate: bool) {
+            const t = Math.max(0, target)
+            if (immediate || !visible || !views.activeVisible) {
+                _snapScroll = true; scrollPos = t; _snapScroll = false
+                return
+            }
+            if (Math.abs(t - scrollPos) > 7) {
+                _snapScroll = true
+                scrollPos = t - Math.sign(t - scrollPos) * 4
+                _snapScroll = false
+            }
+            scrollPos = t
+        }
+
+        onVisibleChanged: if (visible) syncScroll(views.safeIndex, true)
+        Connections {
+            target: views
+            function onSafeIndexChanged() { collectionStage.syncScroll(views.safeIndex, false) }
+            function onItemsChanged() { collectionStage.syncScroll(views.safeIndex, true) }
+        }
+
+        readonly property real baseH: Math.max(220, Math.min(390, Math.round(height * 0.38)))
+        readonly property real baseW: Math.min(Math.round(width * 0.56), Math.round(baseH * 16 / 9))
+        readonly property real stepY: Math.round(baseH * 0.22)
+        readonly property real centerY: Math.round(height * 0.47)
+        readonly property real stackBottomY: Math.min(height - 68, Math.round(centerY + baseH * 0.42 + stepY * 2.2))
+
+        MouseArea { anchors.fill: parent; acceptedButtons: Qt.LeftButton | Qt.RightButton; onClicked: views.backgroundClicked() }
+        WheelHandler {
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+            onWheel: event => views.handleWheel(event, 1)
+        }
+
+        Repeater {
+            model: collectionStage.visible ? collectionStage.poolSize : 0
+
+            delegate: Item {
+                id: colCard
+                required property int index
+
+                readonly property int itemIdx: {
+                    const c = collectionStage.centerIdx
+                    const P = collectionStage.poolSize
+                    const half = Math.floor(P / 2)
+                    const cm = ((c % P) + P) % P
+                    let d = ((index - cm) % P + P) % P
+                    if (d > half) d -= P
+                    return c + d
+                }
+                readonly property real relPos: itemIdx - collectionStage.scrollPos
+                readonly property bool valid: itemIdx >= 0 && itemIdx < views.totalCount
+                readonly property var itemData: valid ? views.items[itemIdx] : null
+                readonly property real focusAmt: views.focusWeight(relPos)
+                readonly property bool isCenter: itemIdx === views.safeIndex
+                readonly property bool allowHiRes: !views.animPaused && Math.abs(relPos) < 0.32
+                readonly property bool isCur: itemData ? views.itemIsCurrent(itemData) : false
+                property real hoverAmt: colHover.containsMouse ? 1.0 : 0.0
+                Behavior on hoverAmt { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+
+                readonly property real sgn: relPos < 0 ? -1.0 : (relPos > 0 ? 1.0 : 0.0)
+                readonly property real spreadY: sgn * 0.5 * (1.0 - focusAmt) * collectionStage.baseH * 0.24
+                readonly property real edgeT: views.clamp01(collectionStage.visRadius + 1.0 - Math.abs(relPos))
+                readonly property real edgeAlpha: edgeT * edgeT * (3.0 - 2.0 * edgeT)
+                readonly property real tiltX: -46.0 * (1.0 - 0.78 * focusAmt) + 10.0 * hoverAmt * (1.0 - focusAmt)
+
+                width: collectionStage.baseW
+                height: collectionStage.baseH
+                x: (collectionStage.width - width) * 0.5
+                y: collectionStage.centerY + relPos * collectionStage.stepY + spreadY - focusAmt * 16.0 - hoverAmt * 10.0 * (1.0 - focusAmt) - height * 0.5
+                z: 50 + Math.round(relPos * 6) + Math.round(focusAmt * 50) + (colHover.containsMouse ? 5 : 0)
+                scale: Math.max(0.62, Math.min(1.14, 1.0 + relPos * 0.055)) * (1.0 + 0.06 * focusAmt) * (1.0 + 0.025 * hoverAmt * (1.0 - focusAmt))
+                opacity: valid ? edgeAlpha : 0.0
+                visible: valid && opacity > 0.008
+
+                transform: Rotation {
+                    origin.x: colCard.width * 0.5
+                    origin.y: colCard.height * 0.5
+                    axis { x: 1; y: 0; z: 0 }
+                    angle: colCard.tiltX
+                }
+
+                // Soft shadow ledge beneath each tilted card (matching skwd-wall Collection shadow)
+                Rectangle {
+                    anchors.fill: parent
+                    anchors.topMargin: 8
+                    anchors.bottomMargin: -8
+                    radius: views.sliceRoundCorners ? 14 : 0
+                    color: Qt.rgba(0, 0, 0, 0.30)
+                }
+
+                RoundedCardMedia {
+                    anchors.fill: parent
+                    itemData: colCard.itemData
+                    focused: colCard.isCenter
+                    allowHiRes: colCard.allowHiRes
+                    allowAnim: colCard.valid && colCard.isCenter
+                    activeStage: collectionStage.visible
+                    animTier: 1
+                    radius: views.sliceRoundCorners ? 14 : 0
+                    decodeW: 960
+                    decodeH: 540
+                    dimOpacity: Math.max(0.0, (1.0 - colCard.focusAmt) * (Math.min(0.42, 0.14 + Math.max(0.0, -colCard.relPos) * 0.07) - 0.14 * colCard.hoverAmt))
+                    borderWidth: 1.0 + 1.4 * colCard.focusAmt + 0.4 * colCard.hoverAmt * (1.0 - colCard.focusAmt)
+                    borderColor: colCard.focusAmt > 0.55
+                        ? (colCard.isCur ? views.wallpapers.settings.accentColor : Qt.alpha("#FFFFFF", 0.94))
+                        : (colHover.containsMouse ? Qt.alpha("#FFFFFF", 0.65) : Qt.alpha("#FFFFFF", 0.20))
+                }
+
+                readonly property real badgeAlpha: views.clamp01((focusAmt - 0.62) / 0.34)
+                Rectangle {
+                    opacity: colCard.badgeAlpha
+                    visible: opacity > 0.01 && views.itemBadgeText(colCard.itemData) !== ""
+                    anchors.left: parent.left; anchors.leftMargin: 14
+                    anchors.top: parent.top; anchors.topMargin: 12
+                    height: 22; width: colBadgeTxt.implicitWidth + 14; radius: 7
+                    color: Qt.alpha("#090B12", 0.82); border.width: 1; border.color: Qt.alpha("#FFFFFF", 0.16)
+                    Text { id: colBadgeTxt; anchors.centerIn: parent; text: views.itemBadgeText(colCard.itemData); color: "#FFFFFF"; font: views.wallpapers.settings.popupMicroFont }
+                }
+
+                Rectangle {
+                    opacity: colCard.badgeAlpha
+                    visible: opacity > 0.01 && views.itemIsLiveWe(colCard.itemData)
+                    anchors.right: parent.right; anchors.rightMargin: 14
+                    anchors.top: parent.top; anchors.topMargin: 12
+                    height: 22; width: colLiveRow.implicitWidth + 14; radius: 11
+                    color: Qt.alpha("#090B12", 0.82); border.width: 1; border.color: Qt.alpha(views.wallpapers.settings.accentColor, 0.65)
+                    Row {
+                        id: colLiveRow; anchors.centerIn: parent; spacing: 5
+                        Rectangle { anchors.verticalCenter: parent.verticalCenter; width: 6; height: 6; radius: 3; color: views.wallpapers.settings.accentColor }
+                        Text { anchors.verticalCenter: parent.verticalCenter; text: qsTr("LIVE"); color: "#FFFFFF"; font: views.wallpapers.settings.popupMicroFont }
+                    }
+                }
+
+                Rectangle {
+                    opacity: colCard.badgeAlpha
+                    visible: opacity > 0.01 && colCard.isCur
+                    anchors.left: parent.left; anchors.leftMargin: 14
+                    anchors.bottom: parent.bottom; anchors.bottomMargin: 12
+                    height: 24; width: colActTxt.implicitWidth + 16; radius: 7
+                    color: views.wallpapers.settings.accentColor
+                    Text { id: colActTxt; anchors.centerIn: parent; text: qsTr("✓ Active"); color: views.wallpapers.settings.textOnAccentColor; font: views.wallpapers.settings.popupMicroFont }
+                }
+
+                MouseArea {
+                    id: colHover
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    acceptedButtons: Qt.LeftButton | Qt.RightButton
+                    cursorShape: Qt.PointingHandCursor
+                    onEntered: {
+                        if (colCard.valid && colCard.itemIdx >= 0)
+                            views.hoverIndex(colCard.itemIdx)
+                    }
+                    onClicked: mouse => {
+                        if (!colCard.valid || !colCard.itemData)
+                            return
+                        if (mouse.button === Qt.RightButton) {
+                            views.selectIndex(colCard.itemIdx)
+                            const pt = mapToGlobal(mouse.x, mouse.y)
+                            views.openContextMenu(colCard.itemData, pt.x, pt.y)
+                            return
+                        }
+                        if (colCard.isCenter)
+                            views.activateItem(colCard.itemData)
+                        else
+                            views.selectIndex(colCard.itemIdx)
                     }
                 }
             }

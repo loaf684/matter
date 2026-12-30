@@ -36,11 +36,23 @@ public static class YasbSleepScreen {
             if ((GetAsyncKeyState(vk) & 0x8000) != 0)
                 return true;
         }
+        for (int vk = 0x21; vk <= 0x2E; vk++) {
+            if ((GetAsyncKeyState(vk) & 0x8000) != 0)
+                return true;
+        }
         for (int vk = 0x30; vk <= 0x5A; vk++) {
             if ((GetAsyncKeyState(vk) & 0x8000) != 0)
                 return true;
         }
+        for (int vk = 0x60; vk <= 0x6F; vk++) {
+            if ((GetAsyncKeyState(vk) & 0x8000) != 0)
+                return true;
+        }
         for (int vk = 0x70; vk <= 0x87; vk++) {
+            if ((GetAsyncKeyState(vk) & 0x8000) != 0)
+                return true;
+        }
+        for (int vk = 0xBA; vk <= 0xDF; vk++) {
             if ((GetAsyncKeyState(vk) & 0x8000) != 0)
                 return true;
         }

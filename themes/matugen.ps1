@@ -191,7 +191,9 @@ if ($SyncCurrent -and -not $Force -and (Test-Path -LiteralPath $out)) {
         $existing = [System.IO.File]::ReadAllText($out, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
         $existingImg = Normalize-ImagePath $existing.image
         $targetImg = Normalize-ImagePath $Image
-        if ($existingImg -and $existingImg -eq $targetImg -and $existing.colors.primary.dark.color) {
+        $imgMtime = (Get-Item -LiteralPath $Image).LastWriteTimeUtc
+        $outMtime = (Get-Item -LiteralPath $out).LastWriteTimeUtc
+        if ($existingImg -and $existingImg -eq $targetImg -and $existing.colors.primary.dark.color -and $imgMtime -le $outMtime) {
             return
         }
     } catch {}

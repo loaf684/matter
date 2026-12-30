@@ -229,8 +229,8 @@ Item {
     }
 
     readonly property string edge: bar.edge
-    readonly property bool pluggedIn: battery.available && battery.data.pluggedIn
-    readonly property bool charging: battery.available && battery.data.charging
+    readonly property bool pluggedIn: !battery.available || !!(battery.data && battery.data.pluggedIn)
+    readonly property bool charging: battery.available && !!(battery.data && battery.data.charging)
     readonly property string powerModeId: pluggedIn ? PowerModes.acModeId : PowerModes.dcModeId
     readonly property int powerModeIndex: {
         const modes = PowerModes.modes
@@ -429,7 +429,7 @@ Item {
                 panel.runNight(pending[0], pending[1])
                 return
             }
-            if (nightProc.data) {
+            if (nightProc.data && !nightSlider.pressed) {
                 panel.nightOn = !!nightProc.data.enabled
                 if (typeof nightProc.data.intensity === "number" && nightProc.data.intensity >= 0)
                     panel.nightIntensity = nightProc.data.intensity
@@ -729,7 +729,15 @@ Item {
                                 wheelStep: 5
                                 value: panel.nightIntensity
                                 dimmed: !panel.nightOn
-                                onMoved: panel.nightIntensity = Math.round(value)
+                                onMoved: {
+                                    const v = Math.round(value)
+                                    panel.nightIntensity = v
+                                    if (!pressed) {
+                                        if (!panel.nightOn && v > 0)
+                                            panel.nightOn = true
+                                        panel.runNight(panel.nightOn ? 1 : 0, v)
+                                    }
+                                }
                                 onPressedChanged: {
                                     if (!pressed) {
                                         const v = Math.round(value)

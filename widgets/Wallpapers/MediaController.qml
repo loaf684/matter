@@ -159,6 +159,11 @@ Item {
     property int pwReqId: 0
     property int pwDetailReqId: 0
     property var pwReqMeta: ({})
+    property var pwPendingFeed: null
+    property var pwPendingCreators: null
+    property var pwPendingTags: null
+    property var pwPendingProfile: null
+    property var pwPendingProfilePosts: null
 
     // ── Booru (Danbooru) State ──
     property bool dbLoggedIn: false
@@ -221,6 +226,9 @@ Item {
     property string pwDetailTargetKey: ""
     property var pwDetailPending: null
     property var dbReqMeta: ({})
+    property var dbPendingFeed: null
+    property var dbPendingPools: null
+    property var dbPendingArtists: null
 
     // Download / Wallpaper status & multi-attachment batch queue
     property bool downloadingFile: false
@@ -747,11 +755,16 @@ Item {
             return
         ensureBridge(() => {
             const rid = ++pwReqId
-            pwReqMeta[rid] = { append: !!append, offset: Math.max(0, offset) }
             pwLoading = true
             pwError = ""
             pwLoadedFeedTab = "posts"
             if (!append) pwFeedResetRev++
+            if (pwFeedProc.running) {
+                pwPendingFeed = { kind: "posts", offset: Math.max(0, offset), append: !!append }
+                return
+            }
+            pwPendingFeed = null
+            pwReqMeta[rid] = { append: !!append, offset: Math.max(0, offset) }
             const args = [bridgePath, "pw-posts", "--o", `${Math.max(0, offset)}`]
             if (pwQuery.trim() !== "")
                 args.push("--q", toBase64Utf8(pwQuery.trim()))
@@ -774,11 +787,16 @@ Item {
             return
         ensureBridge(() => {
             const rid = ++pwReqId
-            pwReqMeta[rid] = { append: !!append, offset: Math.max(0, offset) }
             pwLoading = true
             pwError = ""
             pwLoadedFeedTab = "popular"
             if (!append) pwFeedResetRev++
+            if (pwFeedProc.running) {
+                pwPendingFeed = { kind: "popular", offset: Math.max(0, offset), append: !!append }
+                return
+            }
+            pwPendingFeed = null
+            pwReqMeta[rid] = { append: !!append, offset: Math.max(0, offset) }
             const args = [bridgePath, "pw-popular", "--period", pwPopPeriod || "recent", "--o", `${Math.max(0, offset)}`]
             const effDate = pwPopDate.trim() !== "" ? pwPopDate.trim() : pwPopResolvedDate.trim()
             if (effDate !== "" && (pwPopPeriod || "recent") !== "recent")
@@ -794,9 +812,16 @@ Item {
     }
 
     function pwFetchCreators(page: int, append: bool, refresh: bool) {
+        if (append && (pwCreatorsLoading || pwCreatorsProc.running))
+            return
         ensureBridge(() => {
             pwCreatorsLoading = true
             pwError = ""
+            if (pwCreatorsProc.running) {
+                pwPendingCreators = { page: Math.max(1, page), append: !!append, refresh: !!refresh }
+                return
+            }
+            pwPendingCreators = null
             const args = [
                 bridgePath, "pw-creators",
                 "--sort", pwCreatorSort || "favorited",
@@ -813,7 +838,7 @@ Item {
                 args.push("--hide-creators", hid)
             if (refresh)
                 args.push("--refresh")
-            pwCreatorsProc.appendMode = append
+            pwCreatorsProc.appendMode = !!append
             pwCreatorsProc.command = args
             pwCreatorsProc.run()
         })
@@ -822,6 +847,11 @@ Item {
     function pwFetchTags(filterQ: string) {
         ensureBridge(() => {
             pwTagsLoading = true
+            if (pwTagsProc.running) {
+                pwPendingTags = String(filterQ || "")
+                return
+            }
+            pwPendingTags = null
             const args = [bridgePath, "pw-tags", "--limit", "150"]
             if (filterQ && filterQ.trim() !== "")
                 args.push("--q", toBase64Utf8(filterQ.trim()))
@@ -856,14 +886,21 @@ Item {
         pwProfileSubTab = "posts"
         pwProfileLoading = true
         ensureBridge(() => {
-            pwProfileProc.command = [bridgePath, "pw-creator-profile", "--service", svc, "--id", cid]
-            pwProfileProc.run()
+            if (pwProfileProc.running) {
+                pwPendingProfile = { service: svc, id: cid }
+            } else {
+                pwPendingProfile = null
+                pwProfileProc.command = [bridgePath, "pw-creator-profile", "--service", svc, "--id", cid]
+                pwProfileProc.run()
+            }
             pwFetchCreatorPosts(0, false)
         })
     }
 
     function pwCloseCreator() {
         pwProfile = null
+        pwPendingProfile = null
+        pwPendingProfilePosts = null
         pwProfileLoading = false
         pwProfilePosts = []
         pwProfileTags = []
@@ -877,8 +914,17 @@ Item {
     function pwFetchCreatorPosts(offset: int, append: bool) {
         if (!pwProfile)
             return
+        if (append && (pwProfileLoading || pwProfilePostsProc.running))
+            return
         ensureBridge(() => {
+            if (!pwProfile)
+                return
             pwProfileLoading = true
+            if (pwProfilePostsProc.running) {
+                pwPendingProfilePosts = { offset: Math.max(0, offset), append: !!append }
+                return
+            }
+            pwPendingProfilePosts = null
             const args = [
                 bridgePath, "pw-creator-posts",
                 "--service", pwProfile.service,
@@ -889,7 +935,7 @@ Item {
                 args.push("--tag", toBase64Utf8(pwProfileTag))
             else if (pwProfileQuery.trim() !== "")
                 args.push("--q", toBase64Utf8(pwProfileQuery.trim()))
-            pwProfilePostsProc.appendMode = append
+            pwProfilePostsProc.appendMode = !!append
             pwProfilePostsProc.targetKey = pwProfile.key
             pwProfilePostsProc.command = args
             pwProfilePostsProc.run()
@@ -1217,10 +1263,15 @@ Item {
             return
         ensureBridge(() => {
             const rid = ++dbReqId
-            dbReqMeta[rid] = { append: !!append, page: Math.max(1, page) }
             dbLoading = true
             dbError = ""
             if (!append) dbFeedResetRev++
+            if (dbFeedProc.running) {
+                dbPendingFeed = { kind: "posts", page: Math.max(1, page), append: !!append }
+                return
+            }
+            dbPendingFeed = null
+            dbReqMeta[rid] = { append: !!append, page: Math.max(1, page) }
             const tags = dbBuildTagQuery()
             const args = [bridgePath, "db-posts", "--page", `${Math.max(1, page)}`, "--limit", "40"]
             if (tags !== "")
@@ -1241,10 +1292,15 @@ Item {
             return
         ensureBridge(() => {
             const rid = ++dbReqId
-            dbReqMeta[rid] = { append: isAppend, page: effPage }
             dbLoading = true
             dbError = ""
             if (!isAppend) dbFeedResetRev++
+            if (dbFeedProc.running) {
+                dbPendingFeed = { kind: "popular", page: effPage, append: isAppend }
+                return
+            }
+            dbPendingFeed = null
+            dbReqMeta[rid] = { append: isAppend, page: effPage }
             const args = [bridgePath, "db-popular", "--kind", dbPopKind || "popular", "--scale", dbPopScale || "day", "--page", `${effPage}`, "--limit", "40"]
             if (dbPopDate.trim() !== "")
                 args.push("--date", dbPopDate.trim())
@@ -1381,24 +1437,38 @@ Item {
     }
 
     function dbFetchPools(q: string, page: int, append: bool) {
+        if (append && (dbPoolsLoading || dbPoolsProc.running))
+            return
         ensureBridge(() => {
             dbPoolsLoading = true
+            if (dbPoolsProc.running) {
+                dbPendingPools = { q: String(q || ""), page: Math.max(1, page), append: !!append }
+                return
+            }
+            dbPendingPools = null
             const args = [bridgePath, "db-pools", "--page", `${Math.max(1, page)}`, "--limit", "30"]
             if (q && q.trim() !== "")
                 args.push("--q", toBase64Utf8(q.trim()))
-            dbPoolsProc.appendMode = append
+            dbPoolsProc.appendMode = !!append
             dbPoolsProc.command = args
             dbPoolsProc.run()
         })
     }
 
     function dbFetchArtists(q: string, page: int, append: bool) {
+        if (append && (dbArtistsLoading || dbArtistsProc.running))
+            return
         ensureBridge(() => {
             dbArtistsLoading = true
+            if (dbArtistsProc.running) {
+                dbPendingArtists = { q: String(q || ""), page: Math.max(1, page), append: !!append }
+                return
+            }
+            dbPendingArtists = null
             const args = [bridgePath, "db-artists", "--page", `${Math.max(1, page)}`, "--limit", "36"]
             if (q && q.trim() !== "")
                 args.push("--q", toBase64Utf8(q.trim()))
-            dbArtistsProc.appendMode = append
+            dbArtistsProc.appendMode = !!append
             dbArtistsProc.command = args
             dbArtistsProc.run()
         })
@@ -1801,15 +1871,28 @@ Item {
         format: "json"
         timeout: 25000
         onFailed: {
+            delete media.pwReqMeta[reqId]
+            if (media.pwPendingFeed !== null) {
+                const next = media.pwPendingFeed
+                media.pwPendingFeed = null
+                Qt.callLater(() => next.kind === "popular" ? media.pwFetchPopular(next.offset, next.append) : media.pwFetchPosts(next.offset, next.append))
+                return
+            }
             if (reqId !== media.pwReqId) return
             media.pwLoading = false
             media.pwError = qsTr("Failed to load Pawchive posts.")
         }
         onFinished: {
-            if (reqId !== media.pwReqId) return
             const meta = media.pwReqMeta[reqId]
-            const isAppend = meta ? !!meta.append : !!appendMode
             delete media.pwReqMeta[reqId]
+            if (media.pwPendingFeed !== null) {
+                const next = media.pwPendingFeed
+                media.pwPendingFeed = null
+                Qt.callLater(() => next.kind === "popular" ? media.pwFetchPopular(next.offset, next.append) : media.pwFetchPosts(next.offset, next.append))
+                return
+            }
+            if (reqId !== media.pwReqId) return
+            const isAppend = meta ? !!meta.append : !!appendMode
             const d = pwFeedProc.data
             if (!d || !d.ok) {
                 media.pwError = (d && d.error) ? d.error : qsTr("Failed to load Pawchive.")
@@ -1863,10 +1946,22 @@ Item {
         format: "json"
         timeout: 45000
         onFailed: {
+            if (media.pwPendingCreators !== null) {
+                const next = media.pwPendingCreators
+                media.pwPendingCreators = null
+                Qt.callLater(() => media.pwFetchCreators(next.page, next.append, next.refresh))
+                return
+            }
             media.pwCreatorsLoading = false
             media.pwError = qsTr("Failed to load Pawchive creators.")
         }
         onFinished: {
+            if (media.pwPendingCreators !== null) {
+                const next = media.pwPendingCreators
+                media.pwPendingCreators = null
+                Qt.callLater(() => media.pwFetchCreators(next.page, next.append, next.refresh))
+                return
+            }
             media.pwCreatorsLoading = false
             const d = pwCreatorsProc.data
             if (!d || !d.ok) {
@@ -1900,8 +1995,22 @@ Item {
         id: pwTagsProc
         format: "json"
         timeout: 20000
-        onFailed: media.pwTagsLoading = false
+        onFailed: {
+            if (media.pwPendingTags !== null) {
+                const nextQ = media.pwPendingTags
+                media.pwPendingTags = null
+                Qt.callLater(() => media.pwFetchTags(nextQ))
+                return
+            }
+            media.pwTagsLoading = false
+        }
         onFinished: {
+            if (media.pwPendingTags !== null) {
+                const nextQ = media.pwPendingTags
+                media.pwPendingTags = null
+                Qt.callLater(() => media.pwFetchTags(nextQ))
+                return
+            }
             media.pwTagsLoading = false
             const d = pwTagsProc.data
             if (d && d.ok)
@@ -1913,6 +2022,19 @@ Item {
         id: pwProfileProc
         format: "json"
         timeout: 25000
+        onFailed: {
+            if (media.pwPendingProfile !== null && media.pwProfile !== null) {
+                const next = media.pwPendingProfile
+                media.pwPendingProfile = null
+                Qt.callLater(() => {
+                    if (!media.pwProfile || media.bridgePath === "") return
+                    pwProfileProc.command = [media.bridgePath, "pw-creator-profile", "--service", next.service, "--id", next.id]
+                    pwProfileProc.run()
+                })
+            } else {
+                media.pwPendingProfile = null
+            }
+        }
         onFinished: {
             const d = pwProfileProc.data
             if (d && d.ok && d.profile && media.pwProfile && media.pwProfile.key === d.profile.key) {
@@ -1921,6 +2043,17 @@ Item {
                 media.pwProfileLinks = media.toJsArray(d.links)
                 media.pwProfileAnnouncements = media.toJsArray(d.announcements)
                 media.pwProfileFancards = media.toJsArray(d.fancards)
+            }
+            if (media.pwPendingProfile !== null && media.pwProfile !== null) {
+                const next = media.pwPendingProfile
+                media.pwPendingProfile = null
+                Qt.callLater(() => {
+                    if (!media.pwProfile || media.bridgePath === "") return
+                    pwProfileProc.command = [media.bridgePath, "pw-creator-profile", "--service", next.service, "--id", next.id]
+                    pwProfileProc.run()
+                })
+            } else {
+                media.pwPendingProfile = null
             }
         }
     }
@@ -1933,10 +2066,24 @@ Item {
         format: "json"
         timeout: 28000
         onFailed: {
+            if (media.pwPendingProfilePosts !== null && media.pwProfile !== null) {
+                const next = media.pwPendingProfilePosts
+                media.pwPendingProfilePosts = null
+                Qt.callLater(() => media.pwFetchCreatorPosts(next.offset, next.append))
+                return
+            }
+            media.pwPendingProfilePosts = null
             if (!media.pwProfile || media.pwProfile.key === targetKey)
                 media.pwProfileLoading = false
         }
         onFinished: {
+            if (media.pwPendingProfilePosts !== null && media.pwProfile !== null) {
+                const next = media.pwPendingProfilePosts
+                media.pwPendingProfilePosts = null
+                Qt.callLater(() => media.pwFetchCreatorPosts(next.offset, next.append))
+                return
+            }
+            media.pwPendingProfilePosts = null
             if (!media.pwProfile || media.pwProfile.key !== targetKey) {
                 if (!media.pwProfile)
                     media.pwProfileLoading = false
@@ -2156,15 +2303,28 @@ Item {
         format: "json"
         timeout: 25000
         onFailed: {
+            delete media.dbReqMeta[reqId]
+            if (media.dbPendingFeed !== null) {
+                const next = media.dbPendingFeed
+                media.dbPendingFeed = null
+                Qt.callLater(() => next.kind === "popular" ? media.dbFetchPopular(next.page, next.append) : media.dbFetchPosts(next.page, next.append))
+                return
+            }
             if (reqId !== media.dbReqId) return
             media.dbLoading = false
             media.dbError = qsTr("Failed to connect to Booru — check Auto DNS or host settings.")
         }
         onFinished: {
-            if (reqId !== media.dbReqId) return
             const meta = media.dbReqMeta[reqId]
-            const isAppend = meta ? !!meta.append : !!appendMode
             delete media.dbReqMeta[reqId]
+            if (media.dbPendingFeed !== null) {
+                const next = media.dbPendingFeed
+                media.dbPendingFeed = null
+                Qt.callLater(() => next.kind === "popular" ? media.dbFetchPopular(next.page, next.append) : media.dbFetchPosts(next.page, next.append))
+                return
+            }
+            if (reqId !== media.dbReqId) return
+            const isAppend = meta ? !!meta.append : !!appendMode
             const d = dbFeedProc.data
             if (!d || !d.ok) {
                 media.dbError = (d && d.error) ? d.error : qsTr("Booru request failed.")
@@ -2344,8 +2504,22 @@ Item {
 
         format: "json"
         timeout: 20000
-        onFailed: media.dbPoolsLoading = false
+        onFailed: {
+            if (media.dbPendingPools !== null) {
+                const next = media.dbPendingPools
+                media.dbPendingPools = null
+                Qt.callLater(() => media.dbFetchPools(next.q, next.page, next.append))
+                return
+            }
+            media.dbPoolsLoading = false
+        }
         onFinished: {
+            if (media.dbPendingPools !== null) {
+                const next = media.dbPendingPools
+                media.dbPendingPools = null
+                Qt.callLater(() => media.dbFetchPools(next.q, next.page, next.append))
+                return
+            }
             media.dbPoolsLoading = false
             const d = dbPoolsProc.data
             if (d && d.ok) {
@@ -2378,8 +2552,22 @@ Item {
 
         format: "json"
         timeout: 20000
-        onFailed: media.dbArtistsLoading = false
+        onFailed: {
+            if (media.dbPendingArtists !== null) {
+                const next = media.dbPendingArtists
+                media.dbPendingArtists = null
+                Qt.callLater(() => media.dbFetchArtists(next.q, next.page, next.append))
+                return
+            }
+            media.dbArtistsLoading = false
+        }
         onFinished: {
+            if (media.dbPendingArtists !== null) {
+                const next = media.dbPendingArtists
+                media.dbPendingArtists = null
+                Qt.callLater(() => media.dbFetchArtists(next.q, next.page, next.append))
+                return
+            }
             media.dbArtistsLoading = false
             const d = dbArtistsProc.data
             if (d && d.ok) {

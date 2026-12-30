@@ -879,6 +879,7 @@ def load_source_bgr(image_path: str):
 
     # Skip near-black fade-in frame 0 on animated WE GIFs
     if is_gif and bgr is not None and float(bgr.mean()) < 10.0:
+        cap = None
         try:
             cap = cv2.VideoCapture(image_path)
             if cap.isOpened():
@@ -888,9 +889,14 @@ def load_source_bgr(image_path: str):
                     ret, f = cap.read()
                     if ret and f is not None and float(f.mean()) >= 10.0:
                         bgr = f
-                cap.release()
         except Exception:
             pass
+        finally:
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
 
     if bgr is None:
         from PIL import Image, ImageOps
@@ -2358,7 +2364,7 @@ def cmd_prepare(
     return result
 
 
-def _find_active_wpe_hwnd():
+def _find_active_wpe_hwnd(bbox=None):
     """Return (hwnd, left, top, w, h) for active desktop Wallpaper Engine child window, or None."""
     try:
         import ctypes
@@ -2385,7 +2391,15 @@ def _find_active_wpe_hwnd():
                 w = rect.right - rect.left
                 h = rect.bottom - rect.top
                 if w >= 640 and h >= 360:
-                    found.append((w * h, int(hwnd), rect.left, rect.top, w, h))
+                    overlap = 0
+                    if bbox is not None:
+                        ix0 = max(rect.left, bbox[0])
+                        iy0 = max(rect.top, bbox[1])
+                        ix1 = min(rect.right, bbox[2])
+                        iy1 = min(rect.bottom, bbox[3])
+                        if ix1 > ix0 and iy1 > iy0:
+                            overlap = (ix1 - ix0) * (iy1 - iy0)
+                    found.append((overlap, w * h, int(hwnd), rect.left, rect.top, w, h))
             return True
 
         child_cb = WNDENUMPROC(check_child)
@@ -2401,7 +2415,7 @@ def _find_active_wpe_hwnd():
         if not found:
             return None
         found.sort(reverse=True)
-        _, hwnd, left, top, w, h = found[0]
+        _, _, hwnd, left, top, w, h = found[0]
         return (hwnd, left, top, w, h)
     except Exception:
         return None
@@ -2500,7 +2514,7 @@ def _printwindow_hwnd_to_pil(hwnd, crop_box=None):
         return None
 
 
-def _try_printwindow_wpe(wpe_info=None):
+def _try_printwindow_wpe(wpe_info=None, bbox=None):
     """Capture Wallpaper Engine's live desktop frame (zero YASB bar / zero desktop icons!).
     On Windows 11 24H2+, PrintWindow on child WPEDesktop* windows returns black, whereas
     their parent WorkerW (behind SHELLDLL_DefView) and CEF's `Intermediate D3D Window` work cleanly.
@@ -2509,11 +2523,25 @@ def _try_printwindow_wpe(wpe_info=None):
         import ctypes
         import ctypes.wintypes as wintypes
 
-        info = wpe_info if wpe_info is not None else _find_active_wpe_hwnd()
+        info = wpe_info if wpe_info is not None else _find_active_wpe_hwnd(bbox=bbox)
         if not info:
             return None
         wpe_hwnd, wpe_l, wpe_t, wpe_w, wpe_h = info
         user32, _, _, _, WNDENUMPROC = _get_win32()
+
+        # Intersect the target monitor bbox (when given) with the WPE window rect
+        target_l, target_t, target_r, target_b = wpe_l, wpe_t, wpe_l + wpe_w, wpe_t + wpe_h
+        if bbox is not None:
+            ix0 = max(target_l, bbox[0])
+            iy0 = max(target_t, bbox[1])
+            ix1 = min(target_r, bbox[2])
+            iy1 = min(target_b, bbox[3])
+            if ix1 - ix0 >= 64 and iy1 - iy0 >= 64:
+                target_l, target_t, target_r, target_b = ix0, iy0, ix1, iy1
+
+        wpe_crop = None
+        if target_l > wpe_l or target_t > wpe_t or target_r < (wpe_l + wpe_w) or target_b < (wpe_t + wpe_h):
+            wpe_crop = (target_l - wpe_l, target_t - wpe_t, target_r - wpe_l, target_b - wpe_t)
 
         candidates = []
         par = user32.GetParent(wpe_hwnd)
@@ -2526,10 +2554,12 @@ def _try_printwindow_wpe(wpe_info=None):
                 if user32.GetWindowRect(par, ctypes.byref(prect)):
                     pw = prect.right - prect.left
                     ph = prect.bottom - prect.top
-                    rx = wpe_l - prect.left
-                    ry = wpe_t - prect.top
-                    if rx > 0 or ry > 0 or wpe_w < pw or wpe_h < ph:
-                        crop_box = (rx, ry, rx + wpe_w, ry + wpe_h)
+                    rx = target_l - prect.left
+                    ry = target_t - prect.top
+                    rw = target_r - target_l
+                    rh = target_b - target_t
+                    if rx > 0 or ry > 0 or rw < pw or rh < ph:
+                        crop_box = (rx, ry, rx + rw, ry + rh)
                 candidates.append((int(par), crop_box))
 
         d3d_children = []
@@ -2546,9 +2576,9 @@ def _try_printwindow_wpe(wpe_info=None):
 
         user32.EnumChildWindows(wpe_hwnd, WNDENUMPROC(find_d3d), 0)
         for ch in d3d_children:
-            candidates.append((ch, None))
+            candidates.append((ch, wpe_crop))
 
-        candidates.append((wpe_hwnd, None))
+        candidates.append((wpe_hwnd, wpe_crop))
 
         for cand_hwnd, crop_box in candidates:
             im = _printwindow_hwnd_to_pil(cand_hwnd, crop_box=crop_box)
@@ -2658,9 +2688,9 @@ def cmd_capture(out_path: str, bbox_str: str = "", no_static: bool = False) -> d
         # 1) Prefer direct WPELiveWallpaper / parent WorkerW capture when WE is active (zero YASB bar, zero open apps!)
         # 2) Only read Windows' Registry / TranscodedWallpaper static file when WE is NOT active (and no_static is False) —
         #    otherwise a PrintWindow hiccup on WE would show the stale last static wallpaper instead of the live WE frame!
-        wpe_info = _find_active_wpe_hwnd()
+        wpe_info = _find_active_wpe_hwnd(bbox=bbox)
         source_kind = ""
-        img = _try_printwindow_wpe(wpe_info) if wpe_info is not None else None
+        img = _try_printwindow_wpe(wpe_info, bbox=bbox) if wpe_info is not None else None
         if img is not None:
             source_kind = "wpe"
         elif not no_static and wpe_info is None:

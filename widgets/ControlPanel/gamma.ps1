@@ -101,6 +101,7 @@ if ($Watchdog) {
     return
 }
 
+$Level = [math]::Max(0, [math]::Min(100, $Level))
 $scale = 1.0 - ($Level / 100.0) * $Max
 [YasbGamma]::SetLevel($scale)
 

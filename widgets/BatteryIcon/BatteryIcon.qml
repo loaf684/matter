@@ -382,10 +382,21 @@ Item {
     function parseTimeouts(kind: string, text: string) {
         if (!text)
             return
-        const picked = info.pluggedIn ? text.match(/Current AC Power Setting Index:\s*0x([0-9a-f]+)/i) : text.match(/Current DC Power Setting Index:\s*0x([0-9a-f]+)/i)
-        if (!picked || !picked[1])
+        const isAc = !!(info && info.pluggedIn)
+        const picked = isAc ? text.match(/Current AC Power Setting Index:\s*0x([0-9a-f]+)/i) : text.match(/Current DC Power Setting Index:\s*0x([0-9a-f]+)/i)
+        let hexVal = (picked && picked[1]) ? picked[1] : ""
+        if (!hexVal) {
+            const allHex = text.match(/:\s*0x([0-9a-f]+)/gi)
+            if (allHex && allHex.length >= 2) {
+                const raw = isAc ? allHex[allHex.length - 2] : allHex[allHex.length - 1]
+                const m = raw.match(/0x([0-9a-f]+)/i)
+                if (m && m[1])
+                    hexVal = m[1]
+            }
+        }
+        if (!hexVal)
             return
-        const secs = parseInt(picked[1], 16)
+        const secs = parseInt(hexVal, 16)
         const label = batteryIcon.formatSecs(secs)
         if (kind === "screen") {
             screenSecs = secs

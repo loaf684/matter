@@ -148,6 +148,7 @@ if ($Query -or ($Enabled -lt 0 -and $Intensity -lt 0)) {
 Backup-Once
 
 if ($Intensity -ge 0) {
+    $Intensity = [math]::Max(0, [math]::Min(100, $Intensity))
     $settings = Get-Blob $settingsPath
     $at = Find-Bytes $settings ([byte[]](0xcf, 0x28))
     if ($at -ge 0) {

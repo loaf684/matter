@@ -111,7 +111,8 @@ Item {
     property int activeTransitionDuration: settings.transitionDuration
     property var randomTransitionGroups: []
     property string lastRandomTransition: ""
-    property string viewMode: "slices" // Desktop preview style: "slices" | "carousel" | "radial" | "hex" | "wall" | "mosaic" | "coverflow"
+    readonly property var validViewModes: ["slices", "carousel", "radial", "hex", "wall", "mosaic", "coverflow", "depth", "hand", "sandy", "collection"]
+    property string viewMode: "slices" // Desktop preview style: "slices" | "carousel" | "radial" | "hex" | "wall" | "mosaic" | "coverflow" | "depth" | "hand" | "sandy" | "collection"
     property var desktopSources: ["gallery", "we", "favorites", "wallhaven", "we_workshop"]
     readonly property var desktopSourceOptions: ["gallery", "we", "favorites", "wallhaven", "we_workshop"]
     property int sliceSkew: 28
@@ -1060,10 +1061,7 @@ Item {
                 }
                 randomTransitionGroups = pickedG
             }
-            if (parsed.viewMode === "slices" || parsed.viewMode === "carousel"
-                || parsed.viewMode === "radial" || parsed.viewMode === "hex"
-                || parsed.viewMode === "wall" || parsed.viewMode === "mosaic"
-                || parsed.viewMode === "coverflow")
+            if (validViewModes.indexOf(parsed.viewMode) >= 0)
                 viewMode = parsed.viewMode
             else if (parsed.viewMode === "grid")
                 viewMode = "slices"
@@ -2170,6 +2168,7 @@ Item {
                 { id: "subject-scan", label: qsTr("Subject Scan") },
                 { id: "photo-cutout", label: qsTr("Photo Cutout") },
                 { id: "drawing", label: qsTr("Drawing / Sketch") },
+                { id: "edge-transition", label: qsTr("Edge Transition") },
                 { id: "slat-turn", label: qsTr("Slat Turn") },
                 { id: "crop-relay", label: qsTr("Crop Relay") },
                 { id: "sunlit-arcade", label: qsTr("Sunlit Arcade") },
@@ -2206,7 +2205,6 @@ Item {
                 { id: "glitch-displace", label: qsTr("Glitch Displace") },
                 { id: "parametric-glitch", label: qsTr("Parametric Glitch") },
                 { id: "static-fade", label: qsTr("Static Fade") },
-                { id: "edge-transition", label: qsTr("Edge Transition") },
                 { id: "flyeye", label: qsTr("Fly Eye") },
                 { id: "crazy-parametric", label: qsTr("Crazy Parametric") }
             ]
@@ -2411,6 +2409,14 @@ Item {
             return false
         }
         return m === "" || m === "auto" || m === "drawing" || m === "sketch" || m === "edge-transition"
+    }
+
+    function effectivePrewarmMode(): string {
+        if (activeTransition !== "random")
+            return activeTransition
+        if (modeNeedsSketch("random"))
+            return "random"
+        return "subject-scan"
     }
 
     function loadSubjectDiskIndex(force: bool) {
@@ -2622,7 +2628,7 @@ Item {
             subjectPrewarmBusy = true
             postSubjectWorkerPrepare(
                 next.path,
-                activeTransition,
+                effectivePrewarmMode(),
                 !!next.isAnimated,
                 next.title || "",
                 next.tags || "",
@@ -3097,7 +3103,7 @@ Item {
             ? String(
                 (transitionOverlay.holdingForNext && String(transitionOverlay.handoffHoldUrl || "") !== "")
                     ? transitionOverlay.handoffHoldUrl
-                    : ((transitionOverlay.progress >= 0.45 && String(transitionOverlay.newUrl || "") !== "") ? transitionOverlay.newUrl : (transitionOverlay.oldUrl || transitionOverlay.newUrl || ""))
+                    : ((!transitionOverlay.liveReveal && !transitionOverlay.awaitingLiveCommit && transitionOverlay.progress >= 0.45 && String(transitionOverlay.newUrl || "") !== "") ? transitionOverlay.newUrl : (transitionOverlay.oldUrl || transitionOverlay.newUrl || ""))
             )
             : ""
         const overlayOutPath = overlayOutUrl !== "" ? urlToWindowsPath(overlayOutUrl.split("?")[0].split("#")[0]) : ""
@@ -3186,13 +3192,21 @@ Item {
                     continueTransitionAfterOld(jobId)
                     return
                 }
-        desktopCaptureDelayTimer.scriptPath = script
-        desktopCaptureDelayTimer.capPath = capPath
-        desktopCaptureDelayTimer.jobId = jobId
-        desktopCaptureDelayTimer.noStatic = true
-        desktopCaptureDelayTimer.forLiveApply = false
-        desktopCaptureDelayTimer.interval = wasOpen ? 90 : 16
-        desktopCaptureDelayTimer.restart()
+                if (desktopCaptureProc.running && !(subjectWorkerPort > 0 && subjectWorkerToken !== "")) {
+                    if (weActivePreviewPath !== "" && FileStore.exists(weActivePreviewPath)) {
+                        pendingTransitionJob.oldPath = weActivePreviewPath
+                        pendingTransitionJob.oldIsStatic = false
+                    }
+                    continueTransitionAfterOld(jobId)
+                    return
+                }
+                desktopCaptureDelayTimer.scriptPath = script
+                desktopCaptureDelayTimer.capPath = capPath
+                desktopCaptureDelayTimer.jobId = jobId
+                desktopCaptureDelayTimer.noStatic = true
+                desktopCaptureDelayTimer.forLiveApply = false
+                desktopCaptureDelayTimer.interval = wasOpen ? 90 : 16
+                desktopCaptureDelayTimer.restart()
             })
             return
         }
@@ -3465,6 +3479,11 @@ Item {
         const directOldPath = hasValidStaticOld
             ? ((!needOrigPixels && galleryHdThumbForPath(staticOldFile)) || staticOldFile)
             : ((wasOverlayOpaque && overlayOutPath !== "" && FileStore.exists(overlayOutPath)) ? overlayOutPath : "")
+
+        if (wasOverlayOpaque && overlayOutUrl !== "" && directOldPath !== "")
+            transitionOverlay.holdForNextTransition(overlayOutUrl)
+        else if (transitionOverlay.active)
+            transitionOverlay.stopNow()
 
         const kindLabel = item.weType || item.type || ""
         const liveJob = {
@@ -3745,7 +3764,7 @@ Item {
             }, true, tagsText || "")
             return true
         }
-        return applyLocalStaticDirect(filePath, screen, true, false, 0)
+        return applyLocalStaticDirect(filePath, screen, closePreviewOnApply, false, 0)
     }
 
     // ── Matugen & Wallpaper Engine ──
@@ -5011,24 +5030,7 @@ Item {
             if (weWsCustomizableOnly)
                 args.push("--req-tag", "Customizable")
 
-            const ageE = weWsAgeBit(0)
-            const ageQ = weWsAgeBit(1)
-            const ageM = weWsAgeBit(2)
-            if (ageE && ageQ && ageM) {
-                // All ages enabled
-            } else if (ageE && ageQ && !ageM) {
-                args.push("--excl-tag", "Mature")
-            } else if (ageE && !ageQ && ageM) {
-                args.push("--excl-tag", "Questionable")
-            } else if (ageE && !ageQ && !ageM) {
-                args.push("--excl-tag", "Questionable", "--excl-tag", "Mature")
-            } else if (!ageE && ageQ && !ageM) {
-                args.push("--req-tag", "Questionable", "--excl-tag", "Mature")
-            } else if (!ageE && !ageQ && ageM) {
-                args.push("--req-tag", "Mature")
-            } else if (!ageE && ageQ && ageM) {
-                args.push("--req-group", "Questionable|Mature")
-            }
+            appendWeWsAgeArgs(args)
             weWsQueryProc.appendMode = append
             weWsQueryProc.targetPage = Math.max(1, page)
         }
@@ -5192,16 +5194,140 @@ Item {
         return `${r} ${g} ${b}`
     }
 
+    function appendWeWsAgeArgs(args: var) {
+        const ageE = weWsAgeBit(0)
+        const ageQ = weWsAgeBit(1)
+        const ageM = weWsAgeBit(2)
+        if (ageE && ageQ && ageM) {
+            // All ages enabled
+        } else if (ageE && ageQ && !ageM) {
+            args.push("--excl-tag", "Mature")
+        } else if (ageE && !ageQ && ageM) {
+            args.push("--excl-tag", "Questionable")
+        } else if (ageE && !ageQ && !ageM) {
+            args.push("--excl-tag", "Questionable", "--excl-tag", "Mature")
+        } else if (!ageE && ageQ && !ageM) {
+            args.push("--req-tag", "Questionable", "--excl-tag", "Mature")
+        } else if (!ageE && !ageQ && ageM) {
+            args.push("--req-tag", "Mature")
+        } else if (!ageE && ageQ && ageM) {
+            args.push("--req-group", "Questionable|Mature")
+        }
+    }
+
     function weEvalCondition(condStr: string, vals: var): bool {
         const raw = String(condStr || "").trim()
         if (raw === "")
             return true
         try {
-            const expr = raw.replace(/([A-Za-z0-9_]+)\.value/g, (_, key) => {
-                const v = vals ? vals[key] : undefined
-                return JSON.stringify(v === undefined ? false : v)
-            })
-            return !!Function('"use strict"; return (' + expr + ');')()
+            const toks = []
+            let i = 0
+            const n = raw.length
+            while (i < n) {
+                const ch = raw[i]
+                if (ch <= " ") { i++; continue }
+                const two = raw.slice(i, i + 2)
+                const three = raw.slice(i, i + 3)
+                if (three === "===" || three === "!==") {
+                    toks.push({ t: "op", v: three }); i += 3; continue
+                }
+                if (two === "&&" || two === "||" || two === "==" || two === "!=" || two === "<=" || two === ">=") {
+                    toks.push({ t: "op", v: two }); i += 2; continue
+                }
+                if (ch === "(" || ch === ")" || ch === "!" || ch === "<" || ch === ">" || ch === "+" || ch === "-") {
+                    toks.push({ t: "op", v: ch }); i++; continue
+                }
+                if (ch === '"' || ch === "'") {
+                    const q = ch; i++
+                    let s = ""
+                    while (i < n && raw[i] !== q) {
+                        if (raw[i] === "\\" && i + 1 < n) { i++; s += raw[i] }
+                        else s += raw[i]
+                        i++
+                    }
+                    if (i >= n) return true
+                    i++
+                    toks.push({ t: "val", v: s }); continue
+                }
+                if ((ch >= "0" && ch <= "9") || (ch === "." && i + 1 < n && raw[i + 1] >= "0" && raw[i + 1] <= "9")) {
+                    let j = i
+                    while (j < n && ((raw[j] >= "0" && raw[j] <= "9") || raw[j] === ".")) j++
+                    const num = Number(raw.slice(i, j))
+                    if (isNaN(num)) return true
+                    toks.push({ t: "val", v: num }); i = j; continue
+                }
+                if ((ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") || ch === "_") {
+                    let j = i
+                    while (j < n && ((raw[j] >= "A" && raw[j] <= "Z") || (raw[j] >= "a" && raw[j] <= "z") || (raw[j] >= "0" && raw[j] <= "9") || raw[j] === "_" || raw[j] === ".")) j++
+                    const id = raw.slice(i, j)
+                    if (id === "true") toks.push({ t: "val", v: true })
+                    else if (id === "false") toks.push({ t: "val", v: false })
+                    else if (id === "null") toks.push({ t: "val", v: null })
+                    else {
+                        const key = id.endsWith(".value") ? id.slice(0, -6) : id
+                        const v = vals ? vals[key] : undefined
+                        toks.push({ t: "val", v: v === undefined ? false : v })
+                    }
+                    i = j; continue
+                }
+                return true
+            }
+            let pos = 0
+            const peek = () => pos < toks.length ? toks[pos] : null
+            const matchOp = op => { const tk = peek(); if (tk && tk.t === "op" && tk.v === op) { pos++; return true } return false }
+            function parseOr() {
+                let left = parseAnd()
+                while (matchOp("||")) { const right = parseAnd(); left = left || right }
+                return left
+            }
+            function parseAnd() {
+                let left = parseEq()
+                while (matchOp("&&")) { const right = parseEq(); left = left && right }
+                return left
+            }
+            function parseEq() {
+                let left = parseRel()
+                while (true) {
+                    if (matchOp("===")) left = (left === parseRel())
+                    else if (matchOp("!==")) left = (left !== parseRel())
+                    else if (matchOp("==")) left = (left == parseRel())
+                    else if (matchOp("!=")) left = (left != parseRel())
+                    else break
+                }
+                return left
+            }
+            function parseRel() {
+                let left = parseUnary()
+                while (true) {
+                    if (matchOp("<=")) left = (left <= parseUnary())
+                    else if (matchOp(">=")) left = (left >= parseUnary())
+                    else if (matchOp("<")) left = (left < parseUnary())
+                    else if (matchOp(">")) left = (left > parseUnary())
+                    else break
+                }
+                return left
+            }
+            function parseUnary() {
+                if (matchOp("!")) return !parseUnary()
+                if (matchOp("-")) return -Number(parseUnary())
+                if (matchOp("+")) return +Number(parseUnary())
+                return parsePrimary()
+            }
+            function parsePrimary() {
+                if (matchOp("(")) {
+                    const v = parseOr()
+                    if (!matchOp(")")) throw new Error("unclosed paren")
+                    return v
+                }
+                const tk = peek()
+                if (!tk || tk.t !== "val") throw new Error("unexpected token")
+                pos++
+                return tk.v
+            }
+            const res = parseOr()
+            if (pos !== toks.length)
+                return true
+            return !!res
         } catch (e) {
             return true
         }
@@ -5489,7 +5615,7 @@ Item {
         scanWallpaperEngine()
         refreshLocalMtimes()
         triggerGalleryThumbWarm()
-        syncCurrentPalette()
+        syncCurrentPalette(false)
         Qt.callLater(createEdgeTrigger)
         desktopPickerBootWarmTimer.restart()
     }
@@ -5646,14 +5772,7 @@ Item {
         if (weWsApprovedOnly) args.push("--req-tag", "Approved")
         if (weWsAudioOnly) args.push("--req-tag", "Audio responsive")
         if (weWsCustomizableOnly) args.push("--req-tag", "Customizable")
-        if (weWsAgeMask !== "111") {
-            const ages = []
-            if (weWsAgeMask.charAt(0) === "1") ages.push("Everyone")
-            if (weWsAgeMask.charAt(1) === "1") ages.push("Questionable")
-            if (weWsAgeMask.charAt(2) === "1") ages.push("Mature")
-            if (ages.length === 1) args.push("--req-tag", ages[0])
-            else if (ages.length > 1) args.push("--req-group", ages.join("|"))
-        }
+        appendWeWsAgeArgs(args)
         desktopWeTrendProc.command = args
         desktopWeTrendProc.run()
     }
@@ -6011,7 +6130,7 @@ Item {
         id: paletteSyncTimer
 
         interval: 600
-        onTriggered: wallpapers.syncCurrentPalette()
+        onTriggered: wallpapers.syncCurrentPalette(false)
     }
 
     Timer {
@@ -6212,9 +6331,6 @@ Item {
             const targetJob = forLiveApply ? wallpapers.pendingLiveApplyJob : wallpapers.pendingTransitionJob
             if (!targetJob || targetJob.id !== jobId || scriptPath === "" || capPath === "")
                 return
-            desktopCaptureProc.outPath = capPath
-            desktopCaptureProc.jobId = jobId
-            desktopCaptureProc.forLiveApply = forLiveApply
             const scr = wallpapers.Screen
             let bboxStr = ""
             if (scr && scr.width > 0 && scr.height > 0) {
@@ -6227,10 +6343,28 @@ Item {
             }
             const capJid = jobId
             const capOut = capPath
+            const capScript = scriptPath
             const skipStatic = noStatic
             const isLiveTarget = forLiveApply
             const runCliCap = () => {
-                const cmd = ["python", "-B", scriptPath, "--capture", capOut]
+                const curJob = isLiveTarget ? wallpapers.pendingLiveApplyJob : wallpapers.pendingTransitionJob
+                if (!curJob || curJob.id !== capJid)
+                    return
+                if (desktopCaptureProc.running) {
+                    if (curJob.fromLiveWe && wallpapers.weActivePreviewPath !== "" && FileStore.exists(wallpapers.weActivePreviewPath)) {
+                        curJob.oldPath = wallpapers.weActivePreviewPath
+                        curJob.oldIsStatic = false
+                    }
+                    if (isLiveTarget)
+                        wallpapers.beginLiveWeHoldAndApply(capJid)
+                    else
+                        wallpapers.continueTransitionAfterOld(capJid)
+                    return
+                }
+                desktopCaptureProc.outPath = capOut
+                desktopCaptureProc.jobId = capJid
+                desktopCaptureProc.forLiveApply = isLiveTarget
+                const cmd = ["python", "-B", capScript, "--capture", capOut]
                 if (bboxStr !== "") {
                     cmd.push("--bbox")
                     cmd.push(bboxStr)
@@ -6940,9 +7074,10 @@ Item {
                 if (tok > 0) transitionOverlay.notifyCommitDone(tok)
             } else {
                 if (tok > 0) transitionOverlay.notifyCommitDone(tok)
+                if (queuedTok > 0 && queuedTok !== tok) transitionOverlay.notifyCommitDone(queuedTok)
             }
             if (syncAfter)
-                wallpapers.syncCurrentPalette()
+                wallpapers.syncCurrentPalette(false)
             if (autostartOffAfter) {
                 autostartOffAfter = false
                 if (wallpapers.intentKind === "static" && wallpapers.weGlobalSettings.autostart !== false)
@@ -6997,7 +7132,7 @@ Item {
         onFinished: {
             const d = weStaticSetProc.data
             if (d && d.ok)
-                wallpapers.syncCurrentPalette()
+                wallpapers.syncCurrentPalette(false)
         }
     }
 
@@ -7696,7 +7831,7 @@ Item {
             chargeAnim.restart()
             if (!wallpapers.desktopPicker)
                 Qt.callLater(wallpapers.prewarmDesktopPicker)
-            if (wallpapers.isFancyTransition(wallpapers.activeTransition))
+            if (wallpapers.transitionPoolNeedsPrep(wallpapers.activeTransition, ""))
                 wallpapers.ensureSubjectWorker(false)
         }
 
@@ -10594,7 +10729,7 @@ Item {
                     if (window.windowSurfaceMode === "manager") {
                         if (wallpapers.weInstalled && wallpapers.weRunning)
                             wallpapers.ensureLiveHost(false)
-                        if (wallpapers.isFancyTransition(wallpapers.activeTransition))
+                        if (wallpapers.transitionPoolNeedsPrep(wallpapers.activeTransition, ""))
                             wallpapers.ensureSubjectWorker(false)
                     }
                 }
@@ -12334,7 +12469,7 @@ Item {
                                                                     } else if (tn !== "Wallpaper") {
                                                                         if (!wallpapers.weWsGenreOn(tn)) {
                                                                             wallpapers.weWsGenresOff = (wallpapers.weWsGenresOff || []).filter(g => g !== tn)
-                                                                            wallpapers.saveConfig()
+                                                                            wallpapers.saveWallhavenConfig()
                                                                         }
                                                                         wallpapers.weWsQuery = tn
                                                                         searchInput.text = tn
@@ -17863,10 +17998,14 @@ Item {
                                                     Repeater {
                                                         model: [
                                                             { id: "slices", title: qsTr("Skewed Slices"), desc: qsTr("skwd-wall slanted parallelogram strip") },
-                                                            { id: "carousel", title: qsTr("Carousel Dock"), desc: qsTr("Straight rounded pill-sliver accordion") },
-                                                            { id: "radial", title: qsTr("Radial Fan"), desc: qsTr("Edge-to-edge pie-slice wheel & right hub") },
+                                                            { id: "depth", title: qsTr("Depth Stack"), desc: qsTr("skwd-wall receding depth row with parallax") },
+                                                            { id: "hand", title: qsTr("Card Hand"), desc: qsTr("skwd-wall fanned 3D playing-card arch") },
+                                                            { id: "sandy", title: qsTr("Sandy Stage"), desc: qsTr("skwd-wall hero showcase above skewed strip") },
+                                                            { id: "collection", title: qsTr("Collection Stack"), desc: qsTr("skwd-wall tilted 3D vertical card deck") },
                                                             { id: "hex", title: qsTr("Hex Grid"), desc: qsTr("Floating honeycomb tiles with optional arc") },
                                                             { id: "wall", title: qsTr("Floating Wall"), desc: qsTr("Borderless 16:9 card grid on desktop") },
+                                                            { id: "carousel", title: qsTr("Carousel Dock"), desc: qsTr("Straight rounded pill-sliver accordion") },
+                                                            { id: "radial", title: qsTr("Radial Fan"), desc: qsTr("Edge-to-edge pie-slice wheel & right hub") },
                                                             { id: "mosaic", title: qsTr("Voronoi Mosaic"), desc: qsTr("Asymmetric spotlight mosaic layout") },
                                                             { id: "coverflow", title: qsTr("3D Coverflow"), desc: qsTr("Tilted 3D perspective carousel") }
                                                         ]
@@ -17902,14 +18041,17 @@ Item {
                                                     }
                                                 }
 
-                                                // Slices-specific geometry presets (XS / S / M / L / XL, Skew, Rounded Corners)
+                                                // Slices & card-corner geometry controls
                                                 ColumnLayout {
                                                     visible: wallpapers.viewMode === "slices" || wallpapers.viewMode === "carousel"
+                                                        || wallpapers.viewMode === "depth" || wallpapers.viewMode === "hand"
+                                                        || wallpapers.viewMode === "sandy" || wallpapers.viewMode === "collection"
                                                     Layout.fillWidth: true; spacing: 10
 
                                                     Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: wallpapers.settings.dividerColor }
 
                                                     RowLayout {
+                                                        visible: wallpapers.viewMode === "slices" || wallpapers.viewMode === "carousel"
                                                         Layout.fillWidth: true; spacing: 10
                                                         Text { Layout.fillWidth: true; text: qsTr("Slice size preset"); color: wallpapers.settings.secondaryTextColor; font: wallpapers.settings.popupSmallFont }
                                                         Row {
@@ -17942,7 +18084,9 @@ Item {
                                                     }
 
                                                     RowLayout {
-                                                        visible: wallpapers.viewMode === "carousel"
+                                                        visible: wallpapers.viewMode === "carousel" || wallpapers.viewMode === "depth"
+                                                            || wallpapers.viewMode === "hand" || wallpapers.viewMode === "sandy"
+                                                            || wallpapers.viewMode === "collection"
                                                         Layout.fillWidth: true; spacing: 10
                                                         Text { Layout.fillWidth: true; text: qsTr("Rounded card corners"); color: wallpapers.settings.textColor; font: wallpapers.settings.popupSmallFont }
                                                         AccentSwitch { checked: wallpapers.sliceRoundCorners; onToggled: v => { wallpapers.sliceRoundCorners = v; wallpapers.saveFolders() } }

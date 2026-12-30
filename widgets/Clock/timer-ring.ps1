@@ -20,7 +20,10 @@ if ($Stop) {
         if ($targetRaw -and [int]::TryParse($targetRaw.Trim(), [ref]$targetPid) -and $targetPid -gt 0) {
             $proc = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
             if ($proc -and $proc.Name -eq 'powershell') {
-                Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+                $cmdLine = (Get-CimInstance Win32_Process -Filter "ProcessId=$targetPid" -ErrorAction SilentlyContinue).CommandLine
+                if (-not $cmdLine -or $cmdLine -like '*timer-ring.ps1*') {
+                    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+                }
             }
         }
         Remove-Item $pidPath -Force -ErrorAction SilentlyContinue
@@ -28,12 +31,18 @@ if ($Stop) {
     return
 }
 
-# One ringer at a time: if a live copy already holds the PID file, leave it be
+# One ringer at a time: if a live timer-ring copy already holds the PID file, leave it be
 if (Test-Path $pidPath) {
     $existingRaw = (Get-Content $pidPath -ErrorAction SilentlyContinue | Select-Object -First 1)
     $existingPid = 0
-    if ($existingRaw -and [int]::TryParse($existingRaw.Trim(), [ref]$existingPid) -and $existingPid -gt 0 -and (Get-Process -Id $existingPid -ErrorAction SilentlyContinue)) {
-        return
+    if ($existingRaw -and [int]::TryParse($existingRaw.Trim(), [ref]$existingPid) -and $existingPid -gt 0) {
+        $existingProc = Get-Process -Id $existingPid -ErrorAction SilentlyContinue
+        if ($existingProc -and $existingProc.Name -eq 'powershell') {
+            $existingCmd = (Get-CimInstance Win32_Process -Filter "ProcessId=$existingPid" -ErrorAction SilentlyContinue).CommandLine
+            if (-not $existingCmd -or $existingCmd -like '*timer-ring.ps1*') {
+                return
+            }
+        }
     }
 }
 

@@ -16,6 +16,8 @@ PopupWindow {
     required property var syncModel
     required property bool allowed
     required property bool peek
+    onAllowedChanged: if (!allowed) dismiss()
+    onPeekChanged: if (!peek) stopPeek()
     required property int previewDelay
     required property int previewWidth
     required property bool animation
@@ -311,6 +313,8 @@ PopupWindow {
     }
 
     function revealCards() {
+        if (!allowed || previewKey === "" || windows.length === 0)
+            return
         if (visible && previewAnimation.to === 1 && !hiding)
             return
         // A preview asked for again before the window hid keeps it

@@ -497,6 +497,8 @@ Label {
     }
 
     function toggleTimerRunning() {
+        timerEditing = false
+        timerEditDirty = false
         if (timerRunning) {
             timerRemainingSec = Math.max(0, Math.ceil((timerEndMs - Date.now()) / 1000))
             timerRunning = false
@@ -513,6 +515,7 @@ Label {
 
     function resetTimer() {
         stopRing()
+        timerEditing = false
         timerEditDirty = false
         timerRunning = false
         timerFinished = false
@@ -811,9 +814,10 @@ Label {
                             id: day
 
                             required property var model
-                            readonly property bool today: calendar.isToday(model.date)
-                            readonly property var holiday: clock.holidayOf(model.date)
-                            readonly property bool selected: clock.selectedDate !== null && clock.dateKey(clock.selectedDate) === clock.dateKey(model.date)
+                            readonly property date cellDate: new Date(model.year, model.month, model.day)
+                            readonly property bool today: calendar.isToday(cellDate)
+                            readonly property var holiday: clock.holidayOf(cellDate)
+                            readonly property bool selected: clock.selectedDate !== null && clock.dateKey(clock.selectedDate) === clock.dateKey(cellDate)
 
                             text: model.day
                             color: today ? clock.settings.todayTextColor : holiday ? (holiday[1] ? "#FFA940" : "#FF5F57") : clock.settings.popupTextColor
@@ -853,7 +857,7 @@ Label {
                                 height: 24
                                 radius: 12
                                 color: Qt.alpha(clock.settings.accentColor, 0.12)
-                                visible: !day.today && !day.selected && clock.hoverDate !== null && clock.dateKey(clock.hoverDate) === clock.dateKey(model.date)
+                                visible: !day.today && !day.selected && clock.hoverDate !== null && clock.dateKey(clock.hoverDate) === clock.dateKey(day.cellDate)
                                 z: -1
                             }
 
@@ -861,9 +865,9 @@ Label {
                                 anchors.fill: parent
                                 hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
-                                onClicked: clock.selectedDate = model.date
-                                onEntered: clock.hoverDate = model.date
-                                onExited: if (clock.hoverDate && clock.dateKey(clock.hoverDate) === clock.dateKey(model.date))
+                                onClicked: clock.selectedDate = day.cellDate
+                                onEntered: clock.hoverDate = day.cellDate
+                                onExited: if (clock.hoverDate && clock.dateKey(clock.hoverDate) === clock.dateKey(day.cellDate))
                                     clock.hoverDate = null
                             }
                         }

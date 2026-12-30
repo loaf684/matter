@@ -135,7 +135,8 @@ if (-not $SkipFonts) {
 
     $nativeFontApi = $false
     try {
-        Add-Type -TypeDefinition @"
+        if (-not ("MatterFontNative" -as [type])) {
+            Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 public static class MatterFontNative {
@@ -144,8 +145,9 @@ public static class MatterFontNative {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern IntPtr SendMessageTimeoutW(IntPtr hWnd, uint Msg, UIntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
 }
-"@ -ErrorAction SilentlyContinue
-        $nativeFontApi = $true
+"@ -ErrorAction Stop
+        }
+        $nativeFontApi = [bool]("MatterFontNative" -as [type])
     } catch {}
 
     $installedCount = 0
@@ -313,7 +315,13 @@ if ($yasbExe) {
             Write-Step "Stopping YASB before updating helpers"
             $yasbcCmd = Get-Command yasbc -ErrorAction SilentlyContinue
             if ($yasbcCmd) {
-                & $yasbcCmd.Source stop 2>$null | Out-Null
+                $prevStopEap = $ErrorActionPreference
+                try {
+                    $ErrorActionPreference = "Continue"
+                    & $yasbcCmd.Source stop 2>$null | Out-Null
+                } catch {} finally {
+                    $ErrorActionPreference = $prevStopEap
+                }
                 Start-Sleep -Milliseconds 900
             }
             Get-Process -Name "yasb" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue

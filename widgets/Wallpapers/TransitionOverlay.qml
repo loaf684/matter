@@ -88,11 +88,9 @@ Window {
     readonly property bool isOverlayDecorMode: [
         "directional-wipe", "sweep", "crop-relay", "sunlit-arcade", "hyperspeed",
         "heat-melt", "wave-warp", "liquid-ripple", "plasma-flow", "smoke",
-        "voronoi-shatter", "polar-function", "crazy-parametric", "flyeye",
-        "ink-splash", "inkwell-drop", "pixelate", "puzzle-right", "mosaic-tumble",
-        "static-fade", "parametric-glitch", "glitch", "glitch-displace",
-        "iris", "circle-crop", "paper-heart"
-    ].indexOf(mode) >= 0
+        "polar-function", "crazy-parametric", "pixelate",
+        "static-fade", "parametric-glitch", "glitch", "glitch-displace"
+    ].indexOf(mode) >= 0 || (liveReveal && (mode === "iris" || mode === "circle-crop" || mode === "paper-heart"))
 
     readonly property bool inFinalHold: active && !liveReveal && progress >= 0.995
 
@@ -178,16 +176,23 @@ Window {
             mx = Number(mons[0].x || 0); my = Number(mons[0].y || 0)
             mw = Number(mons[0].w); mh = Number(mons[0].h)
         } else if (mons.length > 1) {
-            let bestDist = 1e12
+            let bestScore = 1e12
+            const rawX = Math.round(overlay.x)
+            const rawY = Math.round(overlay.y)
             for (let i = 0; i < mons.length; i++) {
                 const m = mons[i]
-                if (!m || Number(m.w || 0) <= 0 || Number(m.h || 0) <= 0)
+                const cmw = Number(m && m.w ? m.w : 0)
+                const cmh = Number(m && m.h ? m.h : 0)
+                if (cmw <= 0 || cmh <= 0)
                     continue
-                const dist = Math.abs(Number(m.x || 0) - estX) + Math.abs(Number(m.y || 0) - estY)
-                if (dist < bestDist) {
-                    bestDist = dist
-                    mx = Number(m.x || 0); my = Number(m.y || 0)
-                    mw = Number(m.w); mh = Number(m.h)
+                const cmx = Number(m.x || 0), cmy = Number(m.y || 0)
+                const posDistScaled = Math.abs(cmx - estX) + Math.abs(cmy - estY)
+                const posDistRaw = Math.abs(cmx - rawX) + Math.abs(cmy - rawY)
+                const sizeDist = Math.abs(cmw - estW) + Math.abs(cmh - estH)
+                const score = Math.min(posDistScaled, posDistRaw) + sizeDist * 4
+                if (score < bestScore) {
+                    bestScore = score
+                    mx = cmx; my = cmy; mw = cmw; mh = cmh
                 }
             }
         }
@@ -321,6 +326,8 @@ Window {
             sandCanvas.requestPaint()
         if (fxMaskCanvas.visible && fxMaskCanvas.available)
             fxMaskCanvas.requestPaint()
+        if (liveSketchMaskCanvas.visible && liveSketchMaskCanvas.available)
+            liveSketchMaskCanvas.requestPaint()
         if (fxOverlayCanvas.visible && fxOverlayCanvas.available)
             fxOverlayCanvas.requestPaint()
     }
@@ -483,13 +490,15 @@ Window {
             prepHoldTimeoutTimer.restart()
             return
         }
-        const useNew = overlay.progress >= 0.45 && String(overlay.newUrl || "") !== ""
+        const useNew = !overlay.liveReveal && !overlay.awaitingLiveCommit && overlay.progress >= 0.45 && String(overlay.newUrl || "") !== ""
         const fallbackUrl = useNew ? overlay.newUrl : (String(overlay.oldUrl || "") !== "" ? overlay.oldUrl : overlay.newUrl)
         const holdU = String(preferredUrl || "") !== "" ? preferredUrl : fallbackUrl
         if (String(holdU || "") === "") {
             stopNow()
             return
         }
+        if (String(holdU).includes("transition_old_"))
+            overlay.handoffHoldUrl = ""
         overlay.handoffHoldUrl = holdU
         overlay.handoffHoldRect = (String(holdU) === String(overlay.newUrl)) ? stage.newRect : stage.oldRect
         overlay.handoffActive = true
@@ -525,6 +534,8 @@ Window {
                 const useNew = !overlay.liveReveal && !overlay.awaitingLiveCommit && overlay.progress >= 0.45 && String(overlay.newUrl || "") !== ""
                 const holdU = useNew ? overlay.newUrl : (String(overlay.oldUrl || "") !== "" ? overlay.oldUrl : overlay.newUrl)
                 if (String(holdU || "") !== "") {
+                    if (String(holdU).includes("transition_old_"))
+                        overlay.handoffHoldUrl = ""
                     overlay.handoffHoldUrl = holdU
                     overlay.handoffHoldRect = useNew ? stage.newRect : stage.oldRect
                     overlay.handoffActive = true
@@ -1469,12 +1480,12 @@ Window {
                         ctx.beginPath(); ctx.arc(stage.bcx, stage.bcy, r, 0, Math.PI * 2); ctx.fill()
                     }
                 } else if (m === "circle-crop") {
-                    if (p >= 0.45) {
-                        const maxR = Math.hypot(width, height) * 1.04
-                        const r = overlay.easeOutCubic((p - 0.45) / 0.55) * maxR
-                        if (r > 1.0) {
-                            ctx.beginPath(); ctx.arc(width * 0.5, height * 0.5, r, 0, Math.PI * 2); ctx.fill()
-                        }
+                    const maxR = Math.hypot(width, height) * 1.04
+                    const r = p < 0.45
+                        ? maxR * (1.0 - overlay.easeOutCubic(p / 0.45))
+                        : maxR * overlay.easeOutCubic((p - 0.45) / 0.55)
+                    if (r > 1.0) {
+                        ctx.beginPath(); ctx.arc(width * 0.5, height * 0.5, r, 0, Math.PI * 2); ctx.fill()
                     }
                 } else if (m === "paper-heart") {
                     const sc = Math.max(0.01, overlay.easeInOutCubic(p) * 3.4) * Math.hypot(width, height) * 0.042
@@ -1528,10 +1539,49 @@ Window {
         // bleed directly into the alpha-transparent window while still updating every frame!
         ShaderEffectSource {
             id: fxMaskTex
+            anchors.fill: parent
             visible: false
             live: true
             hideSource: overlay.liveReveal
             sourceItem: (overlay.active && overlay.needsMaskCanvas && overlay.liveReveal) ? fxMaskCanvas : null
+        }
+
+        Canvas {
+            id: liveSketchMaskCanvas
+            z: -11
+            anchors.fill: parent
+            renderStrategy: Canvas.Immediate
+            visible: overlay.active && overlay.liveReveal && stage.showBody && !overlay.awaitingLiveCommit
+                && (overlay.mode === "drawing" || overlay.mode === "edge-transition") && stage.hasSketch
+            onAvailableChanged: if (available && visible) requestPaint()
+
+            onPaint: {
+                const ctx = getContext("2d")
+                ctx.reset()
+                ctx.clearRect(0, 0, width, height)
+                const sw = drawStage.sketchWave
+                const cw = drawStage.colorWave
+                if (sw <= cw + 1 || stage.p <= 0.01 || stage.p >= 0.992)
+                    return
+                ctx.fillStyle = "#FFFFFF"
+                ctx.beginPath()
+                ctx.moveTo(cw, 0)
+                ctx.lineTo(sw, 0)
+                ctx.lineTo(sw - height * 0.62, height)
+                ctx.lineTo(cw - height * 0.62, height)
+                ctx.closePath()
+                ctx.fill()
+            }
+        }
+
+        ShaderEffectSource {
+            id: liveSketchMaskTex
+            anchors.fill: parent
+            visible: false
+            live: true
+            hideSource: overlay.liveReveal
+            sourceItem: (overlay.active && overlay.liveReveal && stage.showBody && !overlay.awaitingLiveCommit
+                && (overlay.mode === "drawing" || overlay.mode === "edge-transition") && stage.hasSketch) ? liveSketchMaskCanvas : null
         }
 
         // Windows-aligned GPU sources kept `visible: true; opacity: 1.0` at `z: -20` BEHIND the
@@ -1562,6 +1612,7 @@ Window {
 
         ShaderEffectSource {
             id: oldLiveTex
+            anchors.fill: parent
             visible: false
             live: true
             hideSource: overlay.liveReveal
@@ -1580,6 +1631,7 @@ Window {
 
         ShaderEffectSource {
             id: cutoutLiveTex
+            anchors.fill: parent
             visible: false
             live: true
             hideSource: overlay.liveReveal
@@ -1597,6 +1649,7 @@ Window {
 
         ShaderEffectSource {
             id: sketchLiveTex
+            anchors.fill: parent
             visible: false
             live: true
             hideSource: overlay.liveReveal
@@ -1635,31 +1688,23 @@ Window {
             sourceItem: (overlay.active && stage.showBody && !overlay.liveReveal && !overlay.awaitingLiveCommit && (overlay.mode === "drawing" || overlay.mode === "edge-transition") && stage.newShapeNeedsComposite) ? sketchGpuWrap : null
         }
 
-        // Neon contour source for edge-transition kept live behind opaque backdrop (or hidden via edgePolyLiveTex in liveReveal)
+        // Neon contour source for static edge-transition kept live behind opaque backdrop
         Shape {
             id: edgePolySrc
             z: -15
             anchors.fill: parent
-            visible: overlay.active && stage.showBody && !overlay.awaitingLiveCommit && overlay.mode === "edge-transition" && stage.hasSketch && sketchGpuWrap.status === Image.Ready && stage.p > 0.01
+            visible: overlay.active && stage.showBody && !overlay.liveReveal && !overlay.awaitingLiveCommit && overlay.mode === "edge-transition" && stage.hasSketch && sketchGpuWrap.status === Image.Ready && stage.p > 0.01
             preferredRendererType: Shape.CurveRenderer
             ShapePath {
                 strokeColor: "transparent"; strokeWidth: 0
-                fillItem: overlay.liveReveal ? sketchLiveTex : (stage.newShapeNeedsComposite ? sketchStageFillTex : sketchGpuWrap.imageItem)
-                fillTransform: (overlay.liveReveal || stage.newShapeNeedsComposite) ? Qt.matrix4x4() : overlay.rectMatrix(sketchGpuWrap.implicitImageWidth, sketchGpuWrap.implicitImageHeight, stage.newRect)
+                fillItem: stage.newShapeNeedsComposite ? sketchStageFillTex : sketchGpuWrap.imageItem
+                fillTransform: stage.newShapeNeedsComposite ? Qt.matrix4x4() : overlay.rectMatrix(sketchGpuWrap.implicitImageWidth, sketchGpuWrap.implicitImageHeight, stage.newRect)
                 startX: 0; startY: 0
                 PathLine { x: drawStage.sketchWave; y: 0 }
                 PathLine { x: drawStage.sketchWave - stage.height * 0.62; y: stage.height }
                 PathLine { x: 0; y: stage.height }
                 PathLine { x: 0; y: 0 }
             }
-        }
-
-        ShaderEffectSource {
-            id: edgePolyLiveTex
-            visible: false
-            live: true
-            hideSource: overlay.liveReveal
-            sourceItem: (overlay.active && overlay.liveReveal && !overlay.awaitingLiveCommit && overlay.mode === "edge-transition" && stage.hasSketch) ? edgePolySrc : null
         }
 
         // ── OPAQUE BACKDROP & OLD FRAME (hidden during true-alpha liveReveal so live WE desktop shines directly through!) ─
@@ -2080,37 +2125,30 @@ Window {
                     }
                 }
 
-                // Live-reveal pencil sketch ribbon between colorWave and sketchWave (erased to alpha=0 as colorWave passes!)
-                Shape {
-                    anchors.fill: parent
-                    visible: !drawStage.isEdgeMode && overlay.liveReveal && drawStage.sketchWave > drawStage.colorWave + 1
-                    preferredRendererType: Shape.CurveRenderer
-                    ShapePath {
-                        strokeColor: "transparent"; strokeWidth: 0
-                        fillItem: sketchLiveTex
-                        fillTransform: Qt.matrix4x4()
-                        startX: drawStage.colorWave; startY: 0
-                        PathLine { x: drawStage.sketchWave; y: 0 }
-                        PathLine { x: drawStage.sketchWave - stage.height * 0.62; y: stage.height }
-                        PathLine { x: drawStage.colorWave - stage.height * 0.62; y: stage.height }
-                        PathLine { x: drawStage.colorWave; y: 0 }
-                    }
-                }
-
-                // Neon contour wireframe pass for edge-transition
+                // Live-reveal pencil/neon sketch ribbon between colorWave and sketchWave (pure GPU MultiEffect, erased cleanly to alpha=0!)
                 MultiEffect {
                     anchors.fill: parent
-                    visible: drawStage.isEdgeMode
-                    source: overlay.liveReveal ? edgePolyLiveTex : edgePolySrc
+                    visible: overlay.liveReveal && drawStage.sketchWave > drawStage.colorWave + 1
+                    source: sketchLiveTex
+                    brightness: drawStage.isEdgeMode ? -0.35 : 0.0
+                    contrast: drawStage.isEdgeMode ? 0.72 : 0.0
+                    colorization: drawStage.isEdgeMode ? 0.78 : 0.0
+                    colorizationColor: overlay.accentColor
+                    maskEnabled: true
+                    maskSource: liveSketchMaskTex
+                    maskThresholdMin: 0.35
+                    maskSpreadAtMin: 0.18
+                }
+
+                // Neon contour wireframe pass for static edge-transition
+                MultiEffect {
+                    anchors.fill: parent
+                    visible: drawStage.isEdgeMode && !overlay.liveReveal
+                    source: edgePolySrc
                     brightness: -0.35
                     contrast: 0.72
                     colorization: 0.78
                     colorizationColor: overlay.accentColor
-                    maskEnabled: overlay.liveReveal && overlay.maskReadySeq === overlay.playSeq && overlay.maskReadyP > 0.001
-                    maskSource: fxMaskTex
-                    maskInverted: true
-                    maskThresholdMin: 0.35
-                    maskSpreadAtMin: 0.18
                 }
             }
 
@@ -2225,7 +2263,7 @@ Window {
         }
 
         // ── 5) IRIS, CIRCLE CROP & PAPER HEART (static GPU Shape; liveReveal uses true-alpha inverted mask!) ─
-        // Circle-crop closing dark veil for first half (p < 0.45) in liveReveal mode (masked open for p >= 0.45)
+        // Circle-crop in liveReveal mode: p < 0.45 shrinks oldLiveTex circle over dark veil; p >= 0.45 opens dark veil onto live WE!
         Item {
             id: liveCircleCropVeil
             anchors.fill: parent
@@ -2235,14 +2273,24 @@ Window {
                 anchors.fill: parent
                 color: "#090B11"
                 visible: false
+                layer.enabled: liveCircleCropVeil.visible
             }
             MultiEffect {
                 anchors.fill: parent
                 source: liveCircleCropDarkSrc
-                opacity: stage.p < 0.45 ? overlay.smoothstep(0.0, 0.44, stage.p) : 1.0
                 maskEnabled: stage.p >= 0.45 && overlay.maskReadySeq === overlay.playSeq && overlay.maskReadyP > 0.001
                 maskSource: fxMaskTex
                 maskInverted: true
+                maskThresholdMin: 0.35
+                maskSpreadAtMin: 0.18
+            }
+            MultiEffect {
+                anchors.fill: parent
+                visible: stage.p < 0.45 && String(overlay.oldUrl) !== ""
+                source: oldLiveTex
+                maskEnabled: overlay.maskReadySeq === overlay.playSeq && overlay.maskReadyP > 0.001
+                maskSource: fxMaskTex
+                maskInverted: false
                 maskThresholdMin: 0.35
                 maskSpreadAtMin: 0.18
             }
@@ -2473,8 +2521,8 @@ Window {
                     readonly property real bh: stage.height / 18.0
                     readonly property int seedIdx: (index * 3 + Math.floor(stage.p * (overlay.mode === "static-fade" ? 26 : 16))) % Math.max(1, overlay.tileSeeds.length)
                     readonly property var s: overlay.tileSeeds[seedIdx] || { r1: 0.5, r2: 0.5 }
-                    readonly property bool revealed: stage.p > (overlay.mode === "parametric-glitch"
-                        ? ((index / 18.0) * 0.36 + 0.10 * Math.sin(index * 1.4))
+                    readonly property bool revealed: stage.p > 0.001 && stage.p > (overlay.mode === "parametric-glitch"
+                        ? Math.max(0.002, (index / 18.0) * 0.36 + 0.10 * Math.sin(index * 1.4))
                         : (s.r1 * 0.52))
                     readonly property real shiftPx: {
                         const m = overlay.mode
@@ -2738,7 +2786,7 @@ Window {
             anchors.fill: parent
             visible: stage.showBody && !overlay.awaitingLiveCommit && overlay.active && (
                 (!overlay.liveReveal && overlay.isMaskMode && overlay.maskReadySeq === overlay.playSeq && overlay.maskReadyP > 0.001)
-                || (overlay.liveReveal && (overlay.isMaskMode || overlay.mode === "iris" || overlay.mode === "circle-crop" || overlay.mode === "paper-heart") && stage.p < 0.992)
+                || (overlay.liveReveal && (overlay.isMaskMode || overlay.mode === "iris" || overlay.mode === "paper-heart") && stage.p < 0.992)
             )
             source: overlay.liveReveal ? oldLiveTex : newGpuWrap
             maskEnabled: overlay.maskReadySeq === overlay.playSeq && overlay.maskReadyP > 0.001
@@ -2915,7 +2963,7 @@ Window {
                 } else if (overlay.liveReveal && (m === "iris" || m === "circle-crop")) {
                     const maxR = Math.hypot(width, height) * 1.04
                     const r = m === "circle-crop"
-                        ? (p >= 0.45 ? overlay.easeOutCubic((p - 0.45) / 0.55) * maxR : 0)
+                        ? (p < 0.45 ? maxR * (1.0 - overlay.easeOutCubic(p / 0.45)) : overlay.easeOutCubic((p - 0.45) / 0.55) * maxR)
                         : overlay.easeOutCubic(p) * maxR
                     if (r > 2.0) {
                         const cx = m === "circle-crop" ? width * 0.5 : stage.bcx
@@ -2958,6 +3006,7 @@ Window {
             visible: overlay.active && overlay.handoffActive && String(overlay.handoffHoldUrl) !== ""
             source: overlay.handoffActive ? overlay.handoffHoldUrl : ""
             placement: overlay.handoffHoldRect
+            cacheImage: !String(overlay.handoffHoldUrl).includes("transition_old_")
         }
     }
 }

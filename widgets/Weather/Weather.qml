@@ -112,6 +112,7 @@ Item {
             }
         }
     }
+    property bool _loadingState: false
     property bool isManualLocation: false
     property string locationSource: "Auto"
     property int locationRequestId: 0
@@ -330,7 +331,7 @@ Item {
 
     // Persistence
     function saveState() {
-        if (statePath === "")
+        if (_loadingState || statePath === "")
             return
         try {
             FileStore.write(statePath, JSON.stringify({
@@ -348,20 +349,32 @@ Item {
     }
 
     function loadState() {
-        const hasUniversalUnits = theme.weatherUnits !== undefined
-        const hasUniversalBarMode = theme.weatherBarMode !== undefined
-        const hasSavedUniversal = !!(theme.universalSettingsPath && FileStore.read(theme.universalSettingsPath))
-        if (!hasUniversalUnits)
-            unit = settings.units === "F" ? "F" : "C"
-        if (!hasUniversalBarMode)
-            barDisplayMode = (settings.barMode === "icon" || settings.barMode === "compact") ? settings.barMode : "full"
-        if (statePath === "")
-            return
+        _loadingState = true
         try {
+            const hasUniversalUnits = theme.weatherUnits !== undefined
+            const hasUniversalBarMode = theme.weatherBarMode !== undefined
+            const hasSavedUniversal = !!(theme.universalSettingsPath && FileStore.read(theme.universalSettingsPath))
+            if (!hasUniversalUnits)
+                unit = settings.units === "F" ? "F" : "C"
+            if (!hasUniversalBarMode)
+                barDisplayMode = (settings.barMode === "icon" || settings.barMode === "compact") ? settings.barMode : "full"
+            if (statePath === "")
+                return
             const raw = String(FileStore.read(statePath) || "").replace(/^\uFEFF/, "").trim()
             if (!raw)
                 return
             const saved = JSON.parse(raw)
+            if (typeof saved.latitude === "number" && typeof saved.longitude === "number") {
+                latitude = saved.latitude
+                longitude = saved.longitude
+                if (saved.locationName)
+                    locationName = String(saved.locationName)
+                if (saved.locationSubtitle)
+                    locationSubtitle = String(saved.locationSubtitle)
+                if (saved.locationSource)
+                    locationSource = String(saved.locationSource)
+                isManualLocation = !!saved.isManualLocation
+            }
             if (saved.unit === "C" || saved.unit === "F") {
                 if (!hasUniversalUnits)
                     unit = saved.unit
@@ -374,18 +387,9 @@ Item {
                 else if (!hasSavedUniversal && theme.setUniversal)
                     theme.setUniversal("weatherBarMode", saved.barDisplayMode)
             }
-            if (typeof saved.latitude === "number" && typeof saved.longitude === "number") {
-                latitude = saved.latitude
-                longitude = saved.longitude
-                if (saved.locationName)
-                    locationName = String(saved.locationName)
-                if (saved.locationSubtitle)
-                    locationSubtitle = String(saved.locationSubtitle)
-                if (saved.locationSource)
-                    locationSource = String(saved.locationSource)
-                isManualLocation = !!saved.isManualLocation
-            }
         } catch (e) {
+        } finally {
+            _loadingState = false
         }
     }
 
@@ -401,6 +405,14 @@ Item {
             geoWinProbeFailed = false
             locationRequestId++
             isManualLocation = false
+            locationSource = "Auto"
+            latitude = NaN
+            longitude = NaN
+            locationName = "Locating..."
+            locationSubtitle = ""
+            usAqi = -1
+            pm25 = -1
+            pm10 = -1
             saveState()
         }
 
@@ -1026,7 +1038,7 @@ Item {
         Label {
             anchors.verticalCenter: parent.verticalCenter
             visible: weather.barDisplayMode !== "icon" && weather.loaded
-            text: weather.formatTemp(weather.feelsLike)
+            text: weather.formatTemp(weather.currentTemp)
             textFormat: Text.PlainText
             color: weather.settings.textColor
             verticalAlignment: Text.AlignVCenter
@@ -1431,16 +1443,20 @@ Item {
                                         bottomPadding: 0
                                         onTextEdited: searchDebounce.restart()
                                         Keys.onReturnPressed: {
-                                            if (weather.searchResults.length > 0)
+                                            if (!searchDebounce.running && weather.searchResults.length > 0) {
                                                 weather.selectManualLocation(weather.searchResults[0])
-                                            else
+                                            } else {
+                                                searchDebounce.stop()
                                                 weather.searchCities(searchField.text)
+                                            }
                                         }
                                         Keys.onEnterPressed: {
-                                            if (weather.searchResults.length > 0)
+                                            if (!searchDebounce.running && weather.searchResults.length > 0) {
                                                 weather.selectManualLocation(weather.searchResults[0])
-                                            else
+                                            } else {
+                                                searchDebounce.stop()
                                                 weather.searchCities(searchField.text)
+                                            }
                                         }
                                         Keys.onEscapePressed: weather.searchOpen = false
                                     }
@@ -2049,8 +2065,8 @@ Item {
 
                                         Rectangle {
                                             anchors.verticalCenter: parent.verticalCenter
-                                            x: parent.width * dayRow.startRatio
-                                            width: Math.max(6, parent.width * dayRow.widthRatio)
+                                            width: Math.min(parent.width, Math.max(6, parent.width * dayRow.widthRatio))
+                                            x: Math.max(0, Math.min(parent.width - width, parent.width * dayRow.startRatio))
                                             height: 4
                                             radius: 2
                                             gradient: Gradient {

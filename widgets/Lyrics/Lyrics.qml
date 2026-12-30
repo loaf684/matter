@@ -656,7 +656,7 @@ Item {
         return text.split("\n").map(line => line.trim()).filter(line => line.length > 0)
     }
 
-    function parseEnhancedLrcWords(body: string, lineStart: real): var {
+    function parseEnhancedLrcWords(body: string, lineStart: real, offsetSec: real): var {
         const tagRe = /<(\d+):([\d.]+)>/g
         if (!tagRe.test(body))
             return null
@@ -669,7 +669,7 @@ Item {
             const chunk = body.slice(lastIdx, m.index)
             if (chunk !== "")
                 rawParts.push({ time: curTime, text: chunk })
-            curTime = parseFloat(m[1]) * 60 + parseFloat(m[2])
+            curTime = Math.max(0, parseFloat(m[1]) * 60 + parseFloat(m[2]) - offsetSec)
             lastIdx = tagRe.lastIndex
             m = tagRe.exec(body)
         }
@@ -709,7 +709,7 @@ Item {
                 continue
             for (const t of times) {
                 const start = Math.max(0, t - offsetSec)
-                const words = parseEnhancedLrcWords(rawBody, start)
+                const words = parseEnhancedLrcWords(rawBody, start, offsetSec)
                 out.push({ time: start, endTime: 0, text: body, words: words })
             }
         }
@@ -929,10 +929,10 @@ Item {
         })
     }
 
-    function get(url: string, done: var, ua: string) {
+    function get(url: string, done: var) {
         const xhr = new XMLHttpRequest()
         xhr.open("GET", url)
-        xhr.setRequestHeader("User-Agent", ua || settings.userAgent)
+        xhr.setRequestHeader("User-Agent", settings.userAgent)
         xhr.onreadystatechange = () => {
             if (xhr.readyState === XMLHttpRequest.DONE && lyrics)
                 done(xhr.status, xhr.responseText)
@@ -1017,18 +1017,17 @@ Item {
                 }
             }
         }
+        let candidateRom = null
         if (best !== null && bestRomaji !== null && sampleScript(best) !== "en") {
             const bestDur = best.duration || player.duration || 0
             const romDur = bestRomaji.duration || 0
             if (bestDur === 0 || romDur === 0 || Math.abs(bestDur - romDur) <= 8) {
                 const timedRom = parseLrc(bestRomaji.syncedLyrics || "")
-                if (timedRom.length > 0) {
-                    romSynced = timedRom
-                    romFetched = true
-                }
+                if (timedRom.length > 0)
+                    candidateRom = timedRom
             }
         }
-        return best
+        return { best: best, romSynced: candidateRom }
     }
 
     // Players caption titles with things like "Song (Official Lyric Video)" and artists as
@@ -1167,9 +1166,16 @@ Item {
                 if (status === 200) {
                     try {
                         const data = JSON.parse(text)
-                        const best = attempts[index].many ? pickBest(data) : (data && (data.syncedLyrics || data.plainLyrics) ? data : null)
-                        if (best !== null && applyLyrics(best))
+                        const picked = attempts[index].many
+                            ? pickBest(data)
+                            : { best: (data && (data.syncedLyrics || data.plainLyrics) ? data : null), romSynced: null }
+                        if (picked.best !== null && applyLyrics(picked.best)) {
+                            if (picked.romSynced && picked.romSynced.length > 0) {
+                                romSynced = picked.romSynced
+                                romFetched = true
+                            }
                             return
+                        }
                     } catch (e) {
                     }
                 }

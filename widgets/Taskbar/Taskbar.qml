@@ -1126,7 +1126,7 @@ Item {
                             button.click()
                         else if (mouseButton === Qt.RightButton)
                             taskbar.openMenu(button)
-                        else if (taskbar.settings.middleClick === "launch")
+                        else if (taskbar.settings.middleClick === "launch" && button.app && !button.app.id.startsWith("window:"))
                             apps.launch(button.app.id)
                         else if (taskbar.settings.middleClick === "close" && button.window)
                             apps.close(button.window.hwnd)
