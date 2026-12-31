@@ -281,6 +281,7 @@ Item {
     property string weWsLoadedSig: ""
     property var weWsStateMap: ({})
     property int weWsStateRev: 0
+    property var wsStaticUrlMap: ({})
     property var weWsPollingIds: []
     property string weWsAutoApplyId: ""
     property bool weClosePreviewAfterApply: false
@@ -3945,8 +3946,10 @@ Item {
             }
             return ""
         }
-        if (item.kind === "we_workshop")
-            return String(item.fullUrl || item.thumbUrl || "")
+        if (item.kind === "we_workshop") {
+            const u = weSteamThumbUrl(item.fullUrl || item.thumbUrl || "")
+            return (u !== "" && !wsStaticUrlMap[u]) ? u : ""
+        }
         return ""
     }
 
@@ -4320,9 +4323,11 @@ Item {
         const u = String(url || "").trim()
         if (u === "")
             return ""
-        if (u.includes("?"))
-            return u
-        return u + "?imw=512&imh=288&ima=fit&impolicy=Letterbox&imcolor=%23000000&letterbox=false"
+        // Bare Steam UGC edge URLs are capped at <=1 MB (GIF/JPEG) and serve fast (~40-70ms),
+        // whereas ?imw=512&imh=288 hits Steam's dynamic resize proxy (frequent 1-8s stalls/timeouts)
+        // and splits URL/pixmap caches between grid cards and the hero preview.
+        const q = u.indexOf("?imw=")
+        return q > 0 ? u.slice(0, q) : u
     }
 
     function weWorkshopState(wsId: string): var {
@@ -8071,6 +8076,7 @@ Item {
         property int decodeWidth: 288
         property int decodeHeight: 162
         readonly property bool isRemote: imageUrl !== ""
+        readonly property bool ready: picture.status === Image.Ready
         readonly property real dpr: Screen.devicePixelRatio || 1
         readonly property string fileUrl: isRemote ? imageUrl : (wallpapers.pathToFileUrl(imagePath) + (rev > 0 ? ("?v=" + rev) : ""))
         readonly property real imgW: Math.max(1, picture.implicitWidth)
@@ -8384,6 +8390,9 @@ Item {
         property bool pickingFolder: false
         property string folderDialogMode: "add"
         property bool fullScreenPreview: false
+        // Live map (url -> AnimatedImage) of ready Workshop grid cards for race-free 0ms hero mirroring
+        property var wsCardAnimMap: ({})
+        property int wsCardAnimMapRev: 0
 
         // Active top-level tab: "we", "wallhaven", "gallery", "booru", "pawchive", "favorites", or "styles" (Settings)
         property string activeTab: wallpapers.lastTab === "hidden" ? wallpapers.firstVisibleTab() : wallpapers.lastTab
@@ -11515,41 +11524,65 @@ Item {
                                                 && !window.fullScreenPreview
                                                 && window.activeTab !== "styles"
                                                 && !window.isMediaTab
+                                            readonly property Item wsMirrorItem: {
+                                                void window.wsCardAnimMapRev
+                                                if (!heroActive || window.selectedItem === null
+                                                    || window.selectedItem.kind !== "we_workshop"
+                                                    || window.reveal < 0.92)
+                                                    return null
+                                                const u = wallpapers.weAnimUrlOf(window.selectedItem)
+                                                if (u === "")
+                                                    return null
+                                                const img = window.wsCardAnimMap ? window.wsCardAnimMap[u] : null
+                                                return (img && img.implicitWidth > 0 && img.implicitHeight > 0) ? img : null
+                                            }
+                                            readonly property bool wsMirrorActive: wsMirrorItem !== null
                                             anchors.fill: parent
                                             anchors.margins: 3
 
-                                            // Remote (Wallhaven & Steam Workshop) instant thumbnail base (hides once full-res loads)
+                                            // Remote instant base (Wallhaven thumbUrl; Steam Workshop fullUrl shared with grid QQuickPixmap cache)
                                             Image {
                                                 id: heroWhThumb
 
                                                 anchors.fill: parent
                                                 visible: heroMediaWrap.heroActive
                                                     && window.selectedItem !== null
-                                                    && (window.selectedItem.kind === "wallhaven" || window.selectedItem.kind === "we_workshop")
-                                                    && heroWhFull.status !== Image.Ready
-                                                source: (heroMediaWrap.heroActive && window.selectedItem !== null && (window.selectedItem.kind === "wallhaven" || window.selectedItem.kind === "we_workshop"))
-                                                    ? (window.selectedItem.thumbUrl || window.selectedItem.fullUrl || "") : ""
+                                                    && (
+                                                        (window.selectedItem.kind === "wallhaven" && heroWhFull.status !== Image.Ready)
+                                                        || (window.selectedItem.kind === "we_workshop"
+                                                            && !heroWsCardMirror.visible
+                                                            && !(heroAnimLoader.animShowing && heroAnimLoader.item && heroAnimLoader.item.opacity >= 0.99))
+                                                    )
+                                                source: {
+                                                    if (!(heroMediaWrap.heroActive && window.selectedItem !== null))
+                                                        return ""
+                                                    if (window.selectedItem.kind === "wallhaven")
+                                                        return window.selectedItem.thumbUrl || window.selectedItem.fullUrl || ""
+                                                    if (window.selectedItem.kind === "we_workshop")
+                                                        return wallpapers.weSteamThumbUrl(window.selectedItem.fullUrl || window.selectedItem.thumbUrl || "")
+                                                    return ""
+                                                }
                                                 fillMode: Image.PreserveAspectFit
                                                 smooth: true
                                                 asynchronous: true
                                                 cache: true
                                             }
 
-                                            // Remote full-resolution crisp progressive upgrade (Wallhaven & Steam Workshop default preview)
+                                            // Remote full-resolution crisp progressive upgrade (Wallhaven only; Steam Workshop shares fullUrl directly)
                                             Image {
                                                 id: heroWhFull
 
                                                 anchors.fill: parent
                                                 visible: heroMediaWrap.heroActive
                                                     && window.selectedItem !== null
-                                                    && (window.selectedItem.kind === "wallhaven" || window.selectedItem.kind === "we_workshop")
+                                                    && window.selectedItem.kind === "wallhaven"
                                                 source: visible ? (window.selectedItem.fullUrl || "") : ""
                                                 sourceSize: Qt.size(window.previewMaxDim, window.previewMaxDim)
                                                 fillMode: Image.PreserveAspectFit
                                                 smooth: true
                                                 asynchronous: true
                                                 cache: true
-                                                opacity: (status === Image.Ready && !heroAnimLoader.animShowing) ? 1 : 0
+                                                opacity: status === Image.Ready ? 1 : 0
 
                                                 Behavior on opacity {
                                                     NumberAnimation { duration: 180; easing.type: Easing.OutCubic }
@@ -11578,7 +11611,29 @@ Item {
                                                 asynchronous: true
                                             }
 
-                                            // Animated preview loader for installed WE (_anim.webp) and default Steam Workshop GIFs
+                                            // Zero-latency live mirror of the selected Workshop card's already-playing AnimatedImage (uncropped PreserveAspectFit)
+                                            ShaderEffectSource {
+                                                id: heroWsCardMirror
+                                                readonly property Item srcImg: heroMediaWrap.wsMirrorItem
+                                                readonly property real srcW: (srcImg && srcImg.implicitWidth > 0) ? srcImg.implicitWidth : 0
+                                                readonly property real srcH: (srcImg && srcImg.implicitHeight > 0) ? srcImg.implicitHeight : 0
+                                                readonly property real fitScale: (srcW > 0 && srcH > 0 && heroMediaWrap.width > 0 && heroMediaWrap.height > 0)
+                                                    ? Math.min(heroMediaWrap.width / srcW, heroMediaWrap.height / srcH)
+                                                    : 0
+                                                anchors.centerIn: parent
+                                                width: Math.max(1, Math.round(srcW * fitScale))
+                                                height: Math.max(1, Math.round(srcH * fitScale))
+                                                visible: srcImg !== null && srcW > 0 && srcH > 0 && fitScale > 0
+                                                live: visible
+                                                hideSource: false
+                                                smooth: true
+                                                sourceItem: visible ? srcImg : null
+                                                textureSize: visible
+                                                    ? Qt.size(Math.min(1280, Math.max(1, Math.round(srcW))), Math.min(1280, Math.max(1, Math.round(srcH))))
+                                                    : Qt.size(1, 1)
+                                            }
+
+                                            // Animated preview loader for installed WE (_anim.webp) and fallback Steam Workshop GIFs (when card not mirrored)
                                             Loader {
                                                 id: heroAnimLoader
                                                 anchors.fill: parent
@@ -11588,7 +11643,7 @@ Item {
                                                     && window.reveal >= 0.92
                                                 readonly property string animUrl: allowAnim ? wallpapers.weAnimUrlOf(window.selectedItem) : ""
                                                 readonly property bool animShowing: item !== null && item.status === AnimatedImage.Ready && (item.frameCount > 1 || item.hasAnimated)
-                                                active: allowAnim && animUrl !== ""
+                                                active: allowAnim && animUrl !== "" && !heroMediaWrap.wsMirrorActive
                                                 sourceComponent: AnimatedImage {
                                                     property bool hasAnimated: false
                                                     anchors.fill: parent
@@ -11600,6 +11655,14 @@ Item {
                                                     cache: true
                                                     onSourceChanged: hasAnimated = false
                                                     onCurrentFrameChanged: if (currentFrame > 0) hasAnimated = true
+                                                    onStatusChanged: {
+                                                        if (status === AnimatedImage.Error
+                                                            && window.selectedItem && window.selectedItem.kind === "we_workshop"
+                                                            && heroWhThumb.status === Image.Ready
+                                                            && heroAnimLoader.animUrl !== "") {
+                                                            wallpapers.wsStaticUrlMap[heroAnimLoader.animUrl] = true
+                                                        }
+                                                    }
                                                     opacity: (status === AnimatedImage.Ready && (frameCount > 1 || hasAnimated)) ? 1 : 0
                                                     Behavior on opacity { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
                                                 }
@@ -16564,6 +16627,13 @@ Item {
                                             readonly property bool wsDownloading: wsState !== null
                                                 && (wsState.downloading || wsState.downloadPending || wsState.busyAction === "subscribe")
                                             readonly property bool hovered: cardPointerHover.hovered || cardHover.containsMouse || cardFavMouse.containsMouse || cardCheckMouse.containsMouse
+                                            readonly property real rowTop: Math.floor(cardCell.index / Math.max(1, thumbGrid.cols)) * thumbGrid.cellHeight
+                                            readonly property bool inViewport: (rowTop + thumbGrid.cellHeight) > thumbGrid.contentY
+                                                && rowTop < (thumbGrid.contentY + thumbGrid.height)
+                                            property bool wsSeenInView: false
+                                            onItemIdChanged: wsSeenInView = inViewport
+                                            onInViewportChanged: if (inViewport) wsSeenInView = true
+                                            Component.onCompleted: wsSeenInView = inViewport
 
                                             width: thumbGrid.cellWidth
                                             height: thumbGrid.cellHeight
@@ -16584,8 +16654,11 @@ Item {
                                                 }
 
                                                 RoundedThumb {
+                                                    id: cardThumb
                                                     anchors.fill: parent
-                                                    imageUrl: (cardCell.isWh || cardCell.isWeWs || (cardCell.isWe && (cardCell.itemData.path || "") === "")) ? (cardCell.itemData.thumbUrl || "") : ""
+                                                    imageUrl: cardCell.isWeWs
+                                                        ? wallpapers.weSteamThumbUrl(cardCell.itemData.fullUrl || cardCell.itemData.thumbUrl || "")
+                                                        : ((cardCell.isWh || (cardCell.isWe && (cardCell.itemData.path || "") === "")) ? (cardCell.itemData.thumbUrl || "") : "")
                                                     imagePath: (cardCell.isWh || cardCell.isWeWs || (cardCell.isWe && (cardCell.itemData.path || "") === "")) ? "" : (cardCell.itemData.previewPath || cardCell.itemData.path || "")
                                                     rev: Number(cardCell.itemData.previewRev || 0)
                                                     useLibraryThumb: !cardCell.isWh && !cardCell.isWe && !cardCell.isWeWs
@@ -16593,7 +16666,7 @@ Item {
                                                 }
 
                                                 // Animated preview: selected card only for Installed WE (heavy 720p WebP),
-                                                // all visible cards for Steam Workshop (tiny default Steam GIFs; static JPEGs allocate 0 FBOs).
+                                                // viewport cards for Steam Workshop (uses bare fullUrl & shares live texture with hero at 0ms).
                                                 Loader {
                                                     id: cardAnimGifLoader
                                                     anchors.fill: parent
@@ -16601,12 +16674,9 @@ Item {
                                                         && !window.closing
                                                         && !window.fullScreenPreview
                                                         && window.reveal >= 0.92
-                                                        && (cardCell.isWeWs || (cardCell.isWe && cardCell.selected && !thumbGrid.selAnimPaused))
-                                                    readonly property string animUrl: !allowPreview
-                                                        ? ""
-                                                        : (cardCell.isWeWs
-                                                            ? String(cardCell.itemData.thumbUrl || cardCell.itemData.fullUrl || "")
-                                                            : wallpapers.weAnimUrlOf(cardCell.itemData))
+                                                        && ((cardCell.isWeWs && (cardCell.selected || (cardCell.wsSeenInView && cardThumb.ready)))
+                                                            || (cardCell.isWe && cardCell.selected && !thumbGrid.selAnimPaused))
+                                                    readonly property string animUrl: allowPreview ? wallpapers.weAnimUrlOf(cardCell.itemData) : ""
                                                     active: allowPreview && animUrl !== ""
                                                     sourceComponent: Item {
                                                         id: gifCardRoot
@@ -16618,10 +16688,53 @@ Item {
 
                                                         property string latchedUrl: ""
                                                         function syncUrl() {
-                                                            if (!thumbGrid.scrollPaused && latchedUrl !== cardAnimGifLoader.animUrl)
+                                                            if ((!thumbGrid.scrollPaused || cardCell.isWeWs) && latchedUrl !== cardAnimGifLoader.animUrl)
                                                                 latchedUrl = cardAnimGifLoader.animUrl
                                                         }
-                                                        Component.onCompleted: syncUrl()
+                                                        readonly property bool animActive: cardAnimGifLoader.allowPreview
+                                                            && (!thumbGrid.scrollPaused || cardCell.isWeWs)
+                                                            && latchedUrl !== ""
+                                                            && latchedUrl === cardAnimGifLoader.animUrl
+                                                        readonly property bool animReady: animActive
+                                                            && gifCardImg.status === AnimatedImage.Ready
+                                                            && (gifCardImg.frameCount > 1 || gifCardImg.hasAnimated)
+                                                        property string registeredMirrorUrl: ""
+                                                        readonly property bool canProvideHeroMirror: cardCell.isWeWs
+                                                            && animReady
+                                                            && gifCardImg.implicitWidth > 0
+                                                            && gifCardImg.implicitHeight > 0
+                                                            && latchedUrl !== ""
+                                                        function unregisterHeroMirror() {
+                                                            if (registeredMirrorUrl === "")
+                                                                return
+                                                            const oldUrl = registeredMirrorUrl
+                                                            registeredMirrorUrl = ""
+                                                            if (window.wsCardAnimMap && window.wsCardAnimMap[oldUrl] === gifCardImg) {
+                                                                delete window.wsCardAnimMap[oldUrl]
+                                                                if (window.selectedItem && window.selectedItem.kind === "we_workshop"
+                                                                    && wallpapers.weAnimUrlOf(window.selectedItem) === oldUrl) {
+                                                                    window.wsCardAnimMapRev++
+                                                                }
+                                                            }
+                                                        }
+                                                        function syncHeroMirror() {
+                                                            if (canProvideHeroMirror) {
+                                                                if (registeredMirrorUrl !== latchedUrl)
+                                                                    unregisterHeroMirror()
+                                                                registeredMirrorUrl = latchedUrl
+                                                                window.wsCardAnimMap[latchedUrl] = gifCardImg
+                                                                if (window.selectedItem && window.selectedItem.kind === "we_workshop"
+                                                                    && wallpapers.weAnimUrlOf(window.selectedItem) === latchedUrl) {
+                                                                    window.wsCardAnimMapRev++
+                                                                }
+                                                            } else {
+                                                                unregisterHeroMirror()
+                                                            }
+                                                        }
+                                                        onCanProvideHeroMirrorChanged: syncHeroMirror()
+                                                        onLatchedUrlChanged: syncHeroMirror()
+                                                        Component.onCompleted: { syncUrl(); syncHeroMirror() }
+                                                        Component.onDestruction: unregisterHeroMirror()
                                                         Connections {
                                                             target: thumbGrid
                                                             function onScrollPausedChanged() { gifCardRoot.syncUrl() }
@@ -16631,34 +16744,54 @@ Item {
                                                             function onAnimUrlChanged() { gifCardRoot.syncUrl() }
                                                         }
 
-                                                        readonly property bool animActive: cardAnimGifLoader.allowPreview
-                                                            && !thumbGrid.scrollPaused
-                                                            && latchedUrl !== ""
-                                                            && latchedUrl === cardAnimGifLoader.animUrl
-                                                        readonly property bool animReady: animActive
-                                                            && gifCardImg.status === AnimatedImage.Ready
-                                                            && (gifCardImg.frameCount > 1 || gifCardImg.hasAnimated)
-
-                                                        Item {
-                                                            id: gifCardWrap
+                                                        AnimatedImage {
+                                                            id: gifCardImg
+                                                            property bool hasAnimated: false
+                                                            readonly property bool hasDims: implicitWidth > 0 && implicitHeight > 0
+                                                            z: -1
+                                                            x: 0
+                                                            y: 0
+                                                            width: hasDims ? implicitWidth : 1
+                                                            height: hasDims ? implicitHeight : 1
+                                                            visible: gifCardRoot.animReady
+                                                            source: gifCardRoot.latchedUrl
+                                                            fillMode: Image.Stretch
+                                                            playing: gifCardRoot.animActive && (cardCell.inViewport || cardCell.selected)
+                                                            smooth: true
+                                                            asynchronous: true
+                                                            cache: true
+                                                            onSourceChanged: hasAnimated = false
+                                                            onCurrentFrameChanged: if (currentFrame > 0) hasAnimated = true
+                                                            onStatusChanged: {
+                                                                if (status === AnimatedImage.Error && cardCell.isWeWs && cardThumb.ready && gifCardRoot.latchedUrl !== "")
+                                                                    wallpapers.wsStaticUrlMap[gifCardRoot.latchedUrl] = true
+                                                            }
+                                                        }
+                                                        ShaderEffectSource {
+                                                            id: cardCropTex
                                                             anchors.fill: parent
                                                             visible: false
-                                                            layer.enabled: gifCardRoot.animReady
-                                                            layer.smooth: true
-                                                            layer.textureSize: Qt.size(gifCardRoot.texW, gifCardRoot.texH)
-                                                            AnimatedImage {
-                                                                id: gifCardImg
-                                                                property bool hasAnimated: false
-                                                                anchors.fill: parent
-                                                                source: gifCardRoot.latchedUrl
-                                                                fillMode: Image.PreserveAspectCrop
-                                                                playing: gifCardRoot.animActive
-                                                                smooth: true
-                                                                asynchronous: true
-                                                                cache: true
-                                                                onSourceChanged: hasAnimated = false
-                                                                onCurrentFrameChanged: if (currentFrame > 0) hasAnimated = true
+                                                            live: true
+                                                            hideSource: true
+                                                            smooth: true
+                                                            sourceItem: gifCardRoot.animReady ? gifCardImg : null
+                                                            sourceRect: {
+                                                                const sw = gifCardImg.implicitWidth
+                                                                const sh = gifCardImg.implicitHeight
+                                                                const cw = Math.max(1, cardFrame.width)
+                                                                const ch = Math.max(1, cardFrame.height)
+                                                                if (sw <= 0 || sh <= 0)
+                                                                    return Qt.rect(0, 0, 0, 0)
+                                                                const cardAr = cw / ch
+                                                                const imgAr = sw / sh
+                                                                if (imgAr > cardAr) {
+                                                                    const rw = sh * cardAr
+                                                                    return Qt.rect((sw - rw) * 0.5, 0, rw, sh)
+                                                                }
+                                                                const rh = sw / cardAr
+                                                                return Qt.rect(0, (sh - rh) * 0.5, sw, rh)
                                                             }
+                                                            textureSize: Qt.size(gifCardRoot.texW, gifCardRoot.texH)
                                                         }
                                                         Item {
                                                             id: gifCardMask
@@ -16683,13 +16816,13 @@ Item {
                                                         }
                                                         MultiEffect {
                                                             anchors.fill: parent
-                                                            source: gifCardWrap.layer.enabled ? gifCardWrap : null
+                                                            source: (gifCardRoot.animReady && cardCropTex.sourceItem !== null) ? cardCropTex : null
                                                             maskEnabled: gifCardMask.layer.enabled
                                                             maskSource: gifCardMask.layer.enabled ? gifCardMask : null
                                                             maskThresholdMin: 0.5
                                                             maskSpreadAtMin: 1.0
                                                             opacity: gifCardRoot.animReady ? 1 : 0
-                                                            visible: gifCardRoot.animReady && gifCardWrap.layer.enabled && gifCardMask.layer.enabled && opacity > 0.004
+                                                            visible: gifCardRoot.animReady && cardCropTex.sourceItem !== null && gifCardMask.layer.enabled && opacity > 0.004
                                                             Behavior on opacity { enabled: gifCardRoot.animActive; NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
                                                         }
                                                     }
@@ -19825,13 +19958,17 @@ Item {
                         source: {
                             if (!visible)
                                 return ""
-                            if (window.selectedItem.kind === "wallhaven" || window.selectedItem.kind === "we_workshop")
+                            if (window.selectedItem.kind === "wallhaven")
                                 return window.selectedItem.fullUrl || window.selectedItem.thumbUrl || ""
+                            if (window.selectedItem.kind === "we_workshop")
+                                return wallpapers.weSteamThumbUrl(window.selectedItem.fullUrl || window.selectedItem.thumbUrl || "")
                             const base = wallpapers.pathToFileUrl(window.selectedItem.hdPreviewPath || window.selectedItem.previewPath || window.selectedItem.path)
                             const r = Number(window.selectedItem.previewRev || 0)
                             return (base !== "" && r > 0) ? (base + "?v=" + r) : base
                         }
-                        sourceSize: Qt.size(window.previewMaxDim, window.previewMaxDim)
+                        sourceSize: (window.selectedItem && window.selectedItem.kind === "we_workshop")
+                            ? Qt.size(0, 0)
+                            : Qt.size(window.previewMaxDim, window.previewMaxDim)
                         fillMode: Image.PreserveAspectFit
                         smooth: true
                         asynchronous: true
