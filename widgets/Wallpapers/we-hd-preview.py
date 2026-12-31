@@ -62,20 +62,6 @@ def _is_web_meta(meta: dict) -> bool:
     return wt in ("web", "application") or fr.endswith((".html", ".htm"))
 
 
-def _is_web_project_dir(project_dir: str) -> bool:
-    if not project_dir:
-        return False
-    pj = os.path.join(project_dir, "project.json")
-    if not os.path.isfile(pj):
-        return False
-    try:
-        with open(pj, "r", encoding="utf-8", errors="replace") as f:
-            meta = json.load(f)
-        return _is_web_meta(meta)
-    except Exception:
-        return False
-
-
 def _unique_tmp(path: str, suffix: str = "tmp") -> str:
     return f"{path}.{os.getpid()}.{threading.get_ident()}.{suffix}"
 
@@ -151,12 +137,12 @@ def prune_orphaned_by_keys(
                 sib_anim = os.path.join(d, prefix_k + "_anim.webp")
                 vdir = valid_dir_by_key.get(prefix_k, "") if valid_dir_by_key else ""
                 is_vid = _is_video_project_dir(vdir) if vdir else False
-                is_wb = (not is_vid) and (_is_web_project_dir(vdir) if vdir else False)
+                is_native = bool(vdir) and (not is_vid)
                 has_sib_anim = os.path.isfile(sib_anim)
                 bad_still = (
                     (not is_valid_still_jpg(fp))
                     or is_still_poisoned(fp, sib_anim if has_sib_anim else "", is_video=is_vid)
-                    or (is_wb and has_sib_anim and is_web_still_glitched(fp, sib_anim))
+                    or (is_native and has_sib_anim and is_native_still_glitched(fp, sib_anim))
                 )
                 if bad_still:
                     try:
@@ -170,8 +156,8 @@ def prune_orphaned_by_keys(
             if validate_we and low.endswith("_anim.webp"):
                 prefix_k = fn.split("_", 1)[0].lower()
                 vdir = valid_dir_by_key.get(prefix_k, "") if valid_dir_by_key else ""
-                is_wb = _is_web_project_dir(vdir) if vdir else False
-                bad_anim = (not is_valid_anim_webp(fp)) or (is_wb and is_web_anim_glitched(fp))
+                is_native = bool(vdir) and (not _is_video_project_dir(vdir))
+                bad_anim = (not is_valid_anim_webp(fp)) or (is_native and is_native_anim_glitched(fp))
                 if bad_anim:
                     try:
                         os.remove(fp)
@@ -1138,7 +1124,7 @@ def _count_collapsed_blocks(b_rgb, b_std, b_edge, ref_b_rgb, ref_b_std, ref_b_ed
 
 
 def _is_probe_torn_vs_clean_ref(probe_rgb: np.ndarray, clean_probes: list) -> bool:
-    """Detect whether a single Web probe (still or frame) is half/quadrant-torn vs clean reference probes."""
+    """Detect whether a single native Scene/Web probe (still or frame) is torn or mid-pass vs clean references."""
     if not clean_probes:
         return False
     p_std, p_edge = _probe160_stats(probe_rgb)
@@ -1153,6 +1139,11 @@ def _is_probe_torn_vs_clean_ref(probe_rgb: np.ndarray, clean_probes: list) -> bo
     if med_edge > 3.0 and p_edge < 0.68 * med_edge and min_diff > 8.0:
         return True
     if len(clean_probes) >= 2:
+        clean_med = np.median(np.stack(clean_probes, axis=0), axis=0)
+        med_clean_dm = float(np.median([float(np.mean(np.abs(g - clean_med))) for g in clean_probes]))
+        ext_dm = float(np.mean(np.abs(probe_rgb - clean_med)))
+        if ext_dm > max(7.5, 2.8 * med_clean_dm + 3.5) and min_diff > 7.0:
+            return True
         b_list = [_probe160_block_stats(g) for g in clean_probes]
         ref_b_rgb = np.median(np.stack([x[0] for x in b_list], axis=0), axis=0)
         ref_b_std = np.median(np.stack([x[1] for x in b_list], axis=0), axis=0)
@@ -1163,8 +1154,8 @@ def _is_probe_torn_vs_clean_ref(probe_rgb: np.ndarray, clean_probes: list) -> bo
     return False
 
 
-def _find_web_glitch_indices(probes: list, stds: np.ndarray, edges: np.ndarray = None, cyclic: bool = True) -> set:
-    """Detect CEF/WebGL PrintWindow torn/dropped-tile frames (A->B->A blinks, global & 4x4 tile collapses)."""
+def _find_native_glitch_indices(probes: list, stds: np.ndarray, edges: np.ndarray = None, cyclic: bool = True) -> set:
+    """Detect Scene D3D11 mid-pass & CEF/WebGL tile-tear PrintWindow glitches (1-2 frame blinks, global & 4x4 collapses)."""
     n = len(probes)
     if n < 4:
         return set()
@@ -1174,6 +1165,8 @@ def _find_web_glitch_indices(probes: list, stds: np.ndarray, edges: np.ndarray =
     step_diffs = [float(np.mean(np.abs(probes[(i + 1) % n] - probes[i]))) for i in range(step_count)]
     med_step = float(np.median(step_diffs)) if step_diffs else 0.0
     med_probe = np.median(np.stack(probes, axis=0), axis=0)
+    dmeds = [float(np.mean(np.abs(p - med_probe))) for p in probes]
+    med_dmed = float(np.median(dmeds))
 
     b_items = [_probe160_block_stats(p) for p in probes]
     b_rgbs = np.stack([x[0] for x in b_items], axis=0)
@@ -1187,44 +1180,64 @@ def _find_web_glitch_indices(probes: list, stds: np.ndarray, edges: np.ndarray =
     for i in range(n):
         c = probes[i]
         if cyclic:
-            p = probes[(i - 1) % n]
-            nx = probes[(i + 1) % n]
+            pi, ni = (i - 1) % n, (i + 1) % n
         elif 0 < i < n - 1:
-            p = probes[i - 1]
-            nx = probes[i + 1]
+            pi, ni = i - 1, i + 1
         elif i == 0:
-            p = probes[1]
-            nx = probes[2]
+            pi, ni = 1, 2
         else:
-            p = probes[n - 2]
-            nx = probes[n - 3]
+            pi, ni = n - 2, n - 3
+        p, nx = probes[pi], probes[ni]
         dp = float(np.mean(np.abs(c - p)))
         dn = float(np.mean(np.abs(c - nx)))
         dpn = float(np.mean(np.abs(p - nx)))
+        dm_c = dmeds[i]
         std_drop_soft = (med_std > 12.0) and (float(stds[i]) < 0.95 * med_std)
         edge_drop_soft = (edges is not None) and (med_edge > 2.0) and (float(edges[i]) < 0.88 * med_edge)
-        is_blink = (
+        is_outlier_vs_nbr = dm_c > max(1.35 * min(dmeds[pi], dmeds[ni]) + 2.5, 1.8 * med_dmed + 2.5)
+        is_blink1 = (
             (
-                (dp > max(8.0, 4.0 * med_step) and dn > max(8.0, 4.0 * med_step) and dpn < 0.35 * min(dp, dn))
-                or (dp > max(4.5, 6.0 * med_step) and dn > max(4.5, 6.0 * med_step) and dpn < 0.30 * min(dp, dn))
+                (dp > max(6.0, 4.0 * med_step) and dn > max(6.0, 4.0 * med_step) and dpn < 0.40 * min(dp, dn))
+                or (dp > max(4.5, 6.0 * med_step) and dn > max(4.5, 6.0 * med_step) and dpn < 0.35 * min(dp, dn))
             )
-            and (std_drop_soft or edge_drop_soft)
+            and (is_outlier_vs_nbr or std_drop_soft or edge_drop_soft)
         )
-        diff_med = float(np.mean(np.abs(c - med_probe)))
+        is_blink2 = False
+        if cyclic or (0 < i < n - 2):
+            i2 = (i + 1) % n
+            n2 = (i + 2) % n
+            c2, nx2 = probes[i2], probes[n2]
+            d_in = float(np.mean(np.abs(c - p)))
+            d_out = float(np.mean(np.abs(c2 - nx2)))
+            d_skip = float(np.mean(np.abs(p - nx2)))
+            if (
+                d_in > max(6.5, 4.5 * med_step)
+                and d_out > max(6.5, 4.5 * med_step)
+                and d_skip < 0.38 * min(d_in, d_out)
+                and dm_c > 1.8 * med_dmed + 2.5
+                and dmeds[i2] > 1.8 * med_dmed + 2.5
+            ):
+                bad.add(i)
+                bad.add(i2)
+                is_blink2 = True
+        is_edge_glitch = (
+            (not cyclic and i in (0, n - 1) and dp > max(6.0, 4.0 * med_step) and dm_c > max(7.5, 2.5 * med_dmed + 3.0))
+            or (cyclic and i == 0 and dp > max(6.0, 4.0 * med_step) and dm_c > max(7.5, 3.0 * med_dmed + 3.5) and dmeds[n - 1] < 0.55 * dm_c)
+        )
         is_collapse = (
-            (med_std > 15.0 and float(stds[i]) < 0.80 * med_std and diff_med > 8.0)
-            or (edges is not None and med_edge > 3.0 and float(edges[i]) < 0.65 * med_edge and diff_med > 8.0)
+            (med_std > 15.0 and float(stds[i]) < 0.80 * med_std and dm_c > 8.0)
+            or (edges is not None and med_edge > 3.0 and float(edges[i]) < 0.65 * med_edge and dm_c > 8.0)
         )
         is_block_collapse = _count_collapsed_blocks(
             b_rgbs[i], b_stds[i], b_edges[i], med_b_rgb, med_b_std, med_b_edge
         ) >= 2
-        if is_blink or is_collapse or is_block_collapse:
+        if is_blink1 or is_blink2 or is_edge_glitch or is_collapse or is_block_collapse:
             bad.add(i)
     return bad
 
 
-def is_web_anim_glitched(anim_path: str) -> bool:
-    """Detect baked-in CEF PrintWindow tile-tear/blinking frames in a Web wallpaper _anim.webp."""
+def is_native_anim_glitched(anim_path: str) -> bool:
+    """Detect baked-in Scene mid-pass or CEF tile-tear blinking frames in a native WE _anim.webp."""
     if not anim_path or not os.path.isfile(anim_path):
         return False
     try:
@@ -1242,7 +1255,7 @@ def is_web_anim_glitched(anim_path: str) -> bool:
                 probes.append(arr)
                 stds.append(s)
                 edges.append(e)
-        bad = _find_web_glitch_indices(
+        bad = _find_native_glitch_indices(
             probes,
             np.asarray(stds, dtype=np.float32),
             np.asarray(edges, dtype=np.float32),
@@ -1253,8 +1266,8 @@ def is_web_anim_glitched(anim_path: str) -> bool:
         return False
 
 
-def is_web_still_glitched(ext_path: str, anim_path: str = "") -> bool:
-    """Detect half/quadrant-torn CEF PrintWindow _ext.jpg stills by comparing against sibling _anim.webp frames."""
+def is_native_still_glitched(ext_path: str, anim_path: str = "") -> bool:
+    """Detect torn or mid-pass native PrintWindow _ext.jpg stills by comparing against clean sibling _anim.webp frames."""
     if not ext_path or not os.path.isfile(ext_path) or not anim_path or not os.path.isfile(anim_path):
         return False
     try:
@@ -1273,8 +1286,7 @@ def is_web_still_glitched(ext_path: str, anim_path: str = "") -> bool:
             nf = int(getattr(im, "n_frames", 1))
             if nf < 2:
                 return False
-            idxs = sorted({int(round(j * (nf - 1) / 7.0)) for j in range(min(8, nf))})
-            for idx in idxs:
+            for idx in range(nf):
                 im.seek(idx)
                 arr = np.asarray(im.convert("RGB").resize((160, 90), Image.Resampling.BILINEAR), dtype=np.float32)
                 s, e = _probe160_stats(arr)
@@ -1283,23 +1295,29 @@ def is_web_still_glitched(ext_path: str, anim_path: str = "") -> bool:
                 s_edges.append(e)
         if not samples:
             return False
+        bad_anim = _find_native_glitch_indices(
+            samples,
+            np.asarray(s_stds, dtype=np.float32),
+            np.asarray(s_edges, dtype=np.float32),
+            cyclic=True,
+        )
         med_std = float(np.median(s_stds))
         med_edge = float(np.median(s_edges))
         clean_samples = [
             samples[i] for i in range(len(samples))
-            if s_stds[i] >= 0.85 * med_std and s_edges[i] >= 0.78 * med_edge
-        ] or samples
+            if i not in bad_anim and s_stds[i] >= 0.85 * med_std and s_edges[i] >= 0.78 * med_edge
+        ] or [samples[i] for i in range(len(samples)) if i not in bad_anim] or samples
         return _is_probe_torn_vs_clean_ref(ext_rgb, clean_samples)
     except Exception:
         return False
 
 
-def _scrub_web_frames(rgb_frames: list, probes: list, stds: list, edges: list):
-    """Repair isolated 1-2 frame CEF tile-tear glitches by linear interpolation and drop unrepairable edge tears."""
+def _scrub_native_frames(rgb_frames: list, probes: list, stds: list, edges: list):
+    """Repair isolated 1-2 frame Scene/Web PrintWindow glitches by interpolation and drop unrepairable edge glitches."""
     n = len(rgb_frames)
     if n < 4:
         return rgb_frames, set()
-    bad = _find_web_glitch_indices(
+    bad = _find_native_glitch_indices(
         probes,
         np.asarray(stds, dtype=np.float32),
         np.asarray(edges, dtype=np.float32),
@@ -2053,13 +2071,13 @@ def run_native_anim_batch(project_dirs: list, we_exe: str = "", force: bool = Fa
                 cloak_hwnd(hwnd, strip_borders=True, resize_wh=(RENDER_W, RENDER_H))
                 time.sleep(0.65 if is_web else 0.16)
 
-            # Capture 33 frames (37 for Web/CEF to absorb any dropped edge tear) at 12fps and supersample
+            # Capture 37 frames (33 + 4 spare to absorb any dropped edge glitches) at 12fps and supersample
             # 1920x1080 -> 1280x720 seamless HD WebP loop (2.33s).
             target_fps = ANIM_TARGET_FPS
             n_out = ANIM_FRAME_COUNT
             k_blend = ANIM_BLEND_FRAMES
             need = n_out + k_blend
-            capture_count = need + (4 if is_web else 0)
+            capture_count = need + 4
             step_s = 1.0 / target_fps
             rgb_frames = []
             probes = []
@@ -2068,33 +2086,40 @@ def run_native_anim_batch(project_dirs: list, we_exe: str = "", force: bool = Fa
             still_cands = []
             ref_stds = []
             ref_edges = []
+            ref_probes = []
+            step_hist = []
             ref_b_rgb = None
             ref_b_std = None
             ref_b_edge = None
             prev_probe = None
 
-            # Warmup 3 probes for Web/CEF so frame 0/1 already have clean global & 4x4 tile baselines
-            if is_web:
-                warm = []
-                for wi in range(3):
-                    if wi > 0:
-                        time.sleep(0.045)
-                    wfr = grab_client_bgr(hwnd, flush_dwm=True, prefer_full_content=True)
-                    if wfr is None:
-                        continue
-                    wpr = cv2.cvtColor(cv2.resize(wfr, (160, 90), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB).astype(np.float32)
-                    ws, we = _probe160_stats(wpr)
-                    warm.append((ws + we * 2.0, wpr, ws, we))
-                if warm:
-                    warm.sort(key=lambda x: x[0], reverse=True)
-                    top_w = warm[: max(1, min(2, len(warm)))]
-                    ref_stds = [x[2] for x in top_w]
-                    ref_edges = [x[3] for x in top_w]
-                    prev_probe = top_w[0][1]
-                    wb = [_probe160_block_stats(x[1]) for x in top_w]
-                    ref_b_rgb = np.median(np.stack([x[0] for x in wb], axis=0), axis=0)
-                    ref_b_std = np.median(np.stack([x[1] for x in wb], axis=0), axis=0)
-                    ref_b_edge = np.median(np.stack([x[2] for x in wb], axis=0), axis=0)
+            # Warmup 5 probes for all native captures (Scene & Web) using pixel-wise median so frame 0/1
+            # start with clean global & 4x4 baselines even if a warmup grab catches a mid-pass D3D11 frame.
+            warm = []
+            for wi in range(5):
+                if wi > 0:
+                    time.sleep(0.035)
+                wfr = grab_client_bgr(hwnd, flush_dwm=True, prefer_full_content=True)
+                if wfr is None:
+                    continue
+                wpr = cv2.cvtColor(cv2.resize(wfr, (160, 90), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB).astype(np.float32)
+                ws, we = _probe160_stats(wpr)
+                warm.append((wpr, ws, we))
+            if warm:
+                warm_med = np.median(np.stack([x[0] for x in warm], axis=0), axis=0)
+                warm_scored = sorted(
+                    warm,
+                    key=lambda x: (float(np.mean(np.abs(x[0] - warm_med))), -(x[1] + x[2] * 2.0)),
+                )
+                top_w = warm_scored[: max(1, min(3, len(warm_scored)))]
+                ref_stds = [x[1] for x in top_w]
+                ref_edges = [x[2] for x in top_w]
+                ref_probes = [x[0] for x in top_w]
+                prev_probe = top_w[0][0]
+                wb = [_probe160_block_stats(x[0]) for x in top_w]
+                ref_b_rgb = np.median(np.stack([x[0] for x in wb], axis=0), axis=0)
+                ref_b_std = np.median(np.stack([x[1] for x in wb], axis=0), axis=0)
+                ref_b_edge = np.median(np.stack([x[2] for x in wb], axis=0), axis=0)
 
             t_rec = time.perf_counter()
             for fi in range(capture_count):
@@ -2102,7 +2127,7 @@ def run_native_anim_batch(project_dirs: list, we_exe: str = "", force: bool = Fa
                 rem = target_t - time.perf_counter()
                 if rem > 0.002:
                     time.sleep(rem)
-                fr = grab_client_bgr(hwnd, flush_dwm=is_web, prefer_full_content=is_web)
+                fr = grab_client_bgr(hwnd, flush_dwm=True, prefer_full_content=True)
                 if fr is None:
                     continue
                 small = cv2.resize(fr, (OUT_W, OUT_H), interpolation=cv2.INTER_AREA)
@@ -2110,32 +2135,43 @@ def run_native_anim_batch(project_dirs: list, we_exe: str = "", force: bool = Fa
                 pr = cv2.resize(rgb_sm, (160, 90), interpolation=cv2.INTER_AREA).astype(np.float32)
                 ps, pe = _probe160_stats(pr)
 
-                # CEF/WebGL PrintWindow can occasionally catch mid-frame GPU tile rasterization;
-                # immediately flush DWM and retry up to 2x so the intact swapchain frame is captured.
+                # PrintWindow can catch D3D11 Scene mid-render-pass frames or CEF/WebGL tile tears;
+                # flush DWM and retry up to 3x, using snap-back comparison so fast animations never stutter.
                 accepted_clean = True
-                if is_web and ref_stds:
+                if ref_stds:
                     med_rs = float(np.median(ref_stds))
                     med_re = float(np.median(ref_edges))
+                    med_s = float(np.median(step_hist)) if len(step_hist) >= 3 else 2.0
+                    recent_refs = ref_probes[-12:]
+                    ref_med_pr = np.median(np.stack(recent_refs, axis=0), axis=0) if recent_refs else None
+                    ref_med_dm = (
+                        float(np.median([float(np.mean(np.abs(rp - ref_med_pr))) for rp in recent_refs]))
+                        if (ref_med_pr is not None and len(recent_refs) >= 2) else 2.0
+                    )
 
-                    def _is_live_torn(c_pr, c_ps, c_pe) -> bool:
-                        prev_d = float(np.mean(np.abs(c_pr - prev_probe))) if prev_probe is not None else 0.0
-                        if (
+                    def _live_issue(c_pr, c_ps, c_pe):
+                        d_prev = float(np.mean(np.abs(c_pr - prev_probe))) if prev_probe is not None else 0.0
+                        d_ref = float(np.mean(np.abs(c_pr - ref_med_pr))) if ref_med_pr is not None else 0.0
+                        hard_torn = (
                             (med_rs > 12.0 and c_ps < 0.88 * med_rs)
                             or (med_re > 2.0 and c_pe < 0.80 * med_re)
-                            or (prev_d > 8.0 and (c_ps < 0.95 * med_rs or c_pe < 0.88 * med_re))
-                        ):
-                            return True
-                        if ref_b_rgb is not None:
+                            or (d_prev > 8.0 and (c_ps < 0.95 * med_rs or c_pe < 0.88 * med_re))
+                        )
+                        if not hard_torn and ref_b_rgb is not None:
                             cb_rgb, cb_std, cb_edge = _probe160_block_stats(c_pr)
                             if _count_collapsed_blocks(cb_rgb, cb_std, cb_edge, ref_b_rgb, ref_b_std, ref_b_edge) >= 2:
-                                return True
-                        return False
+                                hard_torn = True
+                        jump_suspect = (
+                            (d_prev > max(6.0, 3.5 * med_s))
+                            or (ref_med_pr is not None and d_ref > max(9.0, 2.8 * ref_med_dm + 4.0) and d_prev > max(4.5, 2.5 * med_s))
+                        )
+                        return hard_torn, jump_suspect, d_prev, d_ref
 
-                    if _is_live_torn(pr, ps, pe):
-                        accepted_clean = False
-                        best_tuple = (ps + pe * 2.0, fr, rgb_sm, pr, ps, pe, False)
-                        for _retry in range(2):
-                            time.sleep(0.022)
+                    hard0, jump0, dp0, dr0 = _live_issue(pr, ps, pe)
+                    if hard0 or jump0:
+                        cands = [(hard0, jump0, dp0, dr0, fr, rgb_sm, pr, ps, pe)]
+                        for _retry in range(3):
+                            time.sleep(0.020)
                             fr2 = grab_client_bgr(hwnd, flush_dwm=True, prefer_full_content=True)
                             if fr2 is None:
                                 continue
@@ -2143,13 +2179,31 @@ def run_native_anim_batch(project_dirs: list, we_exe: str = "", force: bool = Fa
                             rgb2 = cv2.cvtColor(sm2, cv2.COLOR_BGR2RGB)
                             pr2 = cv2.resize(rgb2, (160, 90), interpolation=cv2.INTER_AREA).astype(np.float32)
                             ps2, pe2 = _probe160_stats(pr2)
-                            clean2 = not _is_live_torn(pr2, ps2, pe2)
-                            sc2 = (ps2 + pe2 * 2.0) + (1000.0 if clean2 else 0.0)
-                            if sc2 > best_tuple[0]:
-                                best_tuple = (sc2, fr2, rgb2, pr2, ps2, pe2, clean2)
-                            if clean2:
+                            h2, j2, dp2, dr2 = _live_issue(pr2, ps2, pe2)
+                            cands.append((h2, j2, dp2, dr2, fr2, rgb2, pr2, ps2, pe2))
+                            if not h2 and not j2:
                                 break
-                        _, fr, rgb_sm, pr, ps, pe, accepted_clean = best_tuple
+                        fully_clean = [c for c in cands if not c[0] and not c[1]]
+                        if fully_clean:
+                            best = min(fully_clean, key=lambda c: c[2])
+                            _, _, _, _, fr, rgb_sm, pr, ps, pe = best
+                            accepted_clean = True
+                        elif hard0:
+                            best = min(cands, key=lambda c: (1 if c[0] else 0, c[2] + c[3] * 0.5 - (c[7] + c[8] * 2.0) * 0.05))
+                            _, _, _, _, fr, rgb_sm, pr, ps, pe = best
+                            accepted_clean = not best[0]
+                        else:
+                            retries = cands[1:]
+                            snapped = [
+                                c for c in retries
+                                if (not c[0]) and ((dp0 > 0.1 and c[2] < 0.62 * dp0) or (dr0 > 0.1 and c[3] < 0.62 * dr0))
+                            ]
+                            if snapped:
+                                best = min(snapped, key=lambda c: c[2] + c[3] * 0.5)
+                                _, _, _, _, fr, rgb_sm, pr, ps, pe = best
+                                accepted_clean = True
+                            else:
+                                accepted_clean = True
 
                 cur_idx = len(rgb_frames)
                 rgb_frames.append(rgb_sm)
@@ -2157,21 +2211,24 @@ def run_native_anim_batch(project_dirs: list, we_exe: str = "", force: bool = Fa
                 p_stds.append(ps)
                 p_edges.append(pe)
                 if accepted_clean:
+                    if prev_probe is not None:
+                        step_hist.append(float(np.mean(np.abs(pr - prev_probe))))
                     ref_stds.append(ps)
                     ref_edges.append(pe)
+                    ref_probes.append(pr)
                     prev_probe = pr
                 if cur_idx in (0, 5, 11, 17, 23, 29):
                     still_cands.append((cur_idx, fr, pr, ps, pe))
 
-            bad_web_idx = set()
-            if is_web and len(rgb_frames) >= 12:
-                rgb_frames, bad_web_idx = _scrub_web_frames(rgb_frames, probes, p_stds, p_edges)
+            bad_native_idx = set()
+            if len(rgb_frames) >= 12:
+                rgb_frames, bad_native_idx = _scrub_native_frames(rgb_frames, probes, p_stds, p_edges)
 
             # Pick the sharpest non-glitched 1920x1080 frame (closest to clean median) instead of blindly frame 0
             best_bgr = None
-            clean_probes = [probes[i] for i in range(len(probes)) if i not in bad_web_idx] or probes
+            clean_probes = [probes[i] for i in range(len(probes)) if i not in bad_native_idx] or probes
             med_clean_probe = np.median(np.stack(clean_probes, axis=0), axis=0) if clean_probes else None
-            clean_cands = [c for c in still_cands if c[0] not in bad_web_idx] or still_cands
+            clean_cands = [c for c in still_cands if c[0] not in bad_native_idx] or still_cands
             if clean_cands:
                 best_cand_score = -1e9
                 for _ci, c_bgr, c_pr, c_ps, c_pe in clean_cands:
@@ -2181,8 +2238,8 @@ def run_native_anim_batch(project_dirs: list, we_exe: str = "", force: bool = Fa
                         best_cand_score = sc
                         best_bgr = c_bgr
 
-            # Also heal an existing torn Web _ext.jpg if it diverges or tile-collapses vs our clean recording
-            if not need_still and is_web and clean_probes and os.path.isfile(ext_path):
+            # Also heal an existing torn/mid-pass _ext.jpg if it diverges or tile-collapses vs our clean recording
+            if not need_still and clean_probes and os.path.isfile(ext_path):
                 try:
                     ebuf = np.fromfile(ext_path, dtype=np.uint8)
                     ebgr = cv2.imdecode(ebuf, cv2.IMREAD_COLOR) if ebuf.size > 0 else None
@@ -2410,9 +2467,10 @@ def extract_one_project(project_dir: str, force: bool = False, allow_native_snap
     is_web = _is_web_meta(meta)
     frel = str(meta.get("file") or "").strip()
 
+    is_native = not is_video
     anim_exists = os.path.isfile(anim_path)
     valid_anim = is_valid_anim_webp(anim_path) if anim_exists else False
-    glitched_anim = (not valid_anim) or (is_web and is_web_anim_glitched(anim_path)) if anim_exists else False
+    glitched_anim = (not valid_anim) or (is_native and is_native_anim_glitched(anim_path)) if anim_exists else False
     has_anim = bool(
         anim_exists
         and not force
@@ -2429,7 +2487,7 @@ def extract_one_project(project_dir: str, force: bool = False, allow_native_snap
         poisoned_still = (
             (not valid_still)
             or is_still_poisoned(ext_path, sib_anim_ref, is_video=is_video)
-            or (is_web and bool(sib_anim_ref) and is_web_still_glitched(ext_path, sib_anim_ref))
+            or (is_native and bool(sib_anim_ref) and is_native_still_glitched(ext_path, sib_anim_ref))
         )
         if not force and os.path.getmtime(ext_path) >= pmt and valid_still and not poisoned_still:
             has_still = True
