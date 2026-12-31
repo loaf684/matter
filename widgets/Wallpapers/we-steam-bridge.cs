@@ -398,7 +398,93 @@ namespace WeSteamBridge
         private static extern bool Process32NextW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
 
         [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref uint lpdwSize);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool CloseHandle(IntPtr hObject);
+
+        private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000U;
+
+        private static string GetProcessBaseNameFast(uint pid)
+        {
+            if (pid == 0) return "";
+            IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (h == IntPtr.Zero) return "";
+            try
+            {
+                var sb = new StringBuilder(260);
+                uint len = (uint)sb.Capacity;
+                if (!QueryFullProcessImageNameW(h, 0, sb, ref len) || len == 0)
+                    return "";
+                string full = sb.ToString(0, (int)len);
+                int slash = full.LastIndexOf('\\');
+                string name = slash >= 0 ? full.Substring(slash + 1) : full;
+                if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                    name = name.Substring(0, name.Length - 4);
+                return name;
+            }
+            catch
+            {
+                return "";
+            }
+            finally
+            {
+                CloseHandle(h);
+            }
+        }
+
+        private static bool HasAnyProcessNamed(params string[] names)
+        {
+            for (int i = 0; i < names.Length; i++)
+            {
+                try
+                {
+                    Process[] procs = Process.GetProcessesByName(names[i]);
+                    bool any = procs.Length > 0;
+                    for (int j = 0; j < procs.Length; j++)
+                    {
+                        try { procs[j].Dispose(); } catch { }
+                    }
+                    if (any) return true;
+                }
+                catch { }
+            }
+            return false;
+        }
+
+        private static bool IsWeProcessRunning(bool trustTrayWindow = true)
+        {
+            if (trustTrayWindow && FindWindowW("WPETrayWindow", null) != IntPtr.Zero)
+                return true;
+            return HasAnyProcessNamed("wallpaper64", "wallpaper32");
+        }
+
+        private static void SweepStaleTmpFiles(string dir, string baseName, double maxAgeSec = 30.0)
+        {
+            if (string.IsNullOrEmpty(dir)) return;
+            try
+            {
+                DateTime cutoff = DateTime.UtcNow.AddSeconds(-maxAgeSec);
+                string prefix = string.IsNullOrEmpty(baseName) ? "" : (baseName + ".");
+                foreach (string fp in Directory.EnumerateFiles(dir, "*.tmp", SearchOption.TopDirectoryOnly))
+                {
+                    try
+                    {
+                        string fn = Path.GetFileName(fp) ?? "";
+                        if (!fn.StartsWith("transition_old_", StringComparison.OrdinalIgnoreCase)
+                            && (string.IsNullOrEmpty(prefix) || !fn.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
+                            continue;
+                        if (File.GetLastWriteTimeUtc(fp) < cutoff)
+                            File.Delete(fp);
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
 
         private static bool IsWpeLiveChild(IntPtr ch)
         {
@@ -438,9 +524,7 @@ namespace WeSteamBridge
 
         private static IntPtr GetActiveWpeHwnd()
         {
-            bool running = Process.GetProcessesByName("wallpaper64").Length > 0
-                || Process.GetProcessesByName("wallpaper32").Length > 0;
-            if (!running) return IntPtr.Zero;
+            if (!IsWeProcessRunning(true)) return IntPtr.Zero;
             IntPtr found = IntPtr.Zero;
             EnumWindowsProc childCb = (ch, lp) =>
             {
@@ -521,17 +605,21 @@ namespace WeSteamBridge
             int clampedExtra = Math.Max(0, Math.Min(2000, extraMs));
             string normType = (metaType ?? "").Trim().ToLowerInvariant();
             bool isWeb = normType == "web" || normType == "application";
+            bool isVideo = normType == "video";
 
-            byte[] staticBaselineRgb = SampleStaticBaselineFingerprint(oldFrameHint);
-            byte[] baselineRgb = staticBaselineRgb;
-            if (wasActive && beforeHwnd != 0)
+            byte[] staticBaselineRgb = SampleWindowsStaticBaselineFingerprint();
+            byte[] oldFrameRgb = !string.IsNullOrEmpty(oldFrameHint) ? SampleImageBaselineFingerprint(oldFrameHint) : null;
+            byte[] baselineRgb = oldFrameRgb;
+            if (baselineRgb == null && wasActive && beforeHwnd != 0)
             {
                 int bw, bh;
                 double bm, bs, be;
                 byte[] bGrid;
-                if (CaptureDesktopWpeToJpeg(new IntPtr(beforeHwnd), null, 0, out bw, out bh, out bm, out bs, out be, false, out bGrid) && bGrid != null)
+                if (CaptureDesktopWpeToJpeg(new IntPtr(beforeHwnd), null, 0, out bw, out bh, out bm, out bs, out be, false, out bGrid, true) && bGrid != null)
                     baselineRgb = bGrid;
             }
+            if (baselineRgb == null)
+                baselineRgb = staticBaselineRgb;
 
             int minFadeWaitMs = clampedFade > 0 ? (clampedFade + 180) : 120;
             int maxWindowWaitMs = Math.Max(clampedFade + 2400, 3600);
@@ -581,7 +669,9 @@ namespace WeSteamBridge
             bool frameReady = false;
             if (!superseded && lastHwnd != IntPtr.Zero)
             {
-                int frameMaxMs = isWeb ? 5000 : Math.Max(2800, clampedExtra + 2200);
+                int frameMaxMs = isWeb
+                    ? 5000
+                    : (isVideo ? Math.Max(3600, clampedExtra + 2600) : Math.Max(2800, clampedExtra + 2200));
                 bool requireDiff = !(sameTarget && wasActive);
                 byte[] fRgb;
                 double fm, fs, fe;
@@ -623,20 +713,29 @@ namespace WeSteamBridge
                 return hintWeExe;
             foreach (string procName in new[] { "wallpaper64", "wallpaper32" })
             {
+                string found = "";
                 try
                 {
-                    foreach (var p in Process.GetProcessesByName(procName))
+                    Process[] procs = Process.GetProcessesByName(procName);
+                    for (int i = 0; i < procs.Length; i++)
                     {
                         try
                         {
-                            string fn = p.MainModule != null ? p.MainModule.FileName : "";
-                            if (!string.IsNullOrEmpty(fn) && File.Exists(fn)) return fn;
+                            if (string.IsNullOrEmpty(found))
+                            {
+                                string fn = procs[i].MainModule != null ? procs[i].MainModule.FileName : "";
+                                if (!string.IsNullOrEmpty(fn) && File.Exists(fn)) found = fn;
+                            }
                         }
                         catch { }
-                        finally { p.Dispose(); }
+                        finally
+                        {
+                            try { procs[i].Dispose(); } catch { }
+                        }
                     }
                 }
                 catch { }
+                if (!string.IsNullOrEmpty(found)) return found;
             }
             return "";
         }
@@ -818,30 +917,30 @@ namespace WeSteamBridge
                 || cls.StartsWith("WPE", StringComparison.OrdinalIgnoreCase);
         }
 
-        private static bool IsIgnoredFullscreenProcess(IntPtr hwnd)
+        private static bool IsIgnoredFullscreenProcess(IntPtr hwnd, Dictionary<uint, bool> cache)
         {
             uint pid = 0;
             GetWindowThreadProcessId(hwnd, out pid);
             if (pid == 0) return false;
-            try
-            {
-                using (var proc = Process.GetProcessById((int)pid))
-                {
-                    string pn = proc.ProcessName ?? "";
-                    return pn.Equals("yasb", StringComparison.OrdinalIgnoreCase)
-                        || pn.Equals("yasb_themes", StringComparison.OrdinalIgnoreCase)
-                        || pn.Equals("wallpaper64", StringComparison.OrdinalIgnoreCase)
-                        || pn.Equals("wallpaper32", StringComparison.OrdinalIgnoreCase)
-                        || pn.Equals("TextInputHost", StringComparison.OrdinalIgnoreCase)
-                        || pn.Equals("SearchHost", StringComparison.OrdinalIgnoreCase)
-                        || pn.Equals("StartMenuExperienceHost", StringComparison.OrdinalIgnoreCase)
-                        || pn.Equals("ShellExperienceHost", StringComparison.OrdinalIgnoreCase)
-                        || pn.Equals("LockApp", StringComparison.OrdinalIgnoreCase)
-                        || pn.Equals("NVIDIA Overlay", StringComparison.OrdinalIgnoreCase)
-                        || pn.Equals("NVIDIA Share", StringComparison.OrdinalIgnoreCase);
-                }
-            }
-            catch { return false; }
+            bool cached;
+            if (cache != null && cache.TryGetValue(pid, out cached))
+                return cached;
+            string pn = GetProcessBaseNameFast(pid);
+            bool ignored = !string.IsNullOrEmpty(pn) && (
+                pn.Equals("yasb", StringComparison.OrdinalIgnoreCase)
+                || pn.Equals("yasb_themes", StringComparison.OrdinalIgnoreCase)
+                || pn.Equals("wallpaper64", StringComparison.OrdinalIgnoreCase)
+                || pn.Equals("wallpaper32", StringComparison.OrdinalIgnoreCase)
+                || pn.Equals("TextInputHost", StringComparison.OrdinalIgnoreCase)
+                || pn.Equals("SearchHost", StringComparison.OrdinalIgnoreCase)
+                || pn.Equals("StartMenuExperienceHost", StringComparison.OrdinalIgnoreCase)
+                || pn.Equals("ShellExperienceHost", StringComparison.OrdinalIgnoreCase)
+                || pn.Equals("LockApp", StringComparison.OrdinalIgnoreCase)
+                || pn.Equals("NVIDIA Overlay", StringComparison.OrdinalIgnoreCase)
+                || pn.Equals("NVIDIA Share", StringComparison.OrdinalIgnoreCase));
+            if (cache != null)
+                cache[pid] = ignored;
+            return ignored;
         }
 
         private static bool IsNonAppOverlayWindow(IntPtr hwnd)
@@ -982,6 +1081,8 @@ namespace WeSteamBridge
                 catch { }
             }
 
+            var ignoredProcCache = new Dictionary<uint, bool>(16);
+
             // Check foreground window first (Alt+Tab switcher or focused fullscreen/borderless app)
             if (!isFs)
             {
@@ -999,7 +1100,7 @@ namespace WeSteamBridge
                             isFs = true;
                             reason = "alt_tab_switcher";
                         }
-                        else if (!IsIgnoredFullscreenShellClass(fgClass) && !IsIgnoredFullscreenProcess(fg) && !IsNonAppOverlayWindow(fg))
+                        else if (!IsIgnoredFullscreenShellClass(fgClass) && !IsNonAppOverlayWindow(fg))
                         {
                             RECT visRc;
                             if (GetVisualWindowRect(fg, out visRc))
@@ -1010,15 +1111,20 @@ namespace WeSteamBridge
                                     && RectIntersectsTarget(mi.rcMonitor, reqX, reqY, reqW, reqH, fallbackMon, hMon))
                                 {
                                     bool hasCaption;
-                                    if (IsFullscreenOnMonitor(fg, visRc, mi.rcMonitor, mi.rcWork, out hasCaption))
+                                    bool candFs = IsFullscreenOnMonitor(fg, visRc, mi.rcMonitor, mi.rcWork, out hasCaption);
+                                    bool candMax = !candFs && IsMaximizedOnMonitor(fg, visRc, mi.rcWork);
+                                    if ((candFs || candMax) && !IsIgnoredFullscreenProcess(fg, ignoredProcCache))
                                     {
-                                        isFs = true;
-                                        reason = hasCaption ? "fullscreen_cover" : "borderless_fullscreen";
-                                    }
-                                    else if (IsMaximizedOnMonitor(fg, visRc, mi.rcWork))
-                                    {
-                                        isMax = true;
-                                        reason = IsZoomed(fg) ? "maximized" : "workarea_cover";
+                                        if (candFs)
+                                        {
+                                            isFs = true;
+                                            reason = hasCaption ? "fullscreen_cover" : "borderless_fullscreen";
+                                        }
+                                        else
+                                        {
+                                            isMax = true;
+                                            reason = IsZoomed(fg) ? "maximized" : "workarea_cover";
+                                        }
                                     }
                                 }
                             }
@@ -1067,7 +1173,7 @@ namespace WeSteamBridge
                             && FindWindowExW(hwnd, IntPtr.Zero, "SHELLDLL_DefView", null) != IntPtr.Zero)
                             return false;
 
-                        if (IsIgnoredFullscreenShellClass(cls) || IsIgnoredFullscreenProcess(hwnd) || IsNonAppOverlayWindow(hwnd))
+                        if (IsIgnoredFullscreenShellClass(cls) || IsNonAppOverlayWindow(hwnd))
                             return true;
 
                         IntPtr hMon = MonitorFromWindow(hwnd, 2); // MONITOR_DEFAULTTONEAREST
@@ -1078,7 +1184,15 @@ namespace WeSteamBridge
                             return true;
 
                         bool hasCaption;
-                        if (IsFullscreenOnMonitor(hwnd, visRc, mi.rcMonitor, mi.rcWork, out hasCaption))
+                        bool candFs = IsFullscreenOnMonitor(hwnd, visRc, mi.rcMonitor, mi.rcWork, out hasCaption);
+                        bool candMax = !candFs && IsMaximizedOnMonitor(hwnd, visRc, mi.rcWork);
+                        if (!candFs && !candMax)
+                            return true;
+
+                        if (IsIgnoredFullscreenProcess(hwnd, ignoredProcCache))
+                            return true;
+
+                        if (candFs)
                         {
                             isFs = true;
                             reason = hasCaption ? "fullscreen_cover_unfocused" : "borderless_fullscreen_unfocused";
@@ -1086,15 +1200,10 @@ namespace WeSteamBridge
                             return false;
                         }
 
-                        if (IsMaximizedOnMonitor(hwnd, visRc, mi.rcWork))
-                        {
-                            isMax = true;
-                            reason = IsZoomed(hwnd) ? "maximized_unfocused" : "workarea_cover_unfocused";
-                            fgClass = cls;
-                            return false;
-                        }
-
-                        return true;
+                        isMax = true;
+                        reason = IsZoomed(hwnd) ? "maximized_unfocused" : "workarea_cover_unfocused";
+                        fgClass = cls;
+                        return false;
                     }, IntPtr.Zero);
                 }
                 catch { }
@@ -1113,9 +1222,8 @@ namespace WeSteamBridge
 
         private static void RunProbeActive()
         {
-            bool running = Process.GetProcessesByName("wallpaper64").Length > 0
-                || Process.GetProcessesByName("wallpaper32").Length > 0;
             bool hasTray = FindWindowW("WPETrayWindow", null) != IntPtr.Zero;
+            bool running = hasTray || HasAnyProcessNamed("wallpaper64", "wallpaper32");
             IntPtr activeHwnd = running ? GetActiveWpeHwnd() : IntPtr.Zero;
             bool found = activeHwnd != IntPtr.Zero;
             var sb = new StringBuilder(512);
@@ -1191,12 +1299,14 @@ namespace WeSteamBridge
             if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath)) return false;
             try
             {
+                // UseShellExecute=true prevents spawned WE / CEF child processes from inheriting our
+                // stdout/stderr pipes (which otherwise hangs YASB's Process runner until timeout).
                 var psi = new ProcessStartInfo
                 {
                     FileName = exePath,
                     Arguments = rawArgs,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
+                    UseShellExecute = true,
+                    WindowStyle = ProcessWindowStyle.Hidden
                 };
                 using (var p = Process.Start(psi))
                 {
@@ -1209,19 +1319,20 @@ namespace WeSteamBridge
 
         private static void RunApplyProps(string weExe, string rawPayload, int monitor)
         {
-            bool running = Process.GetProcessesByName("wallpaper64").Length > 0
-                || Process.GetProcessesByName("wallpaper32").Length > 0;
-            if (!running)
+            if (!IsWeProcessRunning(true))
             {
                 WriteError("Wallpaper Engine is not running");
                 return;
             }
             string json = DecodeB64OrRaw(rawPayload);
-            if (string.IsNullOrEmpty(json) || !json.StartsWith("{"))
+            if (string.IsNullOrEmpty(json) || !json.StartsWith("{") || !json.EndsWith("}"))
             {
                 WriteError("Invalid properties JSON");
                 return;
             }
+            json = json.Replace("\r", " ").Replace("\n", " ");
+            if (json.IndexOf(")~END", StringComparison.Ordinal) >= 0)
+                json = json.Replace(")~END", "\\u0029~END");
             string rawArgs = "-control applyProperties -properties RAW~(" + json + ")~END";
             if (monitor >= 0) rawArgs += " -monitor " + monitor.ToString(CultureInfo.InvariantCulture);
             bool ok = InvokeWeExe(weExe, rawArgs);
@@ -1687,8 +1798,7 @@ namespace WeSteamBridge
                 var exitSw = Stopwatch.StartNew();
                 while (exitSw.ElapsedMilliseconds < 2200)
                 {
-                    if (Process.GetProcessesByName("wallpaper64").Length == 0
-                        && Process.GetProcessesByName("wallpaper32").Length == 0)
+                    if (!IsWeProcessRunning(false))
                         break;
                     Thread.Sleep(40);
                 }
@@ -1755,7 +1865,13 @@ namespace WeSteamBridge
             bool rejectBlank,
             Rectangle? cropRect,
             out byte[] rgbGrid,
-            bool collectRgb)
+            bool collectRgb,
+            byte[] rejectRgb1 = null,
+            byte[] rejectRgb2 = null,
+            double minRejectMad = 7.5,
+            double minRichMean = 0.0,
+            double minRichStd = 0.0,
+            double minRichEdge = 0.0)
         {
             outW = 0;
             outH = 0;
@@ -1822,7 +1938,8 @@ namespace WeSteamBridge
                         const int cols = 24;
                         const int rows = 14;
                         double[] grid = new double[rows * cols];
-                        byte[] rgb = collectRgb ? new byte[rows * cols * 3] : null;
+                        bool needRgb = collectRgb || rejectRgb1 != null || rejectRgb2 != null;
+                        byte[] rgb = needRgb ? new byte[rows * cols * 3] : null;
                         double sum = 0.0;
                         double sumSq = 0.0;
                         int count = 0;
@@ -1886,6 +2003,25 @@ namespace WeSteamBridge
                     if (string.IsNullOrEmpty(outPath)) return true;
                     // Never write a pure-black / blank PrintWindow failure to disk!
                     if (rejectBlank && meanLuma < 4.0 && stdLuma < 3.0) return false;
+                    // Reject low-detail / loading frames when richness floors are requested
+                    if ((minRichMean > 0.0 && meanLuma < minRichMean)
+                        || (minRichStd > 0.0 && stdLuma < minRichStd)
+                        || (minRichEdge > 0.0 && meanEdge < minRichEdge))
+                        return false;
+                    // Reject static desktop wallpaper or stale pre-apply baseline frames BEFORE touching disk
+                    if (rgbGrid != null)
+                    {
+                        if (rejectRgb1 != null)
+                        {
+                            double m1 = ComputeRgbMad(rgbGrid, rejectRgb1);
+                            if (m1 >= 0.0 && m1 < minRejectMad) return false;
+                        }
+                        if (rejectRgb2 != null)
+                        {
+                            double m2 = ComputeRgbMad(rgbGrid, rejectRgb2);
+                            if (m2 >= 0.0 && m2 < minRejectMad) return false;
+                        }
+                    }
 
                     int dstW = srcRect.Width;
                     int dstH = srcRect.Height;
@@ -1899,6 +2035,7 @@ namespace WeSteamBridge
                     string dir = Path.GetDirectoryName(outPath);
                     if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
                         Directory.CreateDirectory(dir);
+                    SweepStaleTmpFiles(dir, Path.GetFileName(outPath));
 
                     string tmpPath = UniqueTmpPath(outPath);
                     try
@@ -1998,7 +2135,13 @@ namespace WeSteamBridge
             out double meanEdge,
             bool rejectBlank,
             out byte[] rgbGrid,
-            bool collectRgb = true)
+            bool collectRgb = true,
+            byte[] rejectRgb1 = null,
+            byte[] rejectRgb2 = null,
+            double minRejectMad = 7.5,
+            double minRichMean = 0.0,
+            double minRichStd = 0.0,
+            double minRichEdge = 0.0)
         {
             outW = 0;
             outH = 0;
@@ -2080,7 +2223,13 @@ namespace WeSteamBridge
                     rejectBlank,
                     candidates[i].Value,
                     out grid,
-                    collectRgb);
+                    collectRgb,
+                    rejectRgb1,
+                    rejectRgb2,
+                    minRejectMad,
+                    minRichMean,
+                    minRichStd,
+                    minRichEdge);
                 if (ok && (!rejectBlank || !(mL < 4.0 && sL < 3.0)))
                 {
                     outW = cw;
@@ -2118,8 +2267,19 @@ namespace WeSteamBridge
 
         // Compute the exact 24x14 interior RGB fingerprint of the Windows static desktop wallpaper
         // (matching Windows Fill/Span/Fit/Stretch/Center/Tile placement) so WaitForLiveWpeFrameReady
-        // can reliably distinguish WE's frame-0 static wallpaper placeholder from the real live frame.
-        private static byte[] SampleStaticBaselineFingerprint(string oldFrameHint)
+        // and snap capture reliably distinguish WE's frame-0 static wallpaper placeholder from live frames.
+        private static byte[] SampleWindowsStaticBaselineFingerprint()
+        {
+            return SampleStaticBaselineFingerprintCore(null, true);
+        }
+
+        private static byte[] SampleImageBaselineFingerprint(string imagePath)
+        {
+            if (string.IsNullOrEmpty(imagePath) || !File.Exists(imagePath)) return null;
+            return SampleStaticBaselineFingerprintCore(imagePath, false);
+        }
+
+        private static byte[] SampleStaticBaselineFingerprintCore(string explicitImagePath, bool includeWindowsStatic)
         {
             int sw = 0, sh = 0;
             try
@@ -2133,53 +2293,60 @@ namespace WeSteamBridge
             string fitMode = "fill";
             byte bgR = 0, bgG = 0, bgB = 0;
             string regWall = "";
-            try
+            if (includeWindowsStatic)
             {
-                using (var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Desktop"))
+                try
                 {
-                    if (key != null)
+                    using (var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Desktop"))
                     {
-                        string tile = (Convert.ToString(key.GetValue("TileWallpaper", "0"), CultureInfo.InvariantCulture) ?? "0").Trim();
-                        string style = (Convert.ToString(key.GetValue("WallpaperStyle", "10"), CultureInfo.InvariantCulture) ?? "10").Trim();
-                        if (tile == "1") fitMode = "tile";
-                        else if (style == "0") fitMode = "center";
-                        else if (style == "2") fitMode = "stretch";
-                        else if (style == "6") fitMode = "fit";
-                        else if (style == "22") fitMode = "span";
-                        else fitMode = "fill";
-                        regWall = (Convert.ToString(key.GetValue("WallPaper", ""), CultureInfo.InvariantCulture) ?? "").Trim();
-                    }
-                }
-            }
-            catch { }
-            try
-            {
-                using (var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Colors"))
-                {
-                    if (key != null)
-                    {
-                        string bg = (Convert.ToString(key.GetValue("Background", ""), CultureInfo.InvariantCulture) ?? "").Trim();
-                        string[] parts = bg.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
-                        int r0, g0, b0;
-                        if (parts.Length >= 3 && int.TryParse(parts[0], out r0) && int.TryParse(parts[1], out g0) && int.TryParse(parts[2], out b0))
+                        if (key != null)
                         {
-                            bgR = (byte)Math.Max(0, Math.Min(255, r0));
-                            bgG = (byte)Math.Max(0, Math.Min(255, g0));
-                            bgB = (byte)Math.Max(0, Math.Min(255, b0));
+                            string tile = (Convert.ToString(key.GetValue("TileWallpaper", "0"), CultureInfo.InvariantCulture) ?? "0").Trim();
+                            string style = (Convert.ToString(key.GetValue("WallpaperStyle", "10"), CultureInfo.InvariantCulture) ?? "10").Trim();
+                            if (tile == "1") fitMode = "tile";
+                            else if (style == "0") fitMode = "center";
+                            else if (style == "2") fitMode = "stretch";
+                            else if (style == "6") fitMode = "fit";
+                            else if (style == "22") fitMode = "span";
+                            else fitMode = "fill";
+                            regWall = (Convert.ToString(key.GetValue("WallPaper", ""), CultureInfo.InvariantCulture) ?? "").Trim();
                         }
                     }
                 }
+                catch { }
+                try
+                {
+                    using (var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Colors"))
+                    {
+                        if (key != null)
+                        {
+                            string bg = (Convert.ToString(key.GetValue("Background", ""), CultureInfo.InvariantCulture) ?? "").Trim();
+                            string[] parts = bg.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                            int r0, g0, b0;
+                            if (parts.Length >= 3 && int.TryParse(parts[0], out r0) && int.TryParse(parts[1], out g0) && int.TryParse(parts[2], out b0))
+                            {
+                                bgR = (byte)Math.Max(0, Math.Min(255, r0));
+                                bgG = (byte)Math.Max(0, Math.Min(255, g0));
+                                bgB = (byte)Math.Max(0, Math.Min(255, b0));
+                            }
+                        }
+                    }
+                }
+                catch { }
             }
-            catch { }
 
-            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-            string transcoded = !string.IsNullOrEmpty(appData)
-                ? Path.Combine(appData, @"Microsoft\Windows\Themes\TranscodedWallpaper")
-                : "";
             var paths = new List<string>(3);
-            if (!string.IsNullOrEmpty(oldFrameHint) && File.Exists(oldFrameHint)) paths.Add(oldFrameHint);
-            if (!string.IsNullOrEmpty(transcoded) && File.Exists(transcoded)) paths.Add(transcoded);
-            if (!string.IsNullOrEmpty(regWall) && File.Exists(regWall)) paths.Add(regWall);
+            if (!string.IsNullOrEmpty(explicitImagePath) && File.Exists(explicitImagePath))
+                paths.Add(explicitImagePath);
+            if (includeWindowsStatic)
+            {
+                string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                string transcoded = !string.IsNullOrEmpty(appData)
+                    ? Path.Combine(appData, @"Microsoft\Windows\Themes\TranscodedWallpaper")
+                    : "";
+                if (!string.IsNullOrEmpty(transcoded) && File.Exists(transcoded)) paths.Add(transcoded);
+                if (!string.IsNullOrEmpty(regWall) && File.Exists(regWall)) paths.Add(regWall);
+            }
 
             for (int pi = 0; pi < paths.Count; pi++)
             {
@@ -2340,8 +2507,8 @@ namespace WeSteamBridge
             finalEdge = 0.0;
 
             bool isWeb = metaType == "web" || metaType == "application";
-            int baselineHoldCapMs = isWeb ? 3000 : 1800;
             bool checkStaticSep = staticBaselineRgb != null && !ReferenceEquals(staticBaselineRgb, baselineRgb);
+            bool staticDiffersFromOld = checkStaticSep && baselineRgb != null && ComputeRgbMad(baselineRgb, staticBaselineRgb) >= 12.0;
             long firstRichAtMs = -1;
             long stableNonBlankStartMs = -1;
             long blankFrozenStartMs = -1;
@@ -2390,16 +2557,18 @@ namespace WeSteamBridge
                 double madBase = (baselineRgb != null) ? ComputeRgbMad(curRgb, baselineRgb) : -1.0;
                 double madStatic = checkStaticSep ? ComputeRgbMad(curRgb, staticBaselineRgb) : -1.0;
                 double madPrev = (prevRgb != null) ? ComputeRgbMad(curRgb, prevRgb) : -1.0;
-                // On BOTH Static->Live and Live->Live, WE fills new WPELiveWallpaper windows with the
-                // Windows static wallpaper as frame 0 — reject both the old live frame and the static placeholder!
-                bool matchesBaseline = requireDiffFromBaseline && (
-                    (madBase >= 0.0 && madBase < 7.5)
-                    || (madStatic >= 0.0 && madStatic < 7.5)
-                );
+                // On BOTH Static->Live and Live->Live, WE exposes the Windows static desktop wallpaper
+                // on WorkerW before WPEVideoWallpaper/WPELiveWallpaper paints frame 1. Never fall through
+                // to isRich while the captured surface still matches baseline or the static desktop wallpaper!
+                bool matchesOldBase = requireDiffFromBaseline && (madBase >= 0.0 && madBase < 7.5);
+                bool matchesStaticPlaceholder = checkStaticSep
+                    && (requireDiffFromBaseline || staticDiffersFromOld)
+                    && (madStatic >= 0.0 && madStatic < 7.5);
+                bool matchesBaseline = matchesOldBase || matchesStaticPlaceholder;
                 bool isBlank = stdL < 4.5 || (meanL < 5.0 && stdL < 7.0);
                 bool isRich = !isBlank && stdL >= 14.0 && edgeL >= 2.5;
 
-                if (matchesBaseline && elapsed < baselineHoldCapMs)
+                if (matchesBaseline)
                 {
                     firstRichAtMs = -1;
                     stableNonBlankStartMs = -1;
@@ -2452,16 +2621,14 @@ namespace WeSteamBridge
                 bool isBlankEnd = finalStd < 4.5 || (finalMean < 5.0 && finalStd < 7.0);
                 double madEnd = (baselineRgb != null) ? ComputeRgbMad(finalRgb, baselineRgb) : -1.0;
                 double madEndStatic = checkStaticSep ? ComputeRgbMad(finalRgb, staticBaselineRgb) : -1.0;
-                bool leftBase = !requireDiffFromBaseline || (
-                    (madEnd < 0.0 || madEnd >= 7.5)
-                    && (!checkStaticSep || madEndStatic < 0.0 || madEndStatic >= 7.5)
-                );
+                bool leftBase = (!requireDiffFromBaseline || madEnd < 0.0 || madEnd >= 7.5)
+                    && (!(checkStaticSep && (requireDiffFromBaseline || staticDiffersFromOld)) || madEndStatic < 0.0 || madEndStatic >= 7.5);
                 return leftBase && !isBlankEnd;
             }
             return false;
         }
 
-        private static void RunCaptureDesktopWe(string outPath, int maxDim)
+        private static void RunCaptureDesktopWe(string outPath, int maxDim, bool rejectStatic = false, string oldFrameHint = "")
         {
             try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
             if (string.IsNullOrEmpty(outPath))
@@ -2475,18 +2642,52 @@ namespace WeSteamBridge
                 Console.WriteLine("{\"ok\":false,\"active\":false,\"error\":\"No active Wallpaper Engine desktop window\"}");
                 return;
             }
+            if (rejectStatic && IsWpeFadeWindowVisible())
+            {
+                Console.WriteLine("{\"ok\":false,\"active\":true,\"fading\":true,\"error\":\"Wallpaper Engine fade in progress\"}");
+                return;
+            }
+            byte[] staticRgb = rejectStatic ? SampleWindowsStaticBaselineFingerprint() : null;
+            byte[] oldRgb = (rejectStatic && !string.IsNullOrEmpty(oldFrameHint)) ? SampleImageBaselineFingerprint(oldFrameHint) : null;
             int w, h;
             double meanL, stdL, edgeL;
-            bool ok = CaptureDesktopWpeToJpeg(hwnd, outPath, maxDim > 0 ? maxDim : 2560, out w, out h, out meanL, out stdL, out edgeL, true);
-            var sb = new StringBuilder(256);
+            byte[] capRgb;
+            bool ok = CaptureDesktopWpeToJpeg(
+                hwnd,
+                outPath,
+                maxDim > 0 ? maxDim : 2560,
+                out w,
+                out h,
+                out meanL,
+                out stdL,
+                out edgeL,
+                true,
+                out capRgb,
+                rejectStatic,
+                staticRgb,
+                oldRgb,
+                7.5,
+                rejectStatic ? 10.0 : 0.0,
+                rejectStatic ? 18.0 : 0.0,
+                rejectStatic ? 4.0 : 0.0);
+            bool rejectedStatic = false;
+            if (!ok && rejectStatic && capRgb != null)
+            {
+                double ms = staticRgb != null ? ComputeRgbMad(capRgb, staticRgb) : -1.0;
+                double mo = oldRgb != null ? ComputeRgbMad(capRgb, oldRgb) : -1.0;
+                rejectedStatic = (ms >= 0.0 && ms < 7.5) || (mo >= 0.0 && mo < 7.5);
+            }
+            var sb = new StringBuilder(300);
             sb.Append("{\"ok\":").Append(ok ? "true" : "false")
               .Append(",\"active\":true,\"hwnd\":").Append(hwnd.ToInt64())
               .Append(",\"width\":").Append(w)
               .Append(",\"height\":").Append(h)
               .Append(",\"mean\":").Append(meanL.ToString("F1", CultureInfo.InvariantCulture))
               .Append(",\"std\":").Append(stdL.ToString("F1", CultureInfo.InvariantCulture))
-              .Append(",\"edge\":").Append(edgeL.ToString("F1", CultureInfo.InvariantCulture))
-              .Append(",\"path\":"); AppendJsonString(sb, ok ? outPath : "");
+              .Append(",\"edge\":").Append(edgeL.ToString("F1", CultureInfo.InvariantCulture));
+            if (rejectedStatic)
+                sb.Append(",\"rejectedStatic\":true");
+            sb.Append(",\"path\":"); AppendJsonString(sb, ok ? outPath : "");
             sb.Append('}');
             Console.WriteLine(sb.ToString());
         }
@@ -2526,8 +2727,7 @@ namespace WeSteamBridge
                 return;
             }
 
-            bool running = Process.GetProcessesByName("wallpaper64").Length > 0
-                || Process.GetProcessesByName("wallpaper32").Length > 0;
+            bool running = IsWeProcessRunning(true);
             string weExe = ResolveRunningWeExe(weExeHint);
             if (string.IsNullOrEmpty(weExe))
             {
@@ -2542,8 +2742,7 @@ namespace WeSteamBridge
             if (running && !IsWeUiResponsive(450))
             {
                 recoveredHung = RecoverHungWallpaperEngine(weExe, 5500);
-                running = Process.GetProcessesByName("wallpaper64").Length > 0
-                    || Process.GetProcessesByName("wallpaper32").Length > 0;
+                running = IsWeProcessRunning(true);
             }
             bool hasTray = running && FindWindowW("WPETrayWindow", null) != IntPtr.Zero;
             if (!running || !hasTray)
@@ -2580,21 +2779,28 @@ namespace WeSteamBridge
             ReadWeConfigState(cfgPath, out prevDirs, out weFadeMs, out cfgReadOk);
 
             string metaType = "";
+            string metaFile = "";
             string metaPreviewDecl = "";
             try
             {
                 string pj = File.ReadAllText(target, Encoding.UTF8);
                 metaType = ReadJsonStringMember(pj, 0, pj.Length, "type").Trim().ToLowerInvariant();
+                metaFile = ReadJsonStringMember(pj, 0, pj.Length, "file").Trim().ToLowerInvariant();
                 metaPreviewDecl = ReadJsonStringMember(pj, 0, pj.Length, "preview");
             }
             catch { }
-            bool isWeb = metaType == "web" || metaType == "application";
+            bool isWeb = metaType == "web" || metaType == "application"
+                || metaFile.EndsWith(".html") || metaFile.EndsWith(".htm");
+            bool isVideo = metaType == "video"
+                || metaFile.EndsWith(".mp4") || metaFile.EndsWith(".webm") || metaFile.EndsWith(".mkv")
+                || metaFile.EndsWith(".mov") || metaFile.EndsWith(".avi") || metaFile.EndsWith(".wmv");
 
-            // Capture exact pre-apply desktop fingerprints (old live frame AND Windows static wallpaper)
-            // BEFORE openWallpaper so WaitForLiveWpeFrameReady never breaks while WE is still showing
-            // its copied frame-0 placeholder of the old wallpaper!
-            byte[] staticBaselineRgb = SampleStaticBaselineFingerprint(oldFrameHint);
-            byte[] baselineRgb = staticBaselineRgb;
+            // Capture exact pre-apply desktop fingerprints (BOTH the actual Windows static desktop wallpaper
+            // AND the previous live wallpaper frame) BEFORE openWallpaper so WaitForLiveWpeFrameReady and
+            // snap capture never accept WorkerW's static desktop wallpaper or the old live wallpaper!
+            byte[] staticBaselineRgb = SampleWindowsStaticBaselineFingerprint();
+            byte[] oldFrameRgb = !string.IsNullOrEmpty(oldFrameHint) ? SampleImageBaselineFingerprint(oldFrameHint) : null;
+            byte[] baselineRgb = null;
             if (wasActive && beforeHwnd != IntPtr.Zero)
             {
                 int bw, bh;
@@ -2603,8 +2809,24 @@ namespace WeSteamBridge
                 if (CaptureDesktopWpeToJpeg(beforeHwnd, null, 0, out bw, out bh, out bm, out bs, out be, false, out bGrid, true) && bGrid != null)
                     baselineRgb = bGrid;
             }
+            if (baselineRgb == null)
+                baselineRgb = oldFrameRgb ?? staticBaselineRgb;
 
             var launchedProcs = new List<Process>();
+            Action<string> sendControlSerialized = (string ctlArgs) =>
+            {
+                bool muxOk;
+                Mutex mux = AcquireWeControlMutex(2000, out muxOk);
+                try
+                {
+                    var p = StartWeExeAsync(weExe, ctlArgs);
+                    if (p != null) launchedProcs.Add(p);
+                }
+                finally
+                {
+                    ReleaseWeControlMutex(mux, muxOk);
+                }
+            };
             Action sendOpen = () =>
             {
                 bool muxOk;
@@ -2722,8 +2944,7 @@ namespace WeSteamBridge
                     if (accepted && !sentMute && muted)
                     {
                         sentMute = true;
-                        var p = StartWeExeAsync(weExe, "-control mute");
-                        if (p != null) launchedProcs.Add(p);
+                        sendControlSerialized("-control mute");
                     }
 
                     if (!accepted)
@@ -2731,8 +2952,7 @@ namespace WeSteamBridge
                         if (!played && elapsed >= 900 && curHwnd == IntPtr.Zero)
                         {
                             played = true;
-                            var p = StartWeExeAsync(weExe, "-control play");
-                            if (p != null) launchedProcs.Add(p);
+                            sendControlSerialized("-control play");
                             if (SleepInterruptible(450, genFile, expectedGen))
                             {
                                 superseded = true;
@@ -2758,8 +2978,7 @@ namespace WeSteamBridge
                     else if (curHwnd == IntPtr.Zero && !played && elapsed >= 850)
                     {
                         played = true;
-                        var p = StartWeExeAsync(weExe, "-control play");
-                        if (p != null) launchedProcs.Add(p);
+                        sendControlSerialized("-control play");
                     }
 
                     if (accepted && curHwnd != IntPtr.Zero && !fadeVis)
@@ -2780,7 +2999,7 @@ namespace WeSteamBridge
                 // BEHIND our opaque TransitionOverlay (critical for Web/Live2D, Video & heavy Scenes!).
                 if (!superseded && settledHwnd != IntPtr.Zero)
                 {
-                    int frameMaxMs = isWeb ? 5200 : 2800;
+                    int frameMaxMs = isWeb ? 5200 : (isVideo ? 3600 : 2800);
                     bool requireDiff = !(sameTarget && wasActive);
                     byte[] fRgb;
                     double fm, fs, fe;
@@ -2805,14 +3024,12 @@ namespace WeSteamBridge
                     if (!sentMute && muted)
                     {
                         sentMute = true;
-                        var p = StartWeExeAsync(weExe, "-control mute");
-                        if (p != null) launchedProcs.Add(p);
+                        sendControlSerialized("-control mute");
                     }
                     if (!sentPause && paused)
                     {
                         sentPause = true;
-                        var p = StartWeExeAsync(weExe, "-control pause");
-                        if (p != null) launchedProcs.Add(p);
+                        sendControlSerialized("-control pause");
                     }
                     try { DwmFlush(); DwmFlush(); } catch { }
                 }
@@ -2826,10 +3043,13 @@ namespace WeSteamBridge
             }
             sw.Stop();
 
-            // Only capture from WPELiveWallpaper if frameReady succeeded AND PrintWindow returns a genuinely rich frame
-            // (never overwrite valid stills with the old static placeholder or a black/white CEF loader!).
+            // Only capture from WPELiveWallpaper if frameReady succeeded AND PrintWindow returns a genuinely rich,
+            // non-static-desktop, non-baseline frame. Never populate we_hd_previews/<key>_ext.jpg from desktop
+            // capture for video wallpapers (we-hd-preview.py extracts authoritative stills directly from the video!).
             string liveSnapPath = "";
-            if (!superseded && frameReady && (!string.IsNullOrEmpty(snapOut) || !string.IsNullOrEmpty(snapDir)))
+            bool allowDesktopSnap = !isVideo || !string.IsNullOrEmpty(snapOut);
+            if (!superseded && frameReady && allowDesktopSnap && !IsWpeFadeWindowVisible()
+                && (!string.IsNullOrEmpty(snapOut) || !string.IsNullOrEmpty(snapDir)))
             {
                 string dstSnap = snapOut;
                 if (string.IsNullOrEmpty(dstSnap) && !string.IsNullOrEmpty(snapDir) && !string.IsNullOrEmpty(targetDir))
@@ -2843,11 +3063,28 @@ namespace WeSteamBridge
                     {
                         int cw, ch;
                         double meanL, stdL, edgeL;
-                        if (CaptureDesktopWpeToJpeg(liveH, null, 0, out cw, out ch, out meanL, out stdL, out edgeL, true)
-                            && stdL >= 18.0 && meanL >= 10.0 && edgeL >= 4.0)
+                        byte[] snapRgb;
+                        bool requireDiffForSnap = !(sameTarget && wasActive);
+                        if (CaptureDesktopWpeToJpeg(
+                            liveH,
+                            dstSnap,
+                            1920,
+                            out cw,
+                            out ch,
+                            out meanL,
+                            out stdL,
+                            out edgeL,
+                            true,
+                            out snapRgb,
+                            true,
+                            staticBaselineRgb,
+                            requireDiffForSnap ? baselineRgb : null,
+                            7.5,
+                            10.0,
+                            18.0,
+                            4.0))
                         {
-                            if (CaptureDesktopWpeToJpeg(liveH, dstSnap, 1920, out cw, out ch, out meanL, out stdL, out edgeL, true))
-                                liveSnapPath = dstSnap;
+                            liveSnapPath = dstSnap;
                         }
                     }
                 }
@@ -3010,7 +3247,7 @@ namespace WeSteamBridge
 
         private static bool IsPidAlive(int pid)
         {
-            if (pid <= 0) return true;
+            if (pid <= 0) return false;
             try
             {
                 using (Process p = Process.GetProcessById(pid))
@@ -3032,16 +3269,19 @@ namespace WeSteamBridge
                 using (var client = new TcpClient())
                 {
                     IAsyncResult ar = client.BeginConnect(IPAddress.Loopback, port, null, null);
-                    if (!ar.AsyncWaitHandle.WaitOne(timeoutMs)) return false;
+                    using (WaitHandle wh = ar.AsyncWaitHandle)
+                    {
+                        if (!wh.WaitOne(timeoutMs)) return false;
+                    }
                     client.EndConnect(ar);
                     client.ReceiveTimeout = timeoutMs;
                     client.SendTimeout = timeoutMs;
                     using (NetworkStream ns = client.GetStream())
+                    using (var ms = new MemoryStream())
                     {
                         string req = "GET /health?t=" + Uri.EscapeDataString(token) + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
                         byte[] reqBytes = Encoding.ASCII.GetBytes(req);
                         ns.Write(reqBytes, 0, reqBytes.Length);
-                        var ms = new MemoryStream();
                         byte[] buf = new byte[1024];
                         int n;
                         while ((n = ns.Read(buf, 0, buf.Length)) > 0)
@@ -3113,8 +3353,10 @@ namespace WeSteamBridge
             private bool _aboveAnchor = true;
             private byte _alpha = 255;
             private IntPtr _weHwnd = IntPtr.Zero;
+            private IntPtr _taskbarCleanedHwnd = IntPtr.Zero;
             private long _hiddenSinceTicks = 0;
             private long _lastLaunchTicks = 0;
+            private long _lastClientTicks = DateTime.UtcNow.Ticks;
             private bool _loadWorkerBusy = false;
 
             public LiveHostServer(string weExeHint, string stateFile, int parentPid)
@@ -3132,37 +3374,63 @@ namespace WeSteamBridge
             public void Run()
             {
                 try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
-                _listener = new TcpListener(IPAddress.Loopback, 0);
-                _listener.Start();
-                int port = ((IPEndPoint)_listener.LocalEndpoint).Port;
-                WriteStateFile(port);
-
-                var wd = new Thread(WatchdogLoop);
-                wd.IsBackground = true;
-                wd.Start();
+                bool createdNew = false;
+                Mutex instanceMux = null;
+                try
+                {
+                    instanceMux = new Mutex(true, @"Local\MatterLiveHostMutex_v1", out createdNew);
+                    if (!createdNew)
+                    {
+                        // Another live-host instance is already active; exit cleanly without clobbering stateFile
+                        try { instanceMux.Dispose(); } catch { }
+                        return;
+                    }
+                }
+                catch { }
 
                 try
                 {
-                    while (_running)
+                    _listener = new TcpListener(IPAddress.Loopback, 0);
+                    _listener.Start();
+                    int port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+                    WriteStateFile(port);
+
+                    var wd = new Thread(WatchdogLoop);
+                    wd.IsBackground = true;
+                    wd.Start();
+
+                    try
                     {
-                        TcpClient client;
-                        try { client = _listener.AcceptTcpClient(); }
-                        catch { if (!_running) break; continue; }
-                        ThreadPool.QueueUserWorkItem(HandleClient, client);
+                        while (_running)
+                        {
+                            TcpClient client;
+                            try { client = _listener.AcceptTcpClient(); }
+                            catch { if (!_running) break; continue; }
+                            ThreadPool.QueueUserWorkItem(HandleClient, client);
+                        }
+                    }
+                    finally
+                    {
+                        _running = false;
+                        try { _listener.Stop(); } catch { }
+                        ClosePreviewWindowSync();
+                        TryDeleteStateFile();
                     }
                 }
                 finally
                 {
-                    _running = false;
-                    try { _listener.Stop(); } catch { }
-                    ClosePreviewWindowSync();
-                    TryDeleteStateFile();
+                    if (instanceMux != null)
+                    {
+                        try { if (createdNew) instanceMux.ReleaseMutex(); } catch { }
+                        try { instanceMux.Dispose(); } catch { }
+                    }
                 }
             }
 
             private void WriteStateFile(int port)
             {
                 if (string.IsNullOrEmpty(_stateFile)) return;
+                string tmp = "";
                 try
                 {
                     string dir = Path.GetDirectoryName(_stateFile);
@@ -3173,11 +3441,18 @@ namespace WeSteamBridge
                       .Append(",\"port\":").Append(port)
                       .Append(",\"token\":"); AppendJsonString(sb, _token);
                     sb.Append('}');
-                    string tmp = UniqueTmpPath(_stateFile);
+                    tmp = UniqueTmpPath(_stateFile);
                     File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
                     AtomicReplaceFile(tmp, _stateFile);
                 }
                 catch { }
+                finally
+                {
+                    if (!string.IsNullOrEmpty(tmp))
+                    {
+                        try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                    }
+                }
             }
 
             private void TryDeleteStateFile()
@@ -3203,7 +3478,7 @@ namespace WeSteamBridge
                 return _weHwnd;
             }
 
-            private static bool EnforcePreviewStyles(IntPtr hwnd, bool ensureHiddenAlpha, bool stripBorders = false)
+            private bool EnforcePreviewStyles(IntPtr hwnd, bool ensureHiddenAlpha, bool stripBorders = false)
             {
                 if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || !IsWindowResponsive(hwnd, 250)) return false;
                 bool styleChanged = false;
@@ -3232,8 +3507,12 @@ namespace WeSteamBridge
                 if (styleChanged)
                     SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS);
 
-                TryRemoveFromTaskbar(hwnd);
-                TryExcludeFromPeek(hwnd);
+                if (styleChanged || _taskbarCleanedHwnd != hwnd)
+                {
+                    TryRemoveFromTaskbar(hwnd);
+                    TryExcludeFromPeek(hwnd);
+                    _taskbarCleanedHwnd = hwnd;
+                }
 
                 if (ensureHiddenAlpha)
                     SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
@@ -3278,7 +3557,7 @@ namespace WeSteamBridge
                     DeleteObject(rgn);
             }
 
-            private static bool PositionAndShow(IntPtr hwnd, int x, int y, int w, int h, int radius, POINT[] poly, double[] excludeCircle, string anchorTitle, bool aboveAnchor, byte alpha)
+            private bool PositionAndShow(IntPtr hwnd, int x, int y, int w, int h, int radius, POINT[] poly, double[] excludeCircle, string anchorTitle, bool aboveAnchor, byte alpha)
             {
                 if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || !IsWindowResponsive(hwnd, 300) || w < 8 || h < 8) return false;
                 IntPtr anchorHwnd = IntPtr.Zero;
@@ -3290,13 +3569,13 @@ namespace WeSteamBridge
                 }
 
                 bool changed = EnforcePreviewStyles(hwnd, false, true);
-                uint flags = SWP_NOACTIVATE | SWP_SHOWWINDOW | (changed ? SWP_FRAMECHANGED : 0U);
+                uint flags = SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS | (changed ? SWP_FRAMECHANGED : 0U);
                 if (anchorHwnd != IntPtr.Zero && !aboveAnchor)
                 {
                     // Promote to TOPMOST band first so placing after a TOPMOST anchor keeps us above all normal app windows
                     uint curEx = unchecked((uint)GetWindowLongW(hwnd, GWL_EXSTYLE));
                     if ((curEx & WS_EX_TOPMOST) == 0)
-                        SetWindowPos(hwnd, new IntPtr(-1), x, y, w, h, SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+                        SetWindowPos(hwnd, new IntPtr(-1), x, y, w, h, SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS);
                     SetWindowPos(hwnd, anchorHwnd, x, y, w, h, flags);
                 }
                 else
@@ -3305,15 +3584,13 @@ namespace WeSteamBridge
                 }
                 ApplyRegion(hwnd, w, h, radius, poly, excludeCircle);
                 SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
-                TryRemoveFromTaskbar(hwnd);
-                TryExcludeFromPeek(hwnd);
 
                 if (anchorHwnd != IntPtr.Zero && GetForegroundWindow() == hwnd)
                     SetForegroundWindow(anchorHwnd);
                 return true;
             }
 
-            private static void MoveOffscreenAndCloak(IntPtr h)
+            private void MoveOffscreenAndCloak(IntPtr h)
             {
                 if (h == IntPtr.Zero || !IsWindow(h)) return;
                 int offX, offY;
@@ -3426,6 +3703,21 @@ namespace WeSteamBridge
                         _running = false;
                         try { _listener.Stop(); } catch { }
                         break;
+                    }
+                    if (_parentPid <= 0)
+                    {
+                        bool orphanIdle;
+                        lock (_lock)
+                        {
+                            orphanIdle = !_wantVisible && !_loadWorkerBusy
+                                && (DateTime.UtcNow.Ticks - _lastClientTicks) > TimeSpan.FromMinutes(15).Ticks;
+                        }
+                        if (orphanIdle)
+                        {
+                            _running = false;
+                            try { _listener.Stop(); } catch { }
+                            break;
+                        }
                     }
 
                     bool needIdleClose = false;
@@ -3844,6 +4136,8 @@ namespace WeSteamBridge
                             return;
                         }
 
+                        lock (_lock) { _lastClientTicks = DateTime.UtcNow.Ticks; }
+
                         if (path == "/health" || path == "/status")
                         {
                             string resp = BuildStatusJson();
@@ -3967,15 +4261,7 @@ namespace WeSteamBridge
                         sameProject = true;
                         _projectPath = proj;
                         seq = _loadSeq;
-                        if (PositionAndShow(liveH, _x, _y, _w, _h, _radius, _poly, _excludeCircle, _anchorTitle, _aboveAnchor, _alpha))
-                        {
-                            readyNow = true;
-                            snapReadyNow = _snapReady;
-                        }
-                        else
-                        {
-                            HideWindowImmediateLocked();
-                        }
+                        snapReadyNow = _snapReady;
                     }
                     else
                     {
@@ -3992,6 +4278,40 @@ namespace WeSteamBridge
                             TriggerLoaderLocked();
                         }
                         seq = _loadSeq;
+                    }
+                }
+
+                if (sameProject)
+                {
+                    IntPtr liveHwndToShow;
+                    int rx, ry, rw, rh, rrad;
+                    POINT[] rpoly;
+                    double[] rexcl;
+                    string ranch;
+                    bool rabove;
+                    byte ralpha;
+                    lock (_lock)
+                    {
+                        liveHwndToShow = (_wantVisible && _ready && _loadSeq == seq) ? _weHwnd : IntPtr.Zero;
+                        rx = _x; ry = _y; rw = _w; rh = _h; rrad = _radius;
+                        rpoly = _poly; rexcl = _excludeCircle;
+                        ranch = _anchorTitle; rabove = _aboveAnchor; ralpha = _alpha;
+                        snapReadyNow = _snapReady;
+                    }
+                    if (liveHwndToShow != IntPtr.Zero)
+                    {
+                        if (PositionAndShow(liveHwndToShow, rx, ry, rw, rh, rrad, rpoly, rexcl, ranch, rabove, ralpha))
+                        {
+                            readyNow = true;
+                        }
+                        else
+                        {
+                            lock (_lock)
+                            {
+                                if (_loadSeq == seq) HideWindowImmediateLocked();
+                            }
+                            snapReadyNow = false;
+                        }
                     }
                 }
 
@@ -4022,6 +4342,15 @@ namespace WeSteamBridge
                 bool hasAboveKey = body.IndexOf("\"aboveAnchor\"", StringComparison.Ordinal) >= 0;
                 bool aboveAnchor = ReadJsonBoolMember(body, 0, body.Length, "aboveAnchor", _aboveAnchor);
 
+                IntPtr posHwnd = IntPtr.Zero;
+                long posSeq = 0;
+                int px = 0, py = 0, pw = 0, ph = 0, prad = 0;
+                POINT[] ppoly = null;
+                double[] pexcl = null;
+                string panch = "";
+                bool pabove = true;
+                byte palpha = 255;
+
                 lock (_lock)
                 {
                     if (x != int.MinValue) _x = x;
@@ -4037,8 +4366,22 @@ namespace WeSteamBridge
 
                     if (_wantVisible && _ready && _weHwnd != IntPtr.Zero && IsWindow(_weHwnd))
                     {
-                        if (!PositionAndShow(_weHwnd, _x, _y, _w, _h, _radius, _poly, _excludeCircle, _anchorTitle, _aboveAnchor, _alpha))
-                            HideWindowImmediateLocked();
+                        posHwnd = _weHwnd;
+                        posSeq = _loadSeq;
+                        px = _x; py = _y; pw = _w; ph = _h; prad = _radius;
+                        ppoly = _poly; pexcl = _excludeCircle;
+                        panch = _anchorTitle; pabove = _aboveAnchor; palpha = _alpha;
+                    }
+                }
+
+                if (posHwnd != IntPtr.Zero)
+                {
+                    if (!PositionAndShow(posHwnd, px, py, pw, ph, prad, ppoly, pexcl, panch, pabove, palpha))
+                    {
+                        lock (_lock)
+                        {
+                            if (_loadSeq == posSeq) HideWindowImmediateLocked();
+                        }
                     }
                 }
                 return "{\"ok\":true}";
@@ -4210,8 +4553,18 @@ namespace WeSteamBridge
             argSb.Append("--state-file \"").Append(stateFile.Replace("\"", "\\\"")).Append("\" ");
             argSb.Append("--parent-pid ").Append(watchPid.ToString(CultureInfo.InvariantCulture)).Append(" live-host");
 
-            DateTime startUtc = DateTime.UtcNow;
-            try { if (File.Exists(stateFile)) File.Delete(stateFile); } catch { }
+            // Only remove stale stateFile if its recorded PID is already dead (avoid clobbering a racing startup)
+            try
+            {
+                if (File.Exists(stateFile))
+                {
+                    string staleRaw = File.ReadAllText(stateFile, Encoding.UTF8);
+                    int stalePid = ReadJsonIntMember(staleRaw, 0, staleRaw.Length, "pid", 0);
+                    if (!IsPidAlive(stalePid))
+                        File.Delete(stateFile);
+                }
+            }
+            catch { }
 
             Process p = StartWeExeAsync(selfExe, argSb.ToString());
             if (p != null) { try { p.Dispose(); } catch { } }
@@ -4280,6 +4633,22 @@ namespace WeSteamBridge
             bool firstRes = true;
             bool openedAny = false;
             double prevMean = -1.0, prevStd = -1.0, prevEdge = -1.0;
+
+            bool snapMuxLocked = false;
+            Mutex snapMux = null;
+            try
+            {
+                snapMux = new Mutex(false, @"Local\MatterWeSnapMutex");
+                try { snapMuxLocked = snapMux.WaitOne(30000); }
+                catch (AbandonedMutexException) { snapMuxLocked = true; }
+            }
+            catch { snapMuxLocked = true; }
+            if (!snapMuxLocked)
+            {
+                if (snapMux != null) { try { snapMux.Dispose(); } catch { } }
+                Console.WriteLine("{\"ok\":false,\"error\":\"snap-we busy\",\"results\":{}}");
+                return;
+            }
 
             try
             {
@@ -4427,6 +4796,11 @@ namespace WeSteamBridge
             {
                 if (openedAny || FindWindowW(null, SnapWinName) != IntPtr.Zero)
                     CloseNamedWeWindow(weExe, SnapWinName);
+                if (snapMux != null)
+                {
+                    try { if (snapMuxLocked) snapMux.ReleaseMutex(); } catch { }
+                    try { snapMux.Dispose(); } catch { }
+                }
             }
 
             outSb.Append("}}");
@@ -5983,6 +6357,7 @@ namespace WeSteamBridge
             int screenCountArg = 1;
             bool mutedArg = false;
             bool pausedArg = false;
+            bool rejectStaticArg = false;
             string previewArg = "";
             string oldFrameArg = "";
             string typeArg = "";
@@ -6009,6 +6384,7 @@ namespace WeSteamBridge
                 else if (a == "--screen-count" && i + 1 < args.Length) int.TryParse(args[++i], out screenCountArg);
                 else if (a == "--muted") mutedArg = true;
                 else if (a == "--paused") pausedArg = true;
+                else if (a == "--reject-static") rejectStaticArg = true;
                 else if (a == "--preview" && i + 1 < args.Length) previewArg = args[++i];
                 else if (a == "--old-frame" && i + 1 < args.Length) oldFrameArg = args[++i];
                 else if (a == "--type" && i + 1 < args.Length) typeArg = args[++i];
@@ -6118,7 +6494,7 @@ namespace WeSteamBridge
             }
             if (cmd == "capture-desktop-we")
             {
-                RunCaptureDesktopWe(positional.Count > 0 ? positional[0] : "", maxDimArg);
+                RunCaptureDesktopWe(positional.Count > 0 ? positional[0] : "", maxDimArg, rejectStaticArg, oldFrameArg);
                 return 0;
             }
             if (cmd == "snap-we")

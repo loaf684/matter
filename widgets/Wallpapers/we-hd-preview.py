@@ -27,6 +27,53 @@ import time
 import numpy as np
 import cv2
 from PIL import Image
+try:
+    import winreg
+except Exception:
+    winreg = None
+
+
+_VIDEO_EXTS = (".mp4", ".webm", ".mkv", ".mov", ".avi", ".wmv")
+
+
+def _is_video_meta(meta: dict) -> bool:
+    wt = str(meta.get("type") or "").strip().lower()
+    fr = str(meta.get("file") or "").strip().lower()
+    return wt == "video" or fr.endswith(_VIDEO_EXTS)
+
+
+def _is_video_project_dir(project_dir: str) -> bool:
+    if not project_dir:
+        return False
+    pj = os.path.join(project_dir, "project.json")
+    if not os.path.isfile(pj):
+        return False
+    try:
+        with open(pj, "r", encoding="utf-8", errors="replace") as f:
+            meta = json.load(f)
+        return _is_video_meta(meta)
+    except Exception:
+        return False
+
+
+def _is_web_meta(meta: dict) -> bool:
+    wt = str(meta.get("type") or "").strip().lower()
+    fr = str(meta.get("file") or "").strip().lower()
+    return wt in ("web", "application") or fr.endswith((".html", ".htm"))
+
+
+def _is_web_project_dir(project_dir: str) -> bool:
+    if not project_dir:
+        return False
+    pj = os.path.join(project_dir, "project.json")
+    if not os.path.isfile(pj):
+        return False
+    try:
+        with open(pj, "r", encoding="utf-8", errors="replace") as f:
+            meta = json.load(f)
+        return _is_web_meta(meta)
+    except Exception:
+        return False
 
 
 def _unique_tmp(path: str, suffix: str = "tmp") -> str:
@@ -55,52 +102,101 @@ def gallery_thumb_dir() -> str:
     return d
 
 
-def prune_orphaned_by_keys(d: str, valid_keys: set, max_bytes: int = 360 * 1024 * 1024, validate_we: bool = False) -> int:
-    """Remove orphaned/corrupt cache files and enforce bounded byte ceiling."""
+def prune_orphaned_by_keys(
+    d: str,
+    valid_keys: set,
+    max_bytes: int = 360 * 1024 * 1024,
+    validate_we: bool = False,
+    valid_dir_by_key: dict = None,
+    pruned_valid_dirs: list = None,
+) -> int:
+    """Remove orphaned/corrupt/poisoned cache files and enforce bounded byte ceiling."""
     removed = 0
     try:
         if not os.path.isdir(d):
             return 0
+        now = time.time()
         entries = []
         total_bytes = 0
-        for fn in os.listdir(d):
+        # Validate _ext.jpg BEFORE _anim.webp so sibling _anim.webp is still on disk for still-glitch checks
+        names = sorted(
+            os.listdir(d),
+            key=lambda n: (
+                0 if n.lower().endswith("_ext.jpg") else (1 if n.lower().endswith("_anim.webp") else 2),
+                n.lower(),
+            ),
+        )
+        for fn in names:
             fp = os.path.join(d, fn)
             if not os.path.isfile(fp):
                 continue
             low = fn.lower()
+            if low.endswith(".tmp"):
+                try:
+                    if (now - os.path.getmtime(fp)) > 30.0:
+                        os.remove(fp)
+                        removed += 1
+                except OSError:
+                    pass
+                continue
             if validate_we and low.endswith("_meta.json"):
                 try:
                     os.remove(fp)
                     removed += 1
                     continue
-                except Exception:
+                except OSError:
                     pass
-            if validate_we and low.endswith("_ext.jpg") and not is_valid_still_jpg(fp):
-                try:
-                    os.remove(fp)
-                    removed += 1
-                    continue
-                except Exception:
-                    pass
-            if validate_we and low.endswith("_anim.webp") and not is_valid_anim_webp(fp):
-                try:
-                    os.remove(fp)
-                    removed += 1
-                    continue
-                except Exception:
-                    pass
+            if validate_we and low.endswith("_ext.jpg"):
+                prefix_k = fn.split("_", 1)[0].lower()
+                sib_anim = os.path.join(d, prefix_k + "_anim.webp")
+                vdir = valid_dir_by_key.get(prefix_k, "") if valid_dir_by_key else ""
+                is_vid = _is_video_project_dir(vdir) if vdir else False
+                is_wb = (not is_vid) and (_is_web_project_dir(vdir) if vdir else False)
+                has_sib_anim = os.path.isfile(sib_anim)
+                bad_still = (
+                    (not is_valid_still_jpg(fp))
+                    or is_still_poisoned(fp, sib_anim if has_sib_anim else "", is_video=is_vid)
+                    or (is_wb and has_sib_anim and is_web_still_glitched(fp, sib_anim))
+                )
+                if bad_still:
+                    try:
+                        os.remove(fp)
+                        removed += 1
+                        if vdir and pruned_valid_dirs is not None and vdir not in pruned_valid_dirs:
+                            pruned_valid_dirs.append(vdir)
+                        continue
+                    except OSError:
+                        pass
+            if validate_we and low.endswith("_anim.webp"):
+                prefix_k = fn.split("_", 1)[0].lower()
+                vdir = valid_dir_by_key.get(prefix_k, "") if valid_dir_by_key else ""
+                is_wb = _is_web_project_dir(vdir) if vdir else False
+                bad_anim = (not is_valid_anim_webp(fp)) or (is_wb and is_web_anim_glitched(fp))
+                if bad_anim:
+                    try:
+                        os.remove(fp)
+                        removed += 1
+                        if vdir and pruned_valid_dirs is not None and vdir not in pruned_valid_dirs:
+                            pruned_valid_dirs.append(vdir)
+                        continue
+                    except OSError:
+                        pass
             prefix = fn.split("_", 1)[0].lower()
             if valid_keys and prefix not in valid_keys:
                 try:
                     os.remove(fp)
                     removed += 1
                     continue
-                except Exception:
+                except OSError:
                     pass
-            sz = os.path.getsize(fp)
+            try:
+                sz = os.path.getsize(fp)
+                mt = os.path.getmtime(fp)
+            except OSError:
+                continue
             total_bytes += sz
             prio = 0 if (low.endswith("_hd.jpg") or low.endswith("_anim.webp")) else 1
-            entries.append((prio, os.path.getmtime(fp), sz, fp))
+            entries.append((prio, mt, sz, fp))
         if max_bytes > 0 and total_bytes > max_bytes:
             entries.sort(key=lambda x: (x[0], x[1]))
             while total_bytes > max_bytes and entries:
@@ -483,18 +579,33 @@ def decode_tex(raw: bytes):
         return None
 
 
-# ── Fast Video Still Frame Extractor (NO _anim.webp baking!) ────────────────
+# ── Fast Video Still Frame Extractor ────────────────────────────────────────
+
+def _video_anim_window(cap):
+    raw_fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    if raw_fps < 8.0 or raw_fps > 240.0:
+        raw_fps = 30.0
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    need = ANIM_FRAME_COUNT + ANIM_BLEND_FRAMES
+    stride = max(1, int(round(raw_fps / ANIM_TARGET_FPS)))
+    start_frame = int(total * 0.12) if total > need * stride + 30 else 0
+    return raw_fps, total, need, stride, start_frame
+
 
 def extract_video_hd_still(video_path: str):
-    """Grab one crisp, bright mid-clip frame from MP4/WebM/MKV for unfocused cards (~40ms)."""
+    """Grab one crisp, bright frame from MP4/WebM/MKV aligned to the unblended _anim.webp window (~40ms)."""
     if not video_path or not os.path.isfile(video_path):
         return None
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         return None
     try:
-        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        probes = [int(total * r) for r in (0.15, 0.35, 0.55)] if total > 20 else [0]
+        _raw_fps, total, _need, stride, start_frame = _video_anim_window(cap)
+        if total > 0:
+            probes = [min(total - 1, start_frame + off * stride) for off in (5, 8, 11, 14)]
+            probes = list(dict.fromkeys(p for p in probes if p >= 0))
+        else:
+            probes = [0]
         best_bgr = None
         best_score = -1.0
         for pf in probes:
@@ -508,6 +619,17 @@ def extract_video_hd_still(video_path: str):
                     best_bgr = frame.copy()
                 if sc >= 55.0:
                     break
+        if best_score < 20.0 and total > 20:
+            for pf in [int(total * r) for r in (0.15, 0.35, 0.55)]:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, pf)
+                ok, frame = cap.read()
+                if ok and frame is not None and frame.size > 0:
+                    sc = float(frame.mean()) * 0.4 + float(frame.std()) * 1.2
+                    if sc > best_score:
+                        best_score = sc
+                        best_bgr = frame.copy()
+                    if sc >= 55.0:
+                        break
         return best_bgr
     finally:
         cap.release()
@@ -752,6 +874,453 @@ def is_valid_anim_webp(path: str) -> bool:
         return False
 
 
+_STATIC_FP_LOCK = threading.Lock()
+_STATIC_FP_LOADED = False
+_STATIC_FP_CACHE = None
+
+
+def _sample_grid24x14_rgb(arr: np.ndarray, fit_mode: str = "", sw: int = 0, sh: int = 0, bg_rgb=(0, 0, 0)):
+    """Sample interior 10%..90% 24x14 RGB fingerprint matching we-steam-bridge.cs."""
+    if arr is None or arr.ndim < 3:
+        return None
+    ih, iw = arr.shape[:2]
+    if iw < 8 or ih < 8:
+        return None
+    rows, cols = 14, 24
+    vs = 0.10 + 0.80 * ((np.arange(rows, dtype=np.float64) + 0.5) / float(rows))
+    us = 0.10 + 0.80 * ((np.arange(cols, dtype=np.float64) + 0.5) / float(cols))
+    if not fit_mode or sw <= 0 or sh <= 0 or fit_mode == "stretch":
+        ys = np.clip((vs * ih).astype(np.intp), 0, ih - 1)
+        xs = np.clip((us * iw).astype(np.intp), 0, iw - 1)
+        return arr[ys[:, None], xs[None, :], :3].astype(np.float32)
+
+    if fit_mode in ("fill", "span"):
+        src_asp = float(iw) / float(ih)
+        dst_asp = float(sw) / float(sh)
+        crop_x, crop_y, crop_w, crop_h = 0.0, 0.0, float(iw), float(ih)
+        if src_asp > dst_asp:
+            crop_w = float(ih) * dst_asp
+            crop_x = (float(iw) - crop_w) * 0.5
+        else:
+            crop_h = float(iw) / dst_asp
+            crop_y = (float(ih) - crop_h) / 3.0
+        ys = np.clip((crop_y + vs * crop_h).astype(np.intp), 0, ih - 1)
+        xs = np.clip((crop_x + us * crop_w).astype(np.intp), 0, iw - 1)
+        return arr[ys[:, None], xs[None, :], :3].astype(np.float32)
+
+    out = np.empty((rows, cols, 3), dtype=np.float32)
+    out[:, :, 0] = bg_rgb[0]
+    out[:, :, 1] = bg_rgb[1]
+    out[:, :, 2] = bg_rgb[2]
+    fit_x = fit_y = 0.0
+    fit_w, fit_h = float(sw), float(sh)
+    if fit_mode == "fit":
+        sc = min(float(sw) / float(iw), float(sh) / float(ih))
+        fit_w = iw * sc
+        fit_h = ih * sc
+        fit_x = (sw - fit_w) * 0.5
+        fit_y = (sh - fit_h) * 0.5
+    ox = (sw - iw) * 0.5
+    oy = (sh - ih) * 0.5
+    for r in range(rows):
+        sy = vs[r] * sh
+        for c in range(cols):
+            sx = us[c] * sw
+            px = py = -1
+            if fit_mode == "fit":
+                if fit_x <= sx < fit_x + fit_w and fit_y <= sy < fit_y + fit_h:
+                    px = int(((sx - fit_x) / max(1.0, fit_w)) * iw)
+                    py = int(((sy - fit_y) / max(1.0, fit_h)) * ih)
+            elif fit_mode == "center":
+                if ox <= sx < ox + iw and oy <= sy < oy + ih:
+                    px = int(sx - ox)
+                    py = int(sy - oy)
+            elif fit_mode == "tile":
+                px = int(sx) % iw
+                py = int(sy) % ih
+            if px >= 0 and py >= 0:
+                px = max(0, min(iw - 1, px))
+                py = max(0, min(ih - 1, py))
+                out[r, c] = arr[py, px, :3]
+    return out
+
+
+def _grid_mad(a, b) -> float:
+    if a is None or b is None or a.shape != b.shape:
+        return -1.0
+    return float(np.mean(np.abs(a - b)))
+
+
+def get_windows_static_wallpaper_fp():
+    """Return cached 24x14 RGB fingerprint of the user's Windows static desktop wallpaper."""
+    global _STATIC_FP_LOADED, _STATIC_FP_CACHE
+    if _STATIC_FP_LOADED:
+        return _STATIC_FP_CACHE
+    with _STATIC_FP_LOCK:
+        if _STATIC_FP_LOADED:
+            return _STATIC_FP_CACHE
+        fp = None
+        try:
+            sw, sh = 1920, 1080
+            try:
+                user32 = ctypes.windll.user32
+                try:
+                    user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+                    user32.SetProcessDpiAwarenessContext.restype = ctypes.c_int
+                    user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+                except Exception:
+                    pass
+                user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+                user32.GetSystemMetrics.restype = ctypes.c_int
+                mw = int(user32.GetSystemMetrics(0))
+                mh = int(user32.GetSystemMetrics(1))
+                if mw > 0 and mh > 0:
+                    sw, sh = mw, mh
+            except Exception:
+                pass
+
+            fit_mode = "fill"
+            reg_wall = ""
+            bg_rgb = (0, 0, 0)
+            if winreg is not None:
+                try:
+                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\Desktop") as k:
+                        try:
+                            tile = str(winreg.QueryValueEx(k, "TileWallpaper")[0]).strip()
+                        except OSError:
+                            tile = "0"
+                        try:
+                            style = str(winreg.QueryValueEx(k, "WallpaperStyle")[0]).strip()
+                        except OSError:
+                            style = "10"
+                        try:
+                            reg_wall = str(winreg.QueryValueEx(k, "WallPaper")[0]).strip()
+                        except OSError:
+                            reg_wall = ""
+                        if tile == "1":
+                            fit_mode = "tile"
+                        elif style == "0":
+                            fit_mode = "center"
+                        elif style == "2":
+                            fit_mode = "stretch"
+                        elif style == "6":
+                            fit_mode = "fit"
+                        elif style == "22":
+                            fit_mode = "span"
+                        else:
+                            fit_mode = "fill"
+                except Exception:
+                    pass
+                try:
+                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\Colors") as k:
+                        bg = str(winreg.QueryValueEx(k, "Background")[0]).strip().split()
+                        if len(bg) >= 3:
+                            bg_rgb = tuple(max(0, min(255, int(bg[i]))) for i in range(3))
+                except Exception:
+                    pass
+
+            appdata = os.environ.get("APPDATA") or ""
+            trans = os.path.join(appdata, r"Microsoft\Windows\Themes\TranscodedWallpaper") if appdata else ""
+            for cand in (trans, reg_wall):
+                if not cand or not os.path.isfile(cand):
+                    continue
+                try:
+                    with Image.open(cand) as im:
+                        arr = np.asarray(im.convert("RGB"), dtype=np.uint8)
+                    fp = _sample_grid24x14_rgb(arr, fit_mode=fit_mode, sw=sw, sh=sh, bg_rgb=bg_rgb)
+                    if fp is not None:
+                        break
+                except Exception:
+                    continue
+        except Exception:
+            fp = None
+        _STATIC_FP_CACHE = fp
+        _STATIC_FP_LOADED = True
+        return _STATIC_FP_CACHE
+
+
+def sample_image_grid24x14(path: str):
+    try:
+        buf = np.fromfile(path, dtype=np.uint8)
+        if buf.size == 0:
+            return None
+        bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        if bgr is None or bgr.size == 0:
+            return None
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        return _sample_grid24x14_rgb(rgb)
+    except Exception:
+        return None
+
+
+def sample_anim_webp_grids(anim_path: str, indices=(5, 7, 9, 11, 13, 15, 0, 2)) -> list:
+    out = []
+    if not anim_path or not os.path.isfile(anim_path):
+        return out
+    try:
+        with Image.open(anim_path) as im:
+            n_frames = int(getattr(im, "n_frames", 1))
+            if n_frames < 2:
+                return out
+            seen = set()
+            for idx in indices:
+                if idx < 0 or idx >= n_frames or idx in seen:
+                    continue
+                seen.add(idx)
+                im.seek(idx)
+                arr = np.asarray(im.convert("RGB"), dtype=np.uint8)
+                g = _sample_grid24x14_rgb(arr)
+                if g is not None:
+                    out.append(g)
+    except Exception:
+        return out
+    return out
+
+
+def is_still_poisoned(ext_path: str, anim_path: str = "", is_video: bool = False) -> bool:
+    """Detect _ext.jpg stills poisoned by Windows' static desktop wallpaper (current or prior)."""
+    ext_fp = sample_image_grid24x14(ext_path)
+    if ext_fp is None:
+        return True
+    has_anim_file = bool(anim_path and os.path.isfile(anim_path))
+    static_fp = get_windows_static_wallpaper_fp()
+    if static_fp is not None:
+        mad_static = _grid_mad(ext_fp, static_fp)
+        if 0.0 <= mad_static < 8.5:
+            if has_anim_file:
+                agrids = sample_anim_webp_grids(anim_path, (5, 0, 10))
+                if agrids:
+                    min_anim_static = min(_grid_mad(g, static_fp) for g in agrids)
+                    if min_anim_static >= 15.0:
+                        return True
+                    if min_anim_static < 12.0:
+                        return False
+            elif is_video:
+                return True
+    if is_video and has_anim_file:
+        agrids = sample_anim_webp_grids(anim_path, (5, 7, 9, 11, 13, 15, 0, 2))
+        if agrids:
+            min_mad = min(_grid_mad(ext_fp, g) for g in agrids)
+            if min_mad > 48.0:
+                return True
+    return False
+
+
+def _probe160_stats(rgb_160x90: np.ndarray):
+    """Return (std, edge) for a 160x90 float32 RGB probe (~0.05ms)."""
+    gray = 0.299 * rgb_160x90[:, :, 0] + 0.587 * rgb_160x90[:, :, 1] + 0.114 * rgb_160x90[:, :, 2]
+    std_v = float(gray.std())
+    dx = float(np.abs(gray[:, 1:] - gray[:, :-1]).mean())
+    dy = float(np.abs(gray[1:, :] - gray[:-1, :]).mean())
+    return std_v, 0.5 * (dx + dy)
+
+
+def _probe160_block_stats(rgb_160x90: np.ndarray):
+    """Split 160x90 float32 RGB probe into a 4x4 grid (16 cells of 40x22) -> (blocks_rgb, b_std, b_edge)."""
+    sub = rgb_160x90[:88, :, :]
+    gray = 0.299 * sub[:, :, 0] + 0.587 * sub[:, :, 1] + 0.114 * sub[:, :, 2]
+    blocks_rgb = sub.reshape(4, 22, 4, 40, 3).transpose(0, 2, 1, 3, 4).reshape(16, 22, 40, 3)
+    blocks_g = gray.reshape(4, 22, 4, 40).transpose(0, 2, 1, 3).reshape(16, 22, 40)
+    b_std = blocks_g.std(axis=(1, 2))
+    dx = np.abs(blocks_g[:, :, 1:] - blocks_g[:, :, :-1]).mean(axis=(1, 2))
+    dy = np.abs(blocks_g[:, 1:, :] - blocks_g[:, :-1, :]).mean(axis=(1, 2))
+    b_edge = 0.5 * (dx + dy)
+    return blocks_rgb, b_std, b_edge
+
+
+def _count_collapsed_blocks(b_rgb, b_std, b_edge, ref_b_rgb, ref_b_std, ref_b_edge) -> int:
+    """Count 4x4 grid tiles whose local edge/contrast collapsed against clean reference tiles."""
+    b_dmed = np.mean(np.abs(b_rgb - ref_b_rgb), axis=(1, 2, 3))
+    edge_drop = (ref_b_edge > 4.0) & (b_edge < 0.42 * ref_b_edge) & (b_dmed > 10.0)
+    std_drop = (ref_b_std > 14.0) & (b_std < 0.45 * ref_b_std) & (b_dmed > 12.0)
+    return int(np.sum(edge_drop | std_drop))
+
+
+def _is_probe_torn_vs_clean_ref(probe_rgb: np.ndarray, clean_probes: list) -> bool:
+    """Detect whether a single Web probe (still or frame) is half/quadrant-torn vs clean reference probes."""
+    if not clean_probes:
+        return False
+    p_std, p_edge = _probe160_stats(probe_rgb)
+    ref_stats = [_probe160_stats(g) for g in clean_probes]
+    med_std = float(np.median([x[0] for x in ref_stats]))
+    med_edge = float(np.median([x[1] for x in ref_stats]))
+    min_diff = min(float(np.mean(np.abs(probe_rgb - g))) for g in clean_probes)
+    if min_diff > 22.0:
+        return True
+    if med_std > 15.0 and p_std < 0.80 * med_std and min_diff > 8.0:
+        return True
+    if med_edge > 3.0 and p_edge < 0.68 * med_edge and min_diff > 8.0:
+        return True
+    if len(clean_probes) >= 2:
+        b_list = [_probe160_block_stats(g) for g in clean_probes]
+        ref_b_rgb = np.median(np.stack([x[0] for x in b_list], axis=0), axis=0)
+        ref_b_std = np.median(np.stack([x[1] for x in b_list], axis=0), axis=0)
+        ref_b_edge = np.median(np.stack([x[2] for x in b_list], axis=0), axis=0)
+        pb_rgb, pb_std, pb_edge = _probe160_block_stats(probe_rgb)
+        if _count_collapsed_blocks(pb_rgb, pb_std, pb_edge, ref_b_rgb, ref_b_std, ref_b_edge) >= 2:
+            return True
+    return False
+
+
+def _find_web_glitch_indices(probes: list, stds: np.ndarray, edges: np.ndarray = None, cyclic: bool = True) -> set:
+    """Detect CEF/WebGL PrintWindow torn/dropped-tile frames (A->B->A blinks, global & 4x4 tile collapses)."""
+    n = len(probes)
+    if n < 4:
+        return set()
+    med_std = float(np.median(stds))
+    med_edge = float(np.median(edges)) if edges is not None else 0.0
+    step_count = n if cyclic else (n - 1)
+    step_diffs = [float(np.mean(np.abs(probes[(i + 1) % n] - probes[i]))) for i in range(step_count)]
+    med_step = float(np.median(step_diffs)) if step_diffs else 0.0
+    med_probe = np.median(np.stack(probes, axis=0), axis=0)
+
+    b_items = [_probe160_block_stats(p) for p in probes]
+    b_rgbs = np.stack([x[0] for x in b_items], axis=0)
+    b_stds = np.stack([x[1] for x in b_items], axis=0)
+    b_edges = np.stack([x[2] for x in b_items], axis=0)
+    med_b_rgb = np.median(b_rgbs, axis=0)
+    med_b_std = np.median(b_stds, axis=0)
+    med_b_edge = np.median(b_edges, axis=0)
+
+    bad = set()
+    for i in range(n):
+        c = probes[i]
+        if cyclic:
+            p = probes[(i - 1) % n]
+            nx = probes[(i + 1) % n]
+        elif 0 < i < n - 1:
+            p = probes[i - 1]
+            nx = probes[i + 1]
+        elif i == 0:
+            p = probes[1]
+            nx = probes[2]
+        else:
+            p = probes[n - 2]
+            nx = probes[n - 3]
+        dp = float(np.mean(np.abs(c - p)))
+        dn = float(np.mean(np.abs(c - nx)))
+        dpn = float(np.mean(np.abs(p - nx)))
+        std_drop_soft = (med_std > 12.0) and (float(stds[i]) < 0.95 * med_std)
+        edge_drop_soft = (edges is not None) and (med_edge > 2.0) and (float(edges[i]) < 0.88 * med_edge)
+        is_blink = (
+            (
+                (dp > max(8.0, 4.0 * med_step) and dn > max(8.0, 4.0 * med_step) and dpn < 0.35 * min(dp, dn))
+                or (dp > max(4.5, 6.0 * med_step) and dn > max(4.5, 6.0 * med_step) and dpn < 0.30 * min(dp, dn))
+            )
+            and (std_drop_soft or edge_drop_soft)
+        )
+        diff_med = float(np.mean(np.abs(c - med_probe)))
+        is_collapse = (
+            (med_std > 15.0 and float(stds[i]) < 0.80 * med_std and diff_med > 8.0)
+            or (edges is not None and med_edge > 3.0 and float(edges[i]) < 0.65 * med_edge and diff_med > 8.0)
+        )
+        is_block_collapse = _count_collapsed_blocks(
+            b_rgbs[i], b_stds[i], b_edges[i], med_b_rgb, med_b_std, med_b_edge
+        ) >= 2
+        if is_blink or is_collapse or is_block_collapse:
+            bad.add(i)
+    return bad
+
+
+def is_web_anim_glitched(anim_path: str) -> bool:
+    """Detect baked-in CEF PrintWindow tile-tear/blinking frames in a Web wallpaper _anim.webp."""
+    if not anim_path or not os.path.isfile(anim_path):
+        return False
+    try:
+        probes = []
+        stds = []
+        edges = []
+        with Image.open(anim_path) as im:
+            nf = int(getattr(im, "n_frames", 1))
+            if nf < 4:
+                return False
+            for i in range(nf):
+                im.seek(i)
+                arr = np.asarray(im.convert("RGB").resize((160, 90), Image.Resampling.BILINEAR), dtype=np.float32)
+                s, e = _probe160_stats(arr)
+                probes.append(arr)
+                stds.append(s)
+                edges.append(e)
+        bad = _find_web_glitch_indices(
+            probes,
+            np.asarray(stds, dtype=np.float32),
+            np.asarray(edges, dtype=np.float32),
+            cyclic=True,
+        )
+        return len(bad) > 0
+    except Exception:
+        return False
+
+
+def is_web_still_glitched(ext_path: str, anim_path: str = "") -> bool:
+    """Detect half/quadrant-torn CEF PrintWindow _ext.jpg stills by comparing against sibling _anim.webp frames."""
+    if not ext_path or not os.path.isfile(ext_path) or not anim_path or not os.path.isfile(anim_path):
+        return False
+    try:
+        buf = np.fromfile(ext_path, dtype=np.uint8)
+        if buf.size == 0:
+            return True
+        bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        if bgr is None or bgr.size == 0:
+            return True
+        ext_rgb = cv2.cvtColor(cv2.resize(bgr, (160, 90), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB).astype(np.float32)
+
+        samples = []
+        s_stds = []
+        s_edges = []
+        with Image.open(anim_path) as im:
+            nf = int(getattr(im, "n_frames", 1))
+            if nf < 2:
+                return False
+            idxs = sorted({int(round(j * (nf - 1) / 7.0)) for j in range(min(8, nf))})
+            for idx in idxs:
+                im.seek(idx)
+                arr = np.asarray(im.convert("RGB").resize((160, 90), Image.Resampling.BILINEAR), dtype=np.float32)
+                s, e = _probe160_stats(arr)
+                samples.append(arr)
+                s_stds.append(s)
+                s_edges.append(e)
+        if not samples:
+            return False
+        med_std = float(np.median(s_stds))
+        med_edge = float(np.median(s_edges))
+        clean_samples = [
+            samples[i] for i in range(len(samples))
+            if s_stds[i] >= 0.85 * med_std and s_edges[i] >= 0.78 * med_edge
+        ] or samples
+        return _is_probe_torn_vs_clean_ref(ext_rgb, clean_samples)
+    except Exception:
+        return False
+
+
+def _scrub_web_frames(rgb_frames: list, probes: list, stds: list, edges: list):
+    """Repair isolated 1-2 frame CEF tile-tear glitches by linear interpolation and drop unrepairable edge tears."""
+    n = len(rgb_frames)
+    if n < 4:
+        return rgb_frames, set()
+    bad = _find_web_glitch_indices(
+        probes,
+        np.asarray(stds, dtype=np.float32),
+        np.asarray(edges, dtype=np.float32),
+        cyclic=False,
+    )
+    if not bad:
+        return rgb_frames, bad
+    cleaned = []
+    for i in range(n):
+        if i not in bad:
+            cleaned.append(rgb_frames[i])
+        elif 0 < i < n - 1 and (i - 1) not in bad and (i + 1) not in bad:
+            cleaned.append(cv2.addWeighted(rgb_frames[i - 1], 0.5, rgb_frames[i + 1], 0.5, 0.0))
+        elif 0 < i < n - 2 and (i - 1) not in bad and (i + 1) in bad and (i + 2) not in bad:
+            cleaned.append(cv2.addWeighted(rgb_frames[i - 1], 2.0 / 3.0, rgb_frames[i + 2], 1.0 / 3.0, 0.0))
+        elif 1 < i < n - 1 and (i - 2) not in bad and (i - 1) in bad and (i + 1) not in bad:
+            cleaned.append(cv2.addWeighted(rgb_frames[i - 2], 1.0 / 3.0, rgb_frames[i + 1], 2.0 / 3.0, 0.0))
+    if len(cleaned) >= 12:
+        return cleaned, bad
+    return rgb_frames, bad
+
+
 def has_missing_dependency(project_dir: str, meta: dict) -> bool:
     """Detect Workshop preset items whose referenced parent dependency is not installed."""
     frel = str(meta.get("file") or "").strip()
@@ -822,10 +1391,12 @@ def _save_seamless_anim_webp(
             quality=quality,
             method=method,
         )
+        if not is_valid_anim_webp(tmp):
+            return False
         os.replace(tmp, out_path)
+        return True
     finally:
         _cleanup_tmp(tmp)
-    return is_valid_anim_webp(out_path)
 
 
 def _scale_anim_dims(w: int, h: int, max_w: int = ANIM_OUT_W, max_h: int = ANIM_OUT_H):
@@ -837,8 +1408,8 @@ def _scale_anim_dims(w: int, h: int, max_w: int = ANIM_OUT_W, max_h: int = ANIM_
     return (nw, nh)
 
 
-def extract_video_anim_webp(video_path: str, anim_path: str, ext_path: str = "", need_still: bool = False):
-    """Build a seamless 28-frame 1280x720@12fps HD animated WebP directly from a video file (zero WE window)."""
+def extract_video_anim_webp(video_path: str, anim_path: str, ext_path: str = "", need_still: bool = True):
+    """Build a seamless 28-frame 1280x720@12fps HD animated WebP + crisp 1920px still directly from a video file."""
     if not video_path or not os.path.isfile(video_path):
         return False, False
     cap = cv2.VideoCapture(video_path)
@@ -846,23 +1417,18 @@ def extract_video_anim_webp(video_path: str, anim_path: str, ext_path: str = "",
         return False, False
     still_saved = False
     try:
-        raw_fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
-        if raw_fps < 8.0 or raw_fps > 240.0:
-            raw_fps = 30.0
-        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        target_fps = ANIM_TARGET_FPS
+        raw_fps, _total, need, stride, start_frame = _video_anim_window(cap)
         n_out = ANIM_FRAME_COUNT
         k_blend = ANIM_BLEND_FRAMES
-        need = n_out + k_blend
-        stride = max(1, int(round(raw_fps / target_fps)))
         actual_fps = raw_fps / float(stride)
-        start_frame = int(total * 0.12) if total > need * stride + 30 else 0
         if start_frame > 0:
             cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
 
         rgb_frames = []
         best_still = None
         best_still_score = -1.0
+        fallback_still = None
+        fallback_still_score = -1.0
         idx = 0
         max_steps = need * stride + 20
         while len(rgb_frames) < need and idx < max_steps:
@@ -876,18 +1442,26 @@ def extract_video_anim_webp(video_path: str, anim_path: str, ext_path: str = "",
                 ok, bgr = cap.retrieve()
                 if ok and bgr is not None and bgr.size > 0:
                     h, w = bgr.shape[:2]
-                    if need_still and len(rgb_frames) < 12:
-                        sc = float(bgr.mean()) * 0.4 + float(bgr.std()) * 1.2
-                        if sc > best_still_score:
-                            best_still_score = sc
-                            best_still = bgr.copy()
+                    fi = len(rgb_frames)
+                    if need_still:
+                        if k_blend <= fi < (k_blend + 12):
+                            sc = float(bgr.mean()) * 0.4 + float(bgr.std()) * 1.2
+                            if sc > best_still_score:
+                                best_still_score = sc
+                                best_still = bgr.copy()
+                        elif fi < k_blend:
+                            sc = float(bgr.mean()) * 0.4 + float(bgr.std()) * 1.2
+                            if sc > fallback_still_score:
+                                fallback_still_score = sc
+                                fallback_still = bgr.copy()
                     tw, th = _scale_anim_dims(w, h, ANIM_OUT_W, ANIM_OUT_H)
                     small = cv2.resize(bgr, (tw, th), interpolation=cv2.INTER_AREA) if (w != tw or h != th) else bgr
                     rgb_frames.append(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))
             idx += 1
 
-        if need_still and ext_path and best_still is not None and max(best_still.shape[0], best_still.shape[1]) >= 480:
-            dims = save_jpeg_atomic(ext_path, best_still, is_bgr=True, max_dim=1920, quality=92)
+        chosen_still = best_still if best_still is not None else fallback_still
+        if need_still and ext_path and chosen_still is not None and max(chosen_still.shape[0], chosen_still.shape[1]) >= 480:
+            dims = save_jpeg_atomic(ext_path, chosen_still, is_bgr=True, max_dim=1920, quality=92)
             still_saved = bool(dims and is_valid_still_jpg(ext_path))
 
         if len(rgb_frames) < 2:
@@ -951,10 +1525,35 @@ def run_native_anim_batch(project_dirs: list, we_exe: str = "", force: bool = Fa
     user32 = ctypes.windll.user32
     gdi32 = ctypes.windll.gdi32
     try:
+        dwmapi = ctypes.windll.dwmapi
+        dwmapi.DwmSetWindowAttribute.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
+        ]
+        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+        dwmapi.DwmFlush.argtypes = []
+        dwmapi.DwmFlush.restype = ctypes.c_long
+    except Exception:
+        dwmapi = None
+
+    try:
+        user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.SetProcessDpiAwarenessContext.restype = ctypes.c_int
         user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
     except Exception:
         pass
 
+    class RECT(ctypes.Structure):
+        _fields_ = [("l", ctypes.c_long), ("t", ctypes.c_long), ("r", ctypes.c_long), ("b", ctypes.c_long)]
+
+    class BIH(ctypes.Structure):
+        _fields_ = [
+            ("biSize", ctypes.c_uint32), ("biWidth", ctypes.c_int32), ("biHeight", ctypes.c_int32),
+            ("biPlanes", ctypes.c_uint16), ("biBitCount", ctypes.c_uint16), ("biCompression", ctypes.c_uint32),
+            ("biSizeImage", ctypes.c_uint32), ("biXPelsPerMeter", ctypes.c_int32), ("biYPelsPerMeter", ctypes.c_int32),
+            ("biClrUsed", ctypes.c_uint32), ("biClrImportant", ctypes.c_uint32),
+        ]
+
+    # Explicit 64-bit Win32/GDI prototypes (prevents HWND/HDC/HBITMAP truncation & GDI handle leaks)
     user32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
     user32.FindWindowW.restype = ctypes.c_void_p
     user32.IsWindow.argtypes = [ctypes.c_void_p]
@@ -966,6 +1565,50 @@ def run_native_anim_batch(project_dirs: list, we_exe: str = "", force: bool = Fa
         ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(ctypes.c_size_t),
     ]
     user32.SendMessageTimeoutW.restype = ctypes.c_size_t
+    user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    user32.GetWindowLongW.restype = ctypes.c_long
+    user32.SetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_long]
+    user32.SetWindowLongW.restype = ctypes.c_long
+    user32.SetLayeredWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_ubyte, ctypes.c_uint32]
+    user32.SetLayeredWindowAttributes.restype = ctypes.c_int
+    user32.SetWindowPos.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+    ]
+    user32.SetWindowPos.restype = ctypes.c_int
+    user32.GetClientRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(RECT)]
+    user32.GetClientRect.restype = ctypes.c_int
+    user32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(RECT)]
+    user32.GetWindowRect.restype = ctypes.c_int
+    user32.GetDC.argtypes = [ctypes.c_void_p]
+    user32.GetDC.restype = ctypes.c_void_p
+    user32.ReleaseDC.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    user32.ReleaseDC.restype = ctypes.c_int
+    user32.PrintWindow.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
+    user32.PrintWindow.restype = ctypes.c_int
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = ctypes.c_void_p
+    user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+    user32.SetForegroundWindow.restype = ctypes.c_int
+    user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_size_t]
+    user32.PostMessageW.restype = ctypes.c_int
+    user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    user32.GetSystemMetrics.restype = ctypes.c_int
+
+    gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+    gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
+    gdi32.CreateCompatibleBitmap.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    gdi32.CreateCompatibleBitmap.restype = ctypes.c_void_p
+    gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    gdi32.SelectObject.restype = ctypes.c_void_p
+    gdi32.GetDIBits.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint,
+    ]
+    gdi32.GetDIBits.restype = ctypes.c_int
+    gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
+    gdi32.DeleteObject.restype = ctypes.c_int
+    gdi32.DeleteDC.argtypes = [ctypes.c_void_p]
+    gdi32.DeleteDC.restype = ctypes.c_int
 
     def is_hwnd_responsive(hw, timeout_ms: int = 450) -> bool:
         if not hw or not user32.IsWindow(hw):
@@ -983,17 +1626,6 @@ def run_native_anim_batch(project_dirs: list, we_exe: str = "", force: bool = Fa
     if not is_hwnd_responsive(tray_hw, 500):
         return {}
 
-    class RECT(ctypes.Structure):
-        _fields_ = [("l", ctypes.c_long), ("t", ctypes.c_long), ("r", ctypes.c_long), ("b", ctypes.c_long)]
-
-    class BIH(ctypes.Structure):
-        _fields_ = [
-            ("biSize", ctypes.c_uint32), ("biWidth", ctypes.c_int32), ("biHeight", ctypes.c_int32),
-            ("biPlanes", ctypes.c_uint16), ("biBitCount", ctypes.c_uint16), ("biCompression", ctypes.c_uint32),
-            ("biSizeImage", ctypes.c_uint32), ("biXPelsPerMeter", ctypes.c_int32), ("biYPelsPerMeter", ctypes.c_int32),
-            ("biClrUsed", ctypes.c_uint32), ("biClrImportant", ctypes.c_uint32),
-        ]
-
     GWL_STYLE = -16
     GWL_EXSTYLE = -20
     WS_BORDER_MASK = 0x00CF0000
@@ -1005,16 +1637,110 @@ def run_native_anim_batch(project_dirs: list, we_exe: str = "", force: bool = Fa
     WS_EX_NOACTIVATE = 0x08000000
     WS_EX_TRANSPARENT = 0x00000020
     WS_EX_LAYERED = 0x00080000
+    SWP_NOSIZE = 0x0001
     SWP_NOZORDER = 0x0004
     SWP_NOACTIVATE = 0x0010
     SWP_FRAMECHANGED = 0x0020
     SWP_ASYNCWINDOWPOS = 0x4000
+    WM_CLOSE = 0x0010
+    DWMWA_DISALLOW_PEEK = 11
+    DWMWA_EXCLUDED_FROM_PEEK = 12
     PW_CLIENTONLY_FULL = 3
     WIN_NAME = "MatterAnimCap"
     # Render at 1920x1080 so Web/CEF overlays & Scene stills are true 1080p Full HD,
     # and supersample down via INTER_AREA to 1280x720 for razor-sharp 720p HD animated WebPs.
     RENDER_W, RENDER_H = 1920, 1080
     OUT_W, OUT_H = ANIM_OUT_W, ANIM_OUT_H
+
+    # Wallpaper Engine's `-control openWallpaper -playInWindow ... -x <X> -y <Y>` CLI parser
+    # treats negative coordinates (e.g. `-x -32000`) as flags and clamps them to (0, 0), causing
+    # a visible black top-left 1920x1080 box flash! Always use strictly positive offscreen coords.
+    def get_positive_offscreen_point():
+        right, bottom = 1920, 1080
+        try:
+            vx = int(user32.GetSystemMetrics(76))
+            vy = int(user32.GetSystemMetrics(77))
+            vw = int(user32.GetSystemMetrics(78))
+            vh = int(user32.GetSystemMetrics(79))
+            if vw > 0:
+                right = vx + vw
+            if vh > 0:
+                bottom = vy + vh
+        except Exception:
+            pass
+        return (
+            min(30000, max(20000, right + 8000)),
+            min(30000, max(20000, bottom + 8000)),
+        )
+
+    class _GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", ctypes.c_uint32),
+            ("Data2", ctypes.c_uint16),
+            ("Data3", ctypes.c_uint16),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    _CLSID_TASKBAR_LIST = _GUID(0x56FDF344, 0xFD6D, 0x11D0, (ctypes.c_ubyte * 8)(0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90))
+    _IID_ITASKBAR_LIST = _GUID(0x56FDF342, 0xFD6D, 0x11D0, (ctypes.c_ubyte * 8)(0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90))
+    try:
+        ole32 = ctypes.windll.ole32
+        ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        ole32.CoInitializeEx.restype = ctypes.c_long
+        ole32.CoUninitialize.argtypes = []
+        ole32.CoUninitialize.restype = None
+        ole32.CoCreateInstance.argtypes = [
+            ctypes.POINTER(_GUID), ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p),
+        ]
+        ole32.CoCreateInstance.restype = ctypes.c_long
+    except Exception:
+        ole32 = None
+
+    def try_remove_from_taskbar(hwnd):
+        if not hwnd or ole32 is None or not user32.IsWindow(hwnd):
+            return
+        com_inited = False
+        tb_ptr = ctypes.c_void_p(0)
+        try:
+            hr_init = ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
+            if hr_init in (0, 1):
+                com_inited = True
+            hr = ole32.CoCreateInstance(
+                ctypes.byref(_CLSID_TASKBAR_LIST), None, 1,  # CLSCTX_INPROC_SERVER
+                ctypes.byref(_IID_ITASKBAR_LIST), ctypes.byref(tb_ptr),
+            )
+            if hr == 0 and tb_ptr.value:
+                vtable = ctypes.cast(tb_ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+                hr_init_fn = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(vtable[3])
+                del_tab_fn = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p)(vtable[5])
+                if hr_init_fn(tb_ptr) == 0:
+                    del_tab_fn(tb_ptr, hwnd)
+        except Exception:
+            pass
+        finally:
+            if tb_ptr.value:
+                try:
+                    vtable = ctypes.cast(tb_ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+                    release_fn = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtable[2])
+                    release_fn(tb_ptr)
+                except Exception:
+                    pass
+            if com_inited:
+                try:
+                    ole32.CoUninitialize()
+                except Exception:
+                    pass
+
+    def try_exclude_from_peek(hwnd):
+        if not hwnd or dwmapi is None or not user32.IsWindow(hwnd):
+            return
+        try:
+            one = ctypes.c_int(1)
+            dwmapi.DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, ctypes.byref(one), 4)
+            dwmapi.DwmSetWindowAttribute(hwnd, DWMWA_DISALLOW_PEEK, ctypes.byref(one), 4)
+        except Exception:
+            pass
 
     def cloak_hwnd(hwnd, strip_borders: bool = False, resize_wh=None):
         if not hwnd or not is_hwnd_responsive(hwnd, 350):
@@ -1033,20 +1759,36 @@ def run_native_anim_batch(project_dirs: list, we_exe: str = "", force: bool = Fa
             user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ctypes.c_int32(nex).value)
             changed = True
         user32.SetLayeredWindowAttributes(hwnd, 0, 0, 2)
+        off_x, off_y = get_positive_offscreen_point()
         if resize_wh is not None:
             rw, rh = resize_wh
             flags = SWP_NOACTIVATE | SWP_NOZORDER | (SWP_FRAMECHANGED if changed else 0)
-            user32.SetWindowPos(hwnd, 0, -32000, -32000, int(rw), int(rh), flags)
+            user32.SetWindowPos(hwnd, 0, off_x, off_y, int(rw), int(rh), flags)
+        else:
+            flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS | (SWP_FRAMECHANGED if changed else 0)
+            user32.SetWindowPos(hwnd, 0, off_x, off_y, 0, 0, flags)
+        try_remove_from_taskbar(hwnd)
+        try_exclude_from_peek(hwnd)
 
-    def grab_client_bgr(hwnd):
+    def grab_client_bgr(hwnd, flush_dwm: bool = False, prefer_full_content: bool = False):
         if not hwnd or not is_hwnd_responsive(hwnd, 350):
             return None
+        if flush_dwm and dwmapi is not None:
+            try:
+                dwmapi.DwmFlush()
+            except Exception:
+                pass
         rc = RECT()
         if not user32.GetClientRect(hwnd, ctypes.byref(rc)):
             return None
         w, h = rc.r - rc.l, rc.b - rc.t
         if w < 32 or h < 32 or w > 4096 or h > 4096:
             return None
+        is_borderless = False
+        if prefer_full_content:
+            wrc = RECT()
+            if user32.GetWindowRect(hwnd, ctypes.byref(wrc)):
+                is_borderless = ((wrc.r - wrc.l) == w and (wrc.b - wrc.t) == h)
         hdc = user32.GetDC(0)
         if not hdc:
             return None
@@ -1054,9 +1796,14 @@ def run_native_anim_batch(project_dirs: list, we_exe: str = "", force: bool = Fa
         bmp = gdi32.CreateCompatibleBitmap(hdc, w, h)
         old = gdi32.SelectObject(mdc, bmp)
         try:
-            ok = user32.PrintWindow(hwnd, mdc, PW_CLIENTONLY_FULL)
-            if not ok:
+            if prefer_full_content and is_borderless:
                 ok = user32.PrintWindow(hwnd, mdc, 2)
+                if not ok:
+                    ok = user32.PrintWindow(hwnd, mdc, PW_CLIENTONLY_FULL)
+            else:
+                ok = user32.PrintWindow(hwnd, mdc, PW_CLIENTONLY_FULL)
+                if not ok:
+                    ok = user32.PrintWindow(hwnd, mdc, 2)
             if not ok:
                 return None
             bmi = BIH(biSize=40, biWidth=w, biHeight=-h, biPlanes=1, biBitCount=32, biCompression=0)
@@ -1106,6 +1853,7 @@ def run_native_anim_batch(project_dirs: list, we_exe: str = "", force: bool = Fa
                     cmd_args,
                     timeout=timeout_s,
                     creationflags=creationflags,
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
@@ -1113,6 +1861,7 @@ def run_native_anim_batch(project_dirs: list, we_exe: str = "", force: bool = Fa
                 subprocess.Popen(
                     cmd_args,
                     creationflags=creationflags,
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
@@ -1131,6 +1880,41 @@ def run_native_anim_batch(project_dirs: list, we_exe: str = "", force: bool = Fa
                     kernel32.CloseHandle(ctl_m)
                 except Exception:
                     pass
+
+    def close_named_we_window(win_name: str) -> None:
+        # WE's `-control closeWallpaper` takes `-location "<name>"` (NOT `-playInWindow`, which WE
+        # ignores and treats as bare `closeWallpaper`, closing EVERY active desktop wallpaper!).
+        if not win_name:
+            return
+        if not user32.FindWindowW(None, win_name):
+            return
+        for attempt in range(2):
+            if attempt > 0:
+                time.sleep(0.22)
+            if not user32.FindWindowW(None, win_name):
+                return
+            run_we_ctl_serialized(
+                [exe, "-control", "closeWallpaper", "-location", win_name],
+                wait_exit=True,
+                timeout_s=4.0,
+            )
+            t_end = time.perf_counter()
+            while time.perf_counter() - t_end < 0.8:
+                if not user32.FindWindowW(None, win_name):
+                    return
+                time.sleep(0.03)
+        # Safe per-HWND fallback: never touches desktop WPELiveWallpaper
+        h_rem = user32.FindWindowW(None, win_name)
+        if h_rem and user32.IsWindow(h_rem):
+            try:
+                user32.PostMessageW(h_rem, WM_CLOSE, 0, 0)
+                t_end2 = time.perf_counter()
+                while time.perf_counter() - t_end2 < 0.5:
+                    if not user32.FindWindowW(None, win_name):
+                        break
+                    time.sleep(0.03)
+            except Exception:
+                pass
 
     cdir = cache_dir()
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -1177,13 +1961,8 @@ def run_native_anim_batch(project_dirs: list, we_exe: str = "", force: bool = Fa
             reusing = bool(existing and user32.IsWindow(existing))
             # Close existing window cleanly before Web/CEF items so CEF never leaks the previous wallpaper's pixels
             if reusing and is_web:
-                run_we_ctl_serialized([exe, "-control", "closeWallpaper", "-playInWindow", WIN_NAME], wait_exit=True, timeout_s=4.0)
-                t_cl = time.perf_counter()
-                while time.perf_counter() - t_cl < 1.5:
-                    if not user32.FindWindowW(None, WIN_NAME):
-                        break
-                    time.sleep(0.04)
-                time.sleep(0.25)
+                close_named_we_window(WIN_NAME)
+                time.sleep(0.22)
                 existing = user32.FindWindowW(None, WIN_NAME)
                 reusing = bool(existing and user32.IsWindow(existing))
 
@@ -1195,11 +1974,12 @@ def run_native_anim_batch(project_dirs: list, we_exe: str = "", force: bool = Fa
                 cloak_hwnd(existing, strip_borders=False)
                 time.sleep(0.22)
 
+            off_x, off_y = get_positive_offscreen_point()
             if not run_we_ctl_serialized(
                 [
                     exe, "-control", "openWallpaper", "-file", pj,
                     "-playInWindow", WIN_NAME,
-                    "-x", "-32000", "-y", "-32000",
+                    "-x", str(off_x), "-y", str(off_y),
                     "-width", str(RENDER_W), "-height", str(RENDER_H),
                     "-borderless", "-activate", "0",
                 ],
@@ -1213,11 +1993,13 @@ def run_native_anim_batch(project_dirs: list, we_exe: str = "", force: bool = Fa
             while time.perf_counter() - t0 < 4.5:
                 hwnd = user32.FindWindowW(None, WIN_NAME)
                 if hwnd and user32.IsWindow(hwnd):
-                    cloak_hwnd(hwnd, strip_borders=False)
+                    # Strip borders and lock exact 1920x1080 client size IMMEDIATELY (never 160ms before
+                    # recording) so CEF/WebGL never suffers a mid-recording viewport resize/tile storm.
+                    cloak_hwnd(hwnd, strip_borders=True, resize_wh=(RENDER_W, RENDER_H))
                     if prev_fg and user32.GetForegroundWindow() == hwnd:
                         user32.SetForegroundWindow(prev_fg)
                     break
-                time.sleep(0.02)
+                time.sleep(0.005)
             if not hwnd or not user32.IsWindow(hwnd):
                 continue
 
@@ -1260,34 +2042,154 @@ def run_native_anim_batch(project_dirs: list, we_exe: str = "", force: bool = Fa
                 continue
 
             # Extra settle so CEF/Live2D intro animations & loading spinners finish cleanly
-            time.sleep(1.1 if is_web else 0.16)
-            # Enforce exact borderless 1920x1080 client size before recording
-            cloak_hwnd(hwnd, strip_borders=True, resize_wh=(RENDER_W, RENDER_H))
-            time.sleep(0.16)
+            time.sleep(1.25 if is_web else 0.16)
+            # Only resize if client rect drifted from exact 1920x1080; give CEF ample re-render settle if resized
+            rc_chk = RECT()
+            if (not user32.GetClientRect(hwnd, ctypes.byref(rc_chk))) or (rc_chk.r - rc_chk.l != RENDER_W) or (rc_chk.b - rc_chk.t != RENDER_H):
+                cloak_hwnd(hwnd, strip_borders=True, resize_wh=(RENDER_W, RENDER_H))
+                time.sleep(0.65 if is_web else 0.16)
 
-            # Capture 33 frames at 12fps (~2.75s) and supersample 1920x1080 -> 1280x720 seamless HD WebP loop (2.33s)
+            # Capture 33 frames (37 for Web/CEF to absorb any dropped edge tear) at 12fps and supersample
+            # 1920x1080 -> 1280x720 seamless HD WebP loop (2.33s).
             target_fps = ANIM_TARGET_FPS
             n_out = ANIM_FRAME_COUNT
             k_blend = ANIM_BLEND_FRAMES
             need = n_out + k_blend
+            capture_count = need + (4 if is_web else 0)
             step_s = 1.0 / target_fps
             rgb_frames = []
-            best_bgr = None
+            probes = []
+            p_stds = []
+            p_edges = []
+            still_cands = []
+            ref_stds = []
+            ref_edges = []
+            ref_b_rgb = None
+            ref_b_std = None
+            ref_b_edge = None
+            prev_probe = None
+
+            # Warmup 3 probes for Web/CEF so frame 0/1 already have clean global & 4x4 tile baselines
+            if is_web:
+                warm = []
+                for wi in range(3):
+                    if wi > 0:
+                        time.sleep(0.045)
+                    wfr = grab_client_bgr(hwnd, flush_dwm=True, prefer_full_content=True)
+                    if wfr is None:
+                        continue
+                    wpr = cv2.cvtColor(cv2.resize(wfr, (160, 90), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB).astype(np.float32)
+                    ws, we = _probe160_stats(wpr)
+                    warm.append((ws + we * 2.0, wpr, ws, we))
+                if warm:
+                    warm.sort(key=lambda x: x[0], reverse=True)
+                    top_w = warm[: max(1, min(2, len(warm)))]
+                    ref_stds = [x[2] for x in top_w]
+                    ref_edges = [x[3] for x in top_w]
+                    prev_probe = top_w[0][1]
+                    wb = [_probe160_block_stats(x[1]) for x in top_w]
+                    ref_b_rgb = np.median(np.stack([x[0] for x in wb], axis=0), axis=0)
+                    ref_b_std = np.median(np.stack([x[1] for x in wb], axis=0), axis=0)
+                    ref_b_edge = np.median(np.stack([x[2] for x in wb], axis=0), axis=0)
+
             t_rec = time.perf_counter()
-            for fi in range(need):
+            for fi in range(capture_count):
                 target_t = t_rec + fi * step_s
                 rem = target_t - time.perf_counter()
                 if rem > 0.002:
                     time.sleep(rem)
-                fr = grab_client_bgr(hwnd)
+                fr = grab_client_bgr(hwnd, flush_dwm=is_web, prefer_full_content=is_web)
                 if fr is None:
                     continue
-                if best_bgr is None:
-                    best_bgr = fr
                 small = cv2.resize(fr, (OUT_W, OUT_H), interpolation=cv2.INTER_AREA)
-                rgb_frames.append(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))
+                rgb_sm = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+                pr = cv2.resize(rgb_sm, (160, 90), interpolation=cv2.INTER_AREA).astype(np.float32)
+                ps, pe = _probe160_stats(pr)
 
-            # If crisp HD still was missing, save directly from the already-1920x1080 frame!
+                # CEF/WebGL PrintWindow can occasionally catch mid-frame GPU tile rasterization;
+                # immediately flush DWM and retry up to 2x so the intact swapchain frame is captured.
+                accepted_clean = True
+                if is_web and ref_stds:
+                    med_rs = float(np.median(ref_stds))
+                    med_re = float(np.median(ref_edges))
+
+                    def _is_live_torn(c_pr, c_ps, c_pe) -> bool:
+                        prev_d = float(np.mean(np.abs(c_pr - prev_probe))) if prev_probe is not None else 0.0
+                        if (
+                            (med_rs > 12.0 and c_ps < 0.88 * med_rs)
+                            or (med_re > 2.0 and c_pe < 0.80 * med_re)
+                            or (prev_d > 8.0 and (c_ps < 0.95 * med_rs or c_pe < 0.88 * med_re))
+                        ):
+                            return True
+                        if ref_b_rgb is not None:
+                            cb_rgb, cb_std, cb_edge = _probe160_block_stats(c_pr)
+                            if _count_collapsed_blocks(cb_rgb, cb_std, cb_edge, ref_b_rgb, ref_b_std, ref_b_edge) >= 2:
+                                return True
+                        return False
+
+                    if _is_live_torn(pr, ps, pe):
+                        accepted_clean = False
+                        best_tuple = (ps + pe * 2.0, fr, rgb_sm, pr, ps, pe, False)
+                        for _retry in range(2):
+                            time.sleep(0.022)
+                            fr2 = grab_client_bgr(hwnd, flush_dwm=True, prefer_full_content=True)
+                            if fr2 is None:
+                                continue
+                            sm2 = cv2.resize(fr2, (OUT_W, OUT_H), interpolation=cv2.INTER_AREA)
+                            rgb2 = cv2.cvtColor(sm2, cv2.COLOR_BGR2RGB)
+                            pr2 = cv2.resize(rgb2, (160, 90), interpolation=cv2.INTER_AREA).astype(np.float32)
+                            ps2, pe2 = _probe160_stats(pr2)
+                            clean2 = not _is_live_torn(pr2, ps2, pe2)
+                            sc2 = (ps2 + pe2 * 2.0) + (1000.0 if clean2 else 0.0)
+                            if sc2 > best_tuple[0]:
+                                best_tuple = (sc2, fr2, rgb2, pr2, ps2, pe2, clean2)
+                            if clean2:
+                                break
+                        _, fr, rgb_sm, pr, ps, pe, accepted_clean = best_tuple
+
+                cur_idx = len(rgb_frames)
+                rgb_frames.append(rgb_sm)
+                probes.append(pr)
+                p_stds.append(ps)
+                p_edges.append(pe)
+                if accepted_clean:
+                    ref_stds.append(ps)
+                    ref_edges.append(pe)
+                    prev_probe = pr
+                if cur_idx in (0, 5, 11, 17, 23, 29):
+                    still_cands.append((cur_idx, fr, pr, ps, pe))
+
+            bad_web_idx = set()
+            if is_web and len(rgb_frames) >= 12:
+                rgb_frames, bad_web_idx = _scrub_web_frames(rgb_frames, probes, p_stds, p_edges)
+
+            # Pick the sharpest non-glitched 1920x1080 frame (closest to clean median) instead of blindly frame 0
+            best_bgr = None
+            clean_probes = [probes[i] for i in range(len(probes)) if i not in bad_web_idx] or probes
+            med_clean_probe = np.median(np.stack(clean_probes, axis=0), axis=0) if clean_probes else None
+            clean_cands = [c for c in still_cands if c[0] not in bad_web_idx] or still_cands
+            if clean_cands:
+                best_cand_score = -1e9
+                for _ci, c_bgr, c_pr, c_ps, c_pe in clean_cands:
+                    mad_med = float(np.mean(np.abs(c_pr - med_clean_probe))) if med_clean_probe is not None else 0.0
+                    sc = (c_ps + c_pe * 2.0) - mad_med * 1.5
+                    if sc > best_cand_score:
+                        best_cand_score = sc
+                        best_bgr = c_bgr
+
+            # Also heal an existing torn Web _ext.jpg if it diverges or tile-collapses vs our clean recording
+            if not need_still and is_web and clean_probes and os.path.isfile(ext_path):
+                try:
+                    ebuf = np.fromfile(ext_path, dtype=np.uint8)
+                    ebgr = cv2.imdecode(ebuf, cv2.IMREAD_COLOR) if ebuf.size > 0 else None
+                    if ebgr is not None and ebgr.size > 0:
+                        ergb = cv2.cvtColor(cv2.resize(ebgr, (160, 90), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB).astype(np.float32)
+                        if _is_probe_torn_vs_clean_ref(ergb, clean_probes):
+                            need_still = True
+                except Exception:
+                    need_still = True
+
+            # Save crisp 1920x1080 HD still directly from the selected clean frame
             if need_still and best_bgr is not None:
                 m_l, s_l, e_l = _frame_interior_stats(best_bgr)
                 if s_l >= 14.0 and m_l >= 6.0 and e_l >= 3.0:
@@ -1335,17 +2237,9 @@ def run_native_anim_batch(project_dirs: list, we_exe: str = "", force: bool = Fa
                     "cached": False,
                 }
     finally:
-        if opened_any:
-            for _attempt in range(2):
-                time.sleep(0.22)
-                run_we_ctl_serialized([exe, "-control", "closeWallpaper", "-playInWindow", WIN_NAME], wait_exit=True, timeout_s=4.5)
-                t_end = time.perf_counter()
-                while time.perf_counter() - t_end < 1.2:
-                    if not user32.FindWindowW(None, WIN_NAME):
-                        break
-                    time.sleep(0.05)
-                if not user32.FindWindowW(None, WIN_NAME):
-                    break
+        if opened_any or user32.FindWindowW(None, WIN_NAME):
+            time.sleep(0.12)
+            close_named_we_window(WIN_NAME)
         if prev_fg and user32.IsWindow(prev_fg):
             try:
                 cur_fg = user32.GetForegroundWindow()
@@ -1508,26 +2402,44 @@ def extract_one_project(project_dir: str, force: bool = False, allow_native_snap
             pass
 
     pmt = payload_mtime(pdir, meta)
+    is_video = _is_video_meta(meta)
+    is_web = _is_web_meta(meta)
+    frel = str(meta.get("file") or "").strip()
 
+    anim_exists = os.path.isfile(anim_path)
+    valid_anim = is_valid_anim_webp(anim_path) if anim_exists else False
+    glitched_anim = (not valid_anim) or (is_web and is_web_anim_glitched(anim_path)) if anim_exists else False
+    has_anim = bool(
+        anim_exists
+        and not force
+        and os.path.getmtime(anim_path) >= pmt
+        and valid_anim
+        and not glitched_anim
+    )
+
+    # Validate _ext.jpg BEFORE deleting a glitched _anim.webp so sibling clean frames remain available
     has_still = False
     if os.path.isfile(ext_path):
-        if not force and os.path.getmtime(ext_path) >= pmt and is_valid_still_jpg(ext_path):
+        valid_still = is_valid_still_jpg(ext_path)
+        sib_anim_ref = anim_path if valid_anim else ""
+        poisoned_still = (
+            (not valid_still)
+            or is_still_poisoned(ext_path, sib_anim_ref, is_video=is_video)
+            or (is_web and bool(sib_anim_ref) and is_web_still_glitched(ext_path, sib_anim_ref))
+        )
+        if not force and os.path.getmtime(ext_path) >= pmt and valid_still and not poisoned_still:
             has_still = True
-        elif not is_valid_still_jpg(ext_path):
+        elif not valid_still or poisoned_still:
             try:
                 os.remove(ext_path)
             except Exception:
                 pass
 
-    has_anim = False
-    if os.path.isfile(anim_path):
-        if not force and os.path.getmtime(anim_path) >= pmt and is_valid_anim_webp(anim_path):
-            has_anim = True
-        elif not is_valid_anim_webp(anim_path):
-            try:
-                os.remove(anim_path)
-            except Exception:
-                pass
+    if anim_exists and (not valid_anim or glitched_anim):
+        try:
+            os.remove(anim_path)
+        except Exception:
+            pass
 
     has_none = (not force) and os.path.isfile(none_path) and os.path.getmtime(none_path) >= pmt
 
@@ -1567,25 +2479,23 @@ def extract_one_project(project_dir: str, force: bool = False, allow_native_snap
             "cached": False,
         }
 
-    wtype = str(meta.get("type") or "").strip().lower()
-    frel = str(meta.get("file") or "").strip()
-    is_video = wtype == "video" or frel.lower().endswith((".mp4", ".webm", ".mkv", ".mov", ".avi", ".wmv"))
-    is_web = wtype == "web" or frel.lower().endswith((".html", ".htm"))
-
     if is_video:
         vid_path = os.path.join(pdir, frel.replace("/", "\\")) if frel else ""
         if not (vid_path and os.path.isfile(vid_path)):
             best_sz = 0
             for fn in os.listdir(pdir):
-                if fn.lower().endswith((".mp4", ".webm", ".mkv", ".mov", ".avi", ".wmv")):
+                if fn.lower().endswith(_VIDEO_EXTS):
                     cand = os.path.join(pdir, fn)
                     sz = os.path.getsize(cand)
                     if sz > best_sz:
                         best_sz = sz
                         vid_path = cand
-        ok_anim, still_saved = extract_video_anim_webp(vid_path, anim_path, ext_path=ext_path, need_still=(not has_still))
-        if still_saved:
-            has_still = True
+        ok_anim = False
+        if not has_anim:
+            # Always save an authoritative video frame as _ext.jpg when building _anim.webp
+            ok_anim, still_saved = extract_video_anim_webp(vid_path, anim_path, ext_path=ext_path, need_still=True)
+            if still_saved:
+                has_still = True
         if not has_still:
             bgr = extract_video_hd_still(vid_path)
             if bgr is not None and max(bgr.shape[0], bgr.shape[1]) >= 480:
@@ -1746,10 +2656,28 @@ def main():
             pruned = prune_orphaned_by_keys(gallery_thumb_dir(), valid_keys, max_bytes=60 * 1024 * 1024)
             res = {"ok": True, "count": len(results), "pruned": pruned, "results": results}
         elif args.prune_we and not args.batch:
-            valid_dirs = [d.strip() for d in args.prune_we.split("|") if d.strip()]
+            valid_dirs = [norm_dir(d.strip()) for d in args.prune_we.split("|") if d.strip()]
             valid_keys = {we_cache_key(d) for d in valid_dirs}
-            pruned = prune_orphaned_by_keys(cache_dir(), valid_keys, max_bytes=360 * 1024 * 1024, validate_we=True)
-            res = {"ok": True, "pruned": pruned}
+            valid_dir_by_key = {we_cache_key(d): d for d in valid_dirs}
+            pruned_valid_dirs = []
+            pruned = prune_orphaned_by_keys(
+                cache_dir(),
+                valid_keys,
+                max_bytes=360 * 1024 * 1024,
+                validate_we=True,
+                valid_dir_by_key=valid_dir_by_key,
+                pruned_valid_dirs=pruned_valid_dirs,
+            )
+            results = {}
+            has_more = False
+            for pdir in pruned_valid_dirs:
+                if _is_video_project_dir(pdir):
+                    r = extract_one_project(pdir, force=False, allow_native_snap=False, we_exe=args.we_exe, bridge_path=args.bridge)
+                    if r.get("ok"):
+                        results[norm_dir(r["dir"]).lower()] = r
+                else:
+                    has_more = True
+            res = {"ok": True, "pruned": pruned, "count": len(results), "hasMore": has_more, "results": results}
         elif args.extract:
             res = extract_one_project(args.extract, force=args.force, allow_native_snap=True, we_exe=args.we_exe, bridge_path=args.bridge)
         elif args.batch:
@@ -1788,7 +2716,8 @@ def main():
                         continue
                     pj = os.path.join(norm_dir(d), "project.json")
                     try:
-                        meta = json.load(open(pj, "r", encoding="utf-8", errors="replace"))
+                        with open(pj, "r", encoding="utf-8", errors="replace") as f:
+                            meta = json.load(f)
                     except Exception:
                         meta = {}
                     wt = str(meta.get("type") or "").strip().lower()
@@ -1800,8 +2729,28 @@ def main():
                         dims = save_jpeg_atomic(ep, im, is_bgr=False, max_dim=1920, quality=92)
                         if dims and is_valid_still_jpg(ep):
                             results[dk] = {"ok": True, "dir": norm_dir(d), "path": ep, "animPath": "", "width": dims[0], "height": dims[1], "quality": "still", "cached": False}
-            valid_keys = {we_cache_key(d.strip()) for d in args.prune_we.split("|") if d.strip()} if args.prune_we else set()
-            pruned = prune_orphaned_by_keys(cache_dir(), valid_keys, max_bytes=360 * 1024 * 1024, validate_we=True)
+            valid_prune_dirs = [norm_dir(d.strip()) for d in args.prune_we.split("|") if d.strip()] if args.prune_we else []
+            valid_keys = {we_cache_key(d) for d in valid_prune_dirs}
+            valid_dir_by_key = {we_cache_key(d): d for d in valid_prune_dirs}
+            pruned_valid_dirs = []
+            pruned = prune_orphaned_by_keys(
+                cache_dir(),
+                valid_keys,
+                max_bytes=360 * 1024 * 1024,
+                validate_we=True,
+                valid_dir_by_key=valid_dir_by_key,
+                pruned_valid_dirs=pruned_valid_dirs,
+            )
+            for pdir in pruned_valid_dirs:
+                dk = norm_dir(pdir).lower()
+                if dk in results:
+                    continue
+                if _is_video_project_dir(pdir):
+                    r = extract_one_project(pdir, force=False, allow_native_snap=False, we_exe=args.we_exe, bridge_path=args.bridge)
+                    if r.get("ok"):
+                        results[dk] = r
+                else:
+                    has_more = True
             res = {"ok": True, "count": len(results), "pruned": pruned, "hasMore": has_more, "remaining": remaining, "results": results}
         else:
             res = {"ok": False, "error": "Specify --batch, --extract, --prune-we, or --gallery-thumbs"}

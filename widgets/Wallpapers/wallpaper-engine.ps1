@@ -54,16 +54,8 @@ $ErrorActionPreference = "SilentlyContinue"
 function ConvertTo-AsciiJson($Obj, [int]$Depth = 8) {
     $json = $Obj | ConvertTo-Json -Depth $Depth -Compress
     if (-not $json) { return "{}" }
-    $sb = New-Object System.Text.StringBuilder($json.Length)
-    foreach ($ch in $json.ToCharArray()) {
-        $code = [int]$ch
-        if ($code -gt 127) {
-            [void]$sb.AppendFormat("\u{0:x4}", $code)
-        } else {
-            [void]$sb.Append($ch)
-        }
-    }
-    return $sb.ToString()
+    if ($json -notmatch '[^\x00-\x7F]') { return $json }
+    return [regex]::Replace($json, '[^\x00-\x7F]', { param($m) '\u{0:x4}' -f [int][char]$m.Value[0] })
 }
 
 function Decode-JsonArg([string]$Raw) {
@@ -91,11 +83,12 @@ function Invoke-WeExeRaw([string]$ExePath, [string]$RawArguments, [int]$TimeoutM
     if (-not $ExePath -or -not (Test-Path -LiteralPath $ExePath)) { return $false }
     $p = $null
     try {
+        # UseShellExecute=$true avoids inheriting PowerShell's stdout/stderr pipes into WE / CEF children
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $ExePath
         $psi.Arguments = $RawArguments
-        $psi.UseShellExecute = $false
-        $psi.CreateNoWindow = $true
+        $psi.UseShellExecute = $true
+        $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
         $p = [System.Diagnostics.Process]::Start($psi)
         if ($p) {
             return [bool]$p.WaitForExit($TimeoutMs)
@@ -466,14 +459,27 @@ function Get-WeHdPreviewInfo([string]$ProjectDir) {
         $ext = Join-Path $cdir ($key + "_ext.jpg")
         $anim = Join-Path $cdir ($key + "_anim.webp")
         $none = Join-Path $cdir ($key + "_anim.none")
-        $hasExt = (Test-Path -LiteralPath $ext) -and (Get-Item -LiteralPath $ext).Length -gt 5000
-        $hasAnim = (Test-Path -LiteralPath $anim) -and (Get-Item -LiteralPath $anim).Length -gt 6000
+        $extItem = if (Test-Path -LiteralPath $ext) { Get-Item -LiteralPath $ext -ErrorAction SilentlyContinue } else { $null }
+        $animItem = if (Test-Path -LiteralPath $anim) { Get-Item -LiteralPath $anim -ErrorAction SilentlyContinue } else { $null }
+        $hasExt = [bool]($extItem -and $extItem.Length -gt 5000)
+        $hasAnim = [bool]($animItem -and $animItem.Length -gt 6000)
         $hasNone = Test-Path -LiteralPath $none
         if ($hasExt -or $hasAnim -or $hasNone) {
+            $epoch = [datetime]"1970-01-01T00:00:00Z"
+            $revMs = [int64]0
+            if ($hasExt) {
+                $ms = [int64]($extItem.LastWriteTimeUtc - $epoch).TotalMilliseconds
+                if ($ms -gt $revMs) { $revMs = $ms }
+            }
+            if ($hasAnim) {
+                $ms = [int64]($animItem.LastWriteTimeUtc - $epoch).TotalMilliseconds
+                if ($ms -gt $revMs) { $revMs = $ms }
+            }
             return @{
                 Path          = if ($hasExt) { $ext } else { "" }
                 AnimPath      = if ($hasAnim) { $anim } else { "" }
                 HasAnimMarker = $hasNone
+                PreviewRev    = $revMs
                 Quality       = if ($hasAnim) { "anim" } elseif ($hasExt) { "still" } else { "" }
             }
         }
@@ -481,9 +487,11 @@ function Get-WeHdPreviewInfo([string]$ProjectDir) {
     return $null
 }
 
-function Resolve-PreviewPath([string]$Dir, [string]$DeclaredPreview) {
-    $hd = Get-WeHdPreviewInfo $Dir
-    if ($hd -and $hd.Path) { return $hd.Path }
+function Resolve-PreviewPath([string]$Dir, [string]$DeclaredPreview, [switch]$SkipHd) {
+    if (-not $SkipHd) {
+        $hd = Get-WeHdPreviewInfo $Dir
+        if ($hd -and $hd.Path) { return $hd.Path }
+    }
     if ($DeclaredPreview) {
         $cand = Join-Path $Dir $DeclaredPreview
         if (Test-Path -LiteralPath $cand) { return (Normalize-FullPath $cand) }
@@ -627,7 +635,7 @@ function Merge-YasbAppRules($UserObj) {
     return $changed
 }
 
-function Get-GlobalSettingsObj([string]$ConfigPath) {
+function Get-GlobalSettingsObj([string]$ConfigPath, $ParsedConfig = $null) {
     $defaults = @{
         fps                  = 60
         playbackmaximized    = "pause"
@@ -650,10 +658,9 @@ function Get-GlobalSettingsObj([string]$ConfigPath) {
         matterCompatible     = $true
         matterConflicts      = @()
     }
-    if (-not $ConfigPath -or -not (Test-Path -LiteralPath $ConfigPath)) { return $defaults }
+    if (-not $ParsedConfig -and (-not $ConfigPath -or -not (Test-Path -LiteralPath $ConfigPath))) { return $defaults }
     try {
-        $raw = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8)
-        $cfg = $raw | ConvertFrom-Json
+        $cfg = if ($null -ne $ParsedConfig) { $ParsedConfig } else { ([System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json) }
         $userEntry = Get-WeUserConfigEntry $cfg
         if ($userEntry -and $userEntry.general -and $userEntry.general.user) {
             $u = $userEntry.general.user
@@ -785,7 +792,7 @@ function Restart-WeProcess {
     return [bool](-not (Get-Process -Name "wallpaper64", "wallpaper32" -ErrorAction SilentlyContinue))
 }
 
-function Get-ActiveWeFromConfig([string]$ConfigPath) {
+function Get-ActiveWeFromConfig([string]$ConfigPath, $ParsedConfig = $null) {
     $result = [PSCustomObject]@{
         ActiveDir         = ""
         ActiveProjectPath = ""
@@ -793,11 +800,10 @@ function Get-ActiveWeFromConfig([string]$ConfigPath) {
         ActiveTitle       = ""
         Monitors          = @{}
     }
-    if (-not $ConfigPath -or -not (Test-Path -LiteralPath $ConfigPath)) { return $result }
+    if (-not $ParsedConfig -and (-not $ConfigPath -or -not (Test-Path -LiteralPath $ConfigPath))) { return $result }
 
     try {
-        $raw = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8)
-        $cfg = $raw | ConvertFrom-Json
+        $cfg = if ($null -ne $ParsedConfig) { $ParsedConfig } else { ([System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json) }
         $userEntry = Get-WeUserConfigEntry $cfg
         $sel = if ($userEntry) { $userEntry.general.wallpaperconfig.selectedwallpapers } else { $null }
         if (-not $sel -or -not ($sel.PSObject.Properties | Where-Object { $_.Value -and $_.Value.file })) {
@@ -970,7 +976,7 @@ function Read-WeProject([string]$ProjectDir, [string]$SourceKind) {
 
     $rawPreview = Resolve-RawPreviewPath $ProjectDir ([string]$meta.preview)
     $hdInfo = Get-WeHdPreviewInfo $ProjectDir
-    $previewPath = if ($hdInfo -and $hdInfo.Path) { $hdInfo.Path } else { Resolve-PreviewPath $ProjectDir ([string]$meta.preview) }
+    $previewPath = if ($hdInfo -and $hdInfo.Path) { $hdInfo.Path } else { Resolve-PreviewPath $ProjectDir ([string]$meta.preview) -SkipHd }
     if (-not $previewPath) { return $null }
     $gifPreviewPath = if ($rawPreview -and $rawPreview.ToLowerInvariant().EndsWith(".gif")) { $rawPreview } else { "" }
     $animPreviewPath = if ($hdInfo -and $hdInfo.AnimPath) { $hdInfo.AnimPath } else { "" }
@@ -1006,6 +1012,8 @@ function Read-WeProject([string]$ProjectDir, [string]$SourceKind) {
         $mtime = [int64]((Get-Item -LiteralPath $ProjectDir).LastWriteTimeUtc - [datetime]"1970-01-01").TotalSeconds
     } catch {}
 
+    $previewRev = if ($hdInfo -and $hdInfo.PreviewRev) { [int64]$hdInfo.PreviewRev } else { [int64]0 }
+
     return [PSCustomObject]@{
         projectPath             = (Normalize-FullPath $pj)
         dir                     = (Normalize-FullPath $ProjectDir)
@@ -1017,6 +1025,7 @@ function Read-WeProject([string]$ProjectDir, [string]$SourceKind) {
         animPreviewPath         = $animPreviewPath
         gifPreviewPath          = $gifPreviewPath
         previewQuality          = $previewQuality
+        previewRev              = $previewRev
         needsHdPreview          = $needsHdPreview
         previewIsGif            = ($animPreviewPath -ne "")
         workshopId              = $wsId
@@ -2095,15 +2104,18 @@ if ($Apply) {
         }
     }
 
-    # Resolve target project metadata (type + preview) BEFORE settling so mute runs first
+    # Resolve target project metadata (type + file + preview) BEFORE settling so mute runs first
     $dir = Split-Path -Parent $target
     $metaType = ""
+    $metaFile = ""
     $metaDecl = ""
     try {
         $meta = [System.IO.File]::ReadAllText($target, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
         if ($meta.type) { $metaType = ([string]$meta.type).Trim().ToLowerInvariant() }
+        if ($meta.file) { $metaFile = ([string]$meta.file).Trim().ToLowerInvariant() }
         if ($meta.preview) { $metaDecl = [string]$meta.preview }
     } catch {}
+    $isVideo = ($metaType -eq "video") -or ($metaFile -match '\.(mp4|webm|mkv|mov|avi|wmv)$')
     $extraMs = if ($metaType -eq "web" -or $metaType -eq "application") { 250 } else { 0 }
 
     # Send mute BEFORE settle to avoid audio pops, but defer pause until AFTER frame 1 renders!
@@ -2149,10 +2161,11 @@ if ($Apply) {
         & $we.Exe -control pause 2>$null
     }
 
-    # Capture HD live still when missing and frameReady succeeded
+    # Capture HD live still when missing and frameReady succeeded (never for video: we-hd-preview.py
+    # extracts authoritative stills directly from the video file without desktop-capture races!)
     $liveSnapPath = ""
     $hdForApply = Get-WeHdPreviewInfo $dir
-    if (-not $settleSuperseded -and $settleFrameReady -and (-not $hdForApply -or -not $hdForApply.Path) -and $bridgeExe -and (Test-Path -LiteralPath $bridgeExe)) {
+    if (-not $isVideo -and -not $settleSuperseded -and $settleFrameReady -and (-not $hdForApply -or -not $hdForApply.Path) -and $bridgeExe -and (Test-Path -LiteralPath $bridgeExe)) {
         try {
             $cdir = Join-Path $env:LOCALAPPDATA "YASB\data\Wallpapers\we_hd_previews"
             if (-not (Test-Path -LiteralPath $cdir)) { New-Item -ItemType Directory -Path $cdir -Force | Out-Null }
@@ -2162,10 +2175,13 @@ if ($Apply) {
             $md5.Dispose()
             $key16 = ([System.BitConverter]::ToString($hashBytes, 0, 8) -replace '-', '').ToLowerInvariant()
             $dstSnap = Join-Path $cdir "${key16}_ext.jpg"
-            $capRaw = & $bridgeExe --max-dim 1920 capture-desktop-we $dstSnap 2>$null
+            $capArgs = @("--max-dim", "1920", "--reject-static")
+            if ($OldFrame -and (Test-Path -LiteralPath $OldFrame)) { $capArgs += @("--old-frame", $OldFrame) }
+            $capArgs += @("capture-desktop-we", $dstSnap)
+            $capRaw = & $bridgeExe @capArgs 2>$null
             if ($capRaw) {
                 $capObj = ($capRaw -join "`n") | ConvertFrom-Json
-                if ($capObj -and $capObj.ok -and $capObj.std -ge 18.0 -and $capObj.mean -ge 10.0 -and (Test-Path -LiteralPath $dstSnap)) {
+                if ($capObj -and $capObj.ok -and $capObj.std -ge 18.0 -and $capObj.mean -ge 10.0 -and $capObj.edge -ge 4.0 -and (Test-Path -LiteralPath $dstSnap)) {
                     $liveSnapPath = $dstSnap
                 }
             }
@@ -2211,28 +2227,19 @@ if ($Apply) {
 function Get-SubscribedWorkshopInfo([string]$WeDir, $SteamLibs) {
     $cachePath = if ($WeDir) { Join-Path $WeDir "bin\workshopcache.json" } else { "" }
     $hasCache = [bool]($cachePath -and (Test-Path -LiteralPath $cachePath))
-    $cacheTime = [datetime]::MinValue
     $cacheUser64 = ""
-    $cacheIds = @{}
+    $rawCache = $null
 
+    # Extract only the 64-bit user ID quickly; defer heavy JSON parse of workshopcache.json
+    # unless Steam's authoritative 431960_subscriptions.vdf is unavailable.
     if ($hasCache) {
         try {
-            $cacheTime = (Get-Item -LiteralPath $cachePath).LastWriteTimeUtc
             $rawCache = [System.IO.File]::ReadAllText($cachePath, [System.Text.Encoding]::UTF8)
-            $obj = $rawCache | ConvertFrom-Json
-            if ($obj -and $obj.user) {
-                $cacheUser64 = [string]$obj.user
-            }
-            if ($obj -and ($null -ne $obj.wallpapers)) {
-                $wpJson = $obj.wallpapers | ConvertTo-Json -Depth 6 -Compress
-                if ($wpJson) {
-                    foreach ($m in [regex]::Matches($wpJson, '(?<!\d)(\d{7,12})(?!\d)')) {
-                        $cacheIds[$m.Groups[1].Value] = $true
-                    }
-                }
-            }
+            $um = [regex]::Match($rawCache, '"user"\s*:\s*"?(\d{17})"?')
+            if ($um.Success) { $cacheUser64 = $um.Groups[1].Value }
         } catch {
             $hasCache = $false
+            $rawCache = $null
         }
     }
 
@@ -2307,9 +2314,23 @@ function Get-SubscribedWorkshopInfo([string]$WeDir, $SteamLibs) {
     if ($hasSubs) {
         $hasFilter = $true
         $activeSet = $subsIds
-    } elseif ($hasCache) {
-        $hasFilter = $true
-        $activeSet = $cacheIds
+    } elseif ($hasCache -and $rawCache) {
+        $cacheIds = @{}
+        try {
+            $obj = $rawCache | ConvertFrom-Json
+            if ($obj -and ($null -ne $obj.wallpapers)) {
+                $wpJson = $obj.wallpapers | ConvertTo-Json -Depth 6 -Compress
+                if ($wpJson) {
+                    foreach ($m in [regex]::Matches($wpJson, '(?<!\d)(\d{7,12})(?!\d)')) {
+                        $cacheIds[$m.Groups[1].Value] = $true
+                    }
+                }
+            }
+            $hasFilter = $true
+            $activeSet = $cacheIds
+        } catch {
+            $hasCache = $false
+        }
     }
 
     return [PSCustomObject]@{
@@ -2376,7 +2397,17 @@ function Get-DesktopWallpaperLayout([string]$BridgeExe) {
 
 # ── Default / -Scan mode ─────────────────────────────────────────────────────
 $bridgeExe = Ensure-SteamBridgeExe
-$desktopLayout = Get-DesktopWallpaperLayout $bridgeExe
+$probeObj = $null
+if ($bridgeExe -and (Test-Path -LiteralPath $bridgeExe)) {
+    try {
+        $probeRaw = & $bridgeExe probe-active 2>$null
+        if ($probeRaw) {
+            $p = $probeRaw | ConvertFrom-Json
+            if ($p -and $p.ok) { $probeObj = $p }
+        }
+    } catch {}
+}
+$desktopLayout = if ($probeObj -and $probeObj.desktopLayout) { $probeObj.desktopLayout } else { Get-DesktopWallpaperLayout $bridgeExe }
 $steamRunning = [bool](Get-Process -Name "steam" -ErrorAction SilentlyContinue)
 $staticRegWp = ""
 try {
@@ -2412,10 +2443,16 @@ if (-not $we.Installed) {
     return
 }
 
-$activeWindow = Test-WeDesktopWindowActive
-$activeInfo = Get-ActiveWeFromConfig $we.ConfigPath
+$activeWindow = if ($probeObj) { [bool]$probeObj.active } else { Test-WeDesktopWindowActive }
+$parsedWeCfg = $null
+if ($we.ConfigPath -and (Test-Path -LiteralPath $we.ConfigPath)) {
+    try {
+        $parsedWeCfg = [System.IO.File]::ReadAllText($we.ConfigPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+    } catch {}
+}
+$activeInfo = Get-ActiveWeFromConfig $we.ConfigPath $parsedWeCfg
 $subInfo = Get-SubscribedWorkshopInfo $we.Dir $we.SteamLibs
-$globalSettings = Get-GlobalSettingsObj $we.ConfigPath
+$globalSettings = Get-GlobalSettingsObj $we.ConfigPath $parsedWeCfg
 
 $items = New-Object System.Collections.Generic.List[object]
 $seenDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)

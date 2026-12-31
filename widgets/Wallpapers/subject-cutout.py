@@ -399,6 +399,16 @@ def prune_cache(keep_prefix: str, max_items: int = 48, max_bytes: int = 32 * 102
                             os.remove(p)
                         except Exception:
                             pass
+            # Also sweep orphaned transition_old_*.tmp files left in data_root() by timeout-killed captures
+            root_dir = data_root()
+            for fn in os.listdir(root_dir):
+                if fn.startswith("transition_old_") and fn.endswith(".tmp"):
+                    fp = os.path.join(root_dir, fn)
+                    try:
+                        if os.path.isfile(fp) and (now - os.path.getmtime(fp)) > 30.0:
+                            os.remove(fp)
+                    except OSError:
+                        pass
         except Exception:
             pass
         _rebuild_cache_index_unlocked()
@@ -2704,9 +2714,35 @@ def cmd_capture(out_path: str, bbox_str: str = "", no_static: bool = False) -> d
             else:
                 img = ImageGrab.grab()
 
+        orig_w, orig_h = img.width, img.height
+        # Downscale ultra-high-res static wallpapers (>2560px) before JPEG save so transition capture
+        # finishes well under desktopCaptureProc's 6s timeout while preserving orig_w/orig_h metadata.
+        save_img = img
+        if max(orig_w, orig_h) > 2560:
+            sc = 2560.0 / float(max(orig_w, orig_h))
+            save_img = img.resize(
+                (max(1, int(round(orig_w * sc))), max(1, int(round(orig_h * sc)))),
+                Image.Resampling.BILINEAR,
+            )
+
+        out_dir = os.path.dirname(os.path.abspath(out_path))
+        out_base = os.path.basename(out_path)
+        try:
+            now_s = time.time()
+            for fn in os.listdir(out_dir):
+                if (fn.startswith(out_base + ".") or fn.startswith("transition_old_")) and fn.endswith(".tmp"):
+                    fp = os.path.join(out_dir, fn)
+                    try:
+                        if os.path.isfile(fp) and (now_s - os.path.getmtime(fp)) > 30.0:
+                            os.remove(fp)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
         tmp_path = _unique_tmp(out_path)
         try:
-            img.save(tmp_path, format="JPEG", quality=88)
+            save_img.save(tmp_path, format="JPEG", quality=88)
             os.replace(tmp_path, out_path)
         finally:
             _cleanup_tmp(tmp_path)
@@ -2730,7 +2766,7 @@ def cmd_capture(out_path: str, bbox_str: str = "", no_static: bool = False) -> d
                 if prim.get("w", 0) > 0 and prim.get("h", 0) > 0:
                     target_aspect = prim["w"] / float(prim["h"])
             color_grid = _build_color_grid_pil(
-                img,
+                save_img,
                 cols=24,
                 rows=14,
                 target_aspect=target_aspect,
@@ -2739,7 +2775,7 @@ def cmd_capture(out_path: str, bbox_str: str = "", no_static: bool = False) -> d
             )
         else:
             # Sample 24x14 true pixel RGB grid directly in memory (+1ms, zero cv2/numpy import, zero deprecation warnings!)
-            small = img.convert("RGB").resize((24, 14), Image.Resampling.BOX)
+            small = save_img.convert("RGB").resize((24, 14), Image.Resampling.BOX)
             raw = small.tobytes()
             colors = [f"#{raw[i]:02X}{raw[i + 1]:02X}{raw[i + 2]:02X}" for i in range(0, len(raw), 3)]
             color_grid = {"cols": 24, "rows": 14, "colors": colors}
@@ -2747,8 +2783,8 @@ def cmd_capture(out_path: str, bbox_str: str = "", no_static: bool = False) -> d
         return {
             "ok": True,
             "path": os.path.abspath(out_path),
-            "width": img.width,
-            "height": img.height,
+            "width": orig_w,
+            "height": orig_h,
             "isStatic": source_kind == "static",
             "desktopLayout": desktop_layout,
             "colorGrid": color_grid,
@@ -2805,38 +2841,49 @@ def _probe_worker(port: int, token: str, timeout: float = 1.5):
 
 def cmd_worker_start(idle_sec: int = 90) -> dict:
     st_path = worker_state_path()
-    # 1) Reuse already-running warm worker in ~2ms (check PID first to skip 1s loopback dead-port retry!)
-    if os.path.isfile(st_path):
+
+    def _try_reuse(timeout_s: float = 0.35):
+        if not os.path.isfile(st_path):
+            return None
         try:
             with open(st_path, "r", encoding="utf-8") as f:
                 st = json.load(f)
             pid = int(st.get("pid") or 0)
             port = int(st.get("port") or 0)
-            tok = str(st.get("token") or "")
-            if port > 0 and tok and _pid_alive(pid):
-                h = _probe_worker(port, tok, timeout=1.5)
+            tok_cur = str(st.get("token") or "")
+            if port > 0 and tok_cur and _pid_alive(pid):
+                h = _probe_worker(port, tok_cur, timeout=timeout_s)
                 if h and h.get("ok"):
                     return {
                         "ok": True,
                         "reused": True,
                         "port": port,
-                        "token": tok,
+                        "token": tok_cur,
                         "pid": pid,
                         "ready": bool(h.get("ready")),
                         "provider": h.get("provider", ""),
                     }
         except Exception:
             pass
+        return None
 
-    # 2) Spawn detached hidden pythonw worker (zero console flash)
-    tok = secrets.token_hex(12)
+    # 1) Reuse already-running warm worker in ~2ms (tight 350ms loopback probe avoids dead-port stalls)
+    reused = _try_reuse(timeout_s=0.35)
+    if reused is not None:
+        return reused
+
+    # 2) Spawn hidden pythonw worker (CREATE_NO_WINDOW only; DETACHED_PROCESS is mutually exclusive)
     py_exe = sys.executable
     pyw = os.path.join(os.path.dirname(py_exe), "pythonw.exe")
     launcher = pyw if os.path.isfile(pyw) else py_exe
-    cmd = [launcher, "-B", os.path.abspath(__file__), "--serve", "--token", tok, "--idle", str(max(60, int(idle_sec)))]
-    flags = 0x08000000 | 0x00000008  # CREATE_NO_WINDOW | DETACHED_PROCESS
-    try:
-        subprocess.Popen(
+    flags = 0x08000000  # CREATE_NO_WINDOW
+
+    def _spawn(token_val: str):
+        cmd = [
+            launcher, "-B", os.path.abspath(__file__),
+            "--serve", "--token", token_val, "--idle", str(max(60, int(idle_sec))),
+        ]
+        return subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -2844,49 +2891,66 @@ def cmd_worker_start(idle_sec: int = 90) -> dict:
             creationflags=flags,
             close_fds=True,
         )
+
+    tok = secrets.token_hex(12)
+    try:
+        proc = _spawn(tok)
     except Exception as ex:
         return {"ok": False, "error": f"Failed to spawn worker: {ex}"}
 
-    # 3) Wait up to 4.5s for HTTP listener to bind (binds BEFORE GPU warmup finishes -> ~150ms!)
+    # 3) Wait up to 4.5s for HTTP listener to bind; retry once if child exited on teardown mutex race
+    retried = False
     deadline = time.monotonic() + 4.5
     while time.monotonic() < deadline:
         time.sleep(0.03)
-        if not os.path.isfile(st_path):
-            continue
-        try:
-            with open(st_path, "r", encoding="utf-8") as f:
-                st = json.load(f)
-            tok2 = str(st.get("token") or "")
-            port = int(st.get("port") or 0)
-            pid2 = int(st.get("pid") or 0)
-            if port <= 0 or not tok2:
-                continue
-            if tok2 == tok:
-                h = _probe_worker(port, tok2, timeout=0.35)
-                if h and h.get("ok"):
-                    return {
-                        "ok": True,
-                        "reused": False,
-                        "port": port,
-                        "token": tok2,
-                        "pid": pid2,
-                        "ready": bool(h.get("ready")),
-                        "provider": h.get("provider", ""),
-                    }
-            elif _pid_alive(pid2):
-                h = _probe_worker(port, tok2, timeout=0.35)
-                if h and h.get("ok"):
-                    return {
-                        "ok": True,
-                        "reused": True,
-                        "port": port,
-                        "token": tok2,
-                        "pid": pid2,
-                        "ready": bool(h.get("ready")),
-                        "provider": h.get("provider", ""),
-                    }
-        except Exception:
-            continue
+        if os.path.isfile(st_path):
+            try:
+                with open(st_path, "r", encoding="utf-8") as f:
+                    st = json.load(f)
+                tok2 = str(st.get("token") or "")
+                port = int(st.get("port") or 0)
+                pid2 = int(st.get("pid") or 0)
+                if port > 0 and tok2:
+                    if tok2 == tok:
+                        h = _probe_worker(port, tok2, timeout=0.3)
+                        if h and h.get("ok"):
+                            return {
+                                "ok": True,
+                                "reused": False,
+                                "port": port,
+                                "token": tok2,
+                                "pid": pid2,
+                                "ready": bool(h.get("ready")),
+                                "provider": h.get("provider", ""),
+                            }
+                    elif _pid_alive(pid2):
+                        h = _probe_worker(port, tok2, timeout=0.3)
+                        if h and h.get("ok"):
+                            return {
+                                "ok": True,
+                                "reused": True,
+                                "port": port,
+                                "token": tok2,
+                                "pid": pid2,
+                                "ready": bool(h.get("ready")),
+                                "provider": h.get("provider", ""),
+                            }
+            except Exception:
+                pass
+        if proc.poll() is not None:
+            reused2 = _try_reuse(timeout_s=0.3)
+            if reused2 is not None:
+                return reused2
+            if not retried and (deadline - time.monotonic()) > 0.8:
+                retried = True
+                time.sleep(0.15)
+                tok = secrets.token_hex(12)
+                try:
+                    proc = _spawn(tok)
+                except Exception as ex:
+                    return {"ok": False, "error": f"Failed to respawn worker: {ex}"}
+            else:
+                return {"ok": False, "error": "Worker exited during startup"}
     return {"ok": False, "error": "Worker startup timeout"}
 
 
@@ -3152,8 +3216,12 @@ def cmd_serve(token: str, idle_sec: int = 90) -> None:
     try:
         httpd.serve_forever(poll_interval=0.25)
     finally:
-        httpd.server_close()
-        _flush_archiver(timeout=4.0)
+        # Remove state file & release single-instance mutex BEFORE flushing background archiver
+        # so a concurrent --worker-start never races against a 4s dead-socket teardown window.
+        try:
+            httpd.server_close()
+        except Exception:
+            pass
         try:
             if os.path.isfile(st_path):
                 with open(st_path, "r", encoding="utf-8") as f:
@@ -3168,6 +3236,7 @@ def cmd_serve(token: str, idle_sec: int = 90) -> None:
                 _k32.CloseHandle(_mutex_handle)
             except Exception:
                 pass
+        _flush_archiver(timeout=4.0)
 
 
 def main():

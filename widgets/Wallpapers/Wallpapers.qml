@@ -3275,20 +3275,17 @@ Item {
             if (!it) { next.push(it); continue }
             const k = normalizePath(it.dir || folderDirOf(it.projectPath || ""))
             if (k === normDir) {
-                if (normalizePath(it.previewPath || "") !== normalizePath(snapPath)) {
-                    const keepAnim = String(it.animPreviewPath || "")
-                    next.push(Object.assign({}, it, {
-                        previewPath: snapPath,
-                        animPreviewPath: keepAnim,
-                        previewIsGif: keepAnim !== "",
-                        previewQuality: keepAnim !== "" ? "anim" : "still",
-                        previewRev: nowRev,
-                        needsHdPreview: keepAnim === "" && !weAnimNoneForDir(k)
-                    }))
-                    changed = true
-                } else {
-                    next.push(it)
-                }
+                const keepAnim = String(it.animPreviewPath || "")
+                const nextRev = Math.max(nowRev, Number(it.previewRev || 0) + 1)
+                next.push(Object.assign({}, it, {
+                    previewPath: snapPath,
+                    animPreviewPath: keepAnim,
+                    previewIsGif: keepAnim !== "",
+                    previewQuality: keepAnim !== "" ? "anim" : "still",
+                    previewRev: nextRev,
+                    needsHdPreview: keepAnim === "" && !weAnimNoneForDir(k)
+                }))
+                changed = true
             } else {
                 next.push(it)
             }
@@ -3860,6 +3857,7 @@ Item {
                 || !!x.needsHdPreview !== !!y.needsHdPreview
                 || String(x.workshopId || "") !== String(y.workshopId || "")
                 || String(x.previewQuality || "") !== String(y.previewQuality || "")
+                || Number(x.previewRev || 0) !== Number(y.previewRev || 0)
                 || !!x.supportsAudioProcessing !== !!y.supportsAudioProcessing)
                 return false
             const tx = Array.isArray(x.tags) ? x.tags : []
@@ -4370,6 +4368,7 @@ Item {
                         path: we.projectPath,
                         previewPath: we.previewPath || "",
                         animPreviewPath: animP,
+                        previewRev: Number(we.previewRev || 0),
                         previewIsGif: animP !== "",
                         openDir: we.dir || folderDirOf(we.projectPath),
                         title: we.title || "Wallpaper Engine",
@@ -6638,6 +6637,28 @@ Item {
             if (d.globalSettings && typeof d.globalSettings === "object")
                 wallpapers.weGlobalSettings = Object.assign({}, wallpapers.weGlobalSettings, d.globalSettings)
             const nextWeItems = wallpapers.toJsArray(d.items)
+            const prevRevByProj = {}
+            const prevWeList = wallpapers.weItems || []
+            for (let pi = 0; pi < prevWeList.length; pi++) {
+                const pit = prevWeList[pi]
+                if (pit && pit.projectPath && Number(pit.previewRev || 0) > 0) {
+                    prevRevByProj[wallpapers.normalizePath(pit.projectPath)] = {
+                        rev: Number(pit.previewRev || 0),
+                        path: wallpapers.normalizePath(pit.previewPath || "")
+                    }
+                }
+            }
+            for (let ni = 0; ni < nextWeItems.length; ni++) {
+                const nit = nextWeItems[ni]
+                if (!nit || !nit.projectPath)
+                    continue
+                const prevMeta = prevRevByProj[wallpapers.normalizePath(nit.projectPath)]
+                if (prevMeta && prevMeta.path === wallpapers.normalizePath(nit.previewPath || "")) {
+                    const nr = Number(nit.previewRev || 0)
+                    if (prevMeta.rev > nr)
+                        nit.previewRev = prevMeta.rev
+                }
+            }
             const itemsChanged = !wallpapers.weItemsSame(wallpapers.weItems, nextWeItems)
             const stateChanged = wallpapers.weInstalled !== prevInstalled
                 || wallpapers.weRunning !== prevRunning
@@ -6754,7 +6775,7 @@ Item {
                     const k = wallpapers.normalizePath(it.dir || wallpapers.folderDirOf(it.projectPath || ""))
                     const hit = map[k]
                     if (hit && hit.ok && (hit.path || hit.animPath)) {
-                        const rev = hit.cached ? Number(it.previewRev || 0) : nowRev
+                        const rev = hit.cached ? Number(it.previewRev || 0) : Math.max(nowRev, Number(it.previewRev || 0) + 1)
                         const newPath = String(hit.path || it.previewPath || "")
                         const newAnim = String(hit.animPath || it.animPreviewPath || "")
                         if (newAnim !== "" && newAnim !== String(it.animPreviewPath || ""))
@@ -6775,7 +6796,7 @@ Item {
                         next.push(it)
                     }
                 }
-                if (changed || animUpdated || (d.count && d.count > 0))
+                if (changed || animUpdated || (d.count && d.count > 0) || (d.pruned && d.pruned > 0))
                     wallpapers.invalidateWePathProbeCache()
                 if (changed) {
                     wallpapers.weItems = next
@@ -6783,6 +6804,8 @@ Item {
                 }
                 if (animUpdated || (d.count && d.count > 0))
                     wallpapers.weAnimCacheRev++
+            } else if (d && d.ok && d.pruned && d.pruned > 0) {
+                wallpapers.invalidateWePathProbeCache()
             }
             if (wallpapers.pendingWeHdExtract || (d && d.ok && d.hasMore)) {
                 wallpapers.pendingWeHdExtract = false
