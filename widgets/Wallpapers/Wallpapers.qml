@@ -110,7 +110,12 @@ Item {
     property string activeTransition: settings.transition
     property int activeTransitionDuration: settings.transitionDuration
     property var randomTransitionGroups: []
+    property var randomTransitionIds: []
+    property bool randomTransitionCustom: false
+    property string lastNonCustomTransition: ""
     property string lastRandomTransition: ""
+    property var randomTransitionBag: []
+    property string randomTransitionBagKey: ""
     readonly property var validViewModes: ["slices", "carousel", "radial", "hex", "wall", "mosaic", "coverflow", "depth", "hand", "sandy", "collection"]
     property string viewMode: "slices" // Desktop preview style: "slices" | "carousel" | "radial" | "hex" | "wall" | "mosaic" | "coverflow" | "depth" | "hand" | "sandy" | "collection"
     property var desktopSources: ["gallery", "we", "favorites", "wallhaven", "we_workshop"]
@@ -1052,19 +1057,34 @@ Item {
                 activeTransition = parsed.transition
             if (typeof parsed.transitionDuration === "number")
                 activeTransitionDuration = Math.max(0, Math.min(3200, Math.round(parsed.transitionDuration)))
-            if (Array.isArray(parsed.randomTransitionGroups)) {
-                const validGroups = ["subject", "sand", "cinematic", "organic", "geometric"]
-                const seenG = {}
-                const pickedG = []
+            if (Array.isArray(parsed.randomTransitionIds)) {
+                randomTransitionIds = normalizeRandomTransitionIds(parsed.randomTransitionIds)
+            } else if (Array.isArray(parsed.randomTransitionGroups) && parsed.randomTransitionGroups.length > 0) {
+                const expanded = []
                 for (let i = 0; i < parsed.randomTransitionGroups.length; i++) {
                     const gid = String(parsed.randomTransitionGroups[i] || "")
-                    if (validGroups.indexOf(gid) >= 0 && !seenG[gid]) {
-                        seenG[gid] = true
-                        pickedG.push(gid)
+                    for (let g = 0; g < transitionGroups.length; g++) {
+                        const grp = transitionGroups[g]
+                        if (grp && grp.randomizable && grp.id === gid) {
+                            const items = grp.items || []
+                            for (let j = 0; j < items.length; j++)
+                                expanded.push(items[j].id)
+                        }
                     }
                 }
-                randomTransitionGroups = pickedG
+                randomTransitionIds = normalizeRandomTransitionIds(expanded)
+            } else {
+                randomTransitionIds = []
             }
+            syncRandomTransitionGroupsFromIds()
+            randomTransitionBag = []
+            randomTransitionBagKey = ""
+            if (typeof parsed.randomTransitionCustom === "boolean")
+                randomTransitionCustom = parsed.randomTransitionCustom
+            else
+                randomTransitionCustom = (activeTransition === "random" && randomTransitionIds.length > 0)
+            if (activeTransition !== "random")
+                lastNonCustomTransition = activeTransition
             if (validViewModes.indexOf(parsed.viewMode) >= 0)
                 viewMode = parsed.viewMode
             else if (parsed.viewMode === "grid")
@@ -1123,6 +1143,8 @@ Item {
             transition: activeTransition,
             transitionDuration: activeTransitionDuration,
             randomTransitionGroups: randomTransitionGroups,
+            randomTransitionIds: randomTransitionIds,
+            randomTransitionCustom: randomTransitionCustom,
             viewMode: viewMode,
             desktopSources: desktopSources,
             sliceSkew: sliceSkew,
@@ -2274,14 +2296,13 @@ Item {
         },
         {
             id: "native",
-            shortLabel: qsTr("Native YASB & Off"),
-            title: qsTr("Native YASB & Off"),
+            shortLabel: qsTr("Native YASB"),
+            title: qsTr("Native YASB"),
             randomizable: false,
             items: [
                 { id: "sweep", label: qsTr("Sweep (Native)") },
                 { id: "zoom", label: qsTr("Zoom (Native)") },
-                { id: "hyperspeed", label: qsTr("Hyperspeed (Native)") },
-                { id: "", label: qsTr("None") }
+                { id: "hyperspeed", label: qsTr("Hyperspeed (Native)") }
             ]
         }
     ]
@@ -2292,15 +2313,17 @@ Item {
         return true
     }
 
-    function randomTransitionPool(): var {
-        const picked = Array.isArray(randomTransitionGroups) ? randomTransitionGroups : []
-        const filterOn = picked.length > 0
+    function canonicalTransitionId(id: string): string {
+        const legacy = { "subject-pop": "photo-cutout", "slats": "slat-turn", "sketch": "drawing", "fade": "crossfade", "sand": "sand-bloom" }
+        const s = String(id || "")
+        return legacy[s] || s
+    }
+
+    function allRandomizableTransitionIds(): var {
         const pool = []
         for (let g = 0; g < transitionGroups.length; g++) {
             const grp = transitionGroups[g]
             if (!grp || !grp.randomizable)
-                continue
-            if (filterOn && picked.indexOf(grp.id) < 0)
                 continue
             const items = grp.items || []
             for (let i = 0; i < items.length; i++)
@@ -2309,40 +2332,233 @@ Item {
         return pool
     }
 
+    function isRandomizableTransition(id: string): bool {
+        const norm = canonicalTransitionId(id)
+        if (!norm)
+            return false
+        for (let g = 0; g < transitionGroups.length; g++) {
+            const grp = transitionGroups[g]
+            if (!grp || !grp.randomizable)
+                continue
+            const items = grp.items || []
+            for (let i = 0; i < items.length; i++) {
+                if (items[i].id === norm)
+                    return true
+            }
+        }
+        return false
+    }
+
+    function normalizeRandomTransitionIds(ids: var): var {
+        if (!Array.isArray(ids) || ids.length === 0)
+            return []
+        const wanted = {}
+        for (let i = 0; i < ids.length; i++) {
+            const norm = canonicalTransitionId(String(ids[i] || ""))
+            if (norm !== "")
+                wanted[norm] = true
+        }
+        const out = []
+        const all = allRandomizableTransitionIds()
+        for (let i = 0; i < all.length; i++) {
+            if (wanted[all[i]])
+                out.push(all[i])
+        }
+        return out
+    }
+
+    function syncRandomTransitionGroupsFromIds() {
+        const picked = Array.isArray(randomTransitionIds) ? randomTransitionIds : []
+        const fullGroups = []
+        for (let g = 0; g < transitionGroups.length; g++) {
+            const grp = transitionGroups[g]
+            if (!grp || !grp.randomizable || !grp.items || grp.items.length === 0)
+                continue
+            let allIn = true
+            for (let i = 0; i < grp.items.length; i++) {
+                if (picked.indexOf(grp.items[i].id) < 0) {
+                    allIn = false
+                    break
+                }
+            }
+            if (allIn)
+                fullGroups.push(grp.id)
+        }
+        randomTransitionGroups = fullGroups
+    }
+
+    function isCustomRandomMode(): bool {
+        return activeTransition === "random" && randomTransitionCustom
+    }
+
+    function isTransitionInRandomPool(id: string): bool {
+        if (!isCustomRandomMode())
+            return false
+        const norm = canonicalTransitionId(id)
+        return Array.isArray(randomTransitionIds) && randomTransitionIds.indexOf(norm) >= 0
+    }
+
+    function randomGroupSelectedCount(groupId: string): int {
+        if (!isCustomRandomMode())
+            return 0
+        const picked = Array.isArray(randomTransitionIds) ? randomTransitionIds : []
+        if (picked.length === 0)
+            return 0
+        for (let g = 0; g < transitionGroups.length; g++) {
+            const grp = transitionGroups[g]
+            if (!grp || !grp.randomizable || grp.id !== groupId)
+                continue
+            let count = 0
+            const items = grp.items || []
+            for (let i = 0; i < items.length; i++) {
+                if (picked.indexOf(items[i].id) >= 0)
+                    count++
+            }
+            return count
+        }
+        return 0
+    }
+
+    function randomTransitionPool(): var {
+        if (randomTransitionCustom && Array.isArray(randomTransitionIds) && randomTransitionIds.length > 0)
+            return randomTransitionIds.slice()
+        return allRandomizableTransitionIds()
+    }
+
     function isRandomGroupSelected(groupId: string): bool {
-        return activeTransition === "random"
-            && Array.isArray(randomTransitionGroups)
-            && randomTransitionGroups.indexOf(groupId) >= 0
+        if (!isCustomRandomMode())
+            return false
+        for (let g = 0; g < transitionGroups.length; g++) {
+            const grp = transitionGroups[g]
+            if (!grp || !grp.randomizable || grp.id !== groupId)
+                continue
+            const total = grp.items ? grp.items.length : 0
+            return total > 0 && randomGroupSelectedCount(groupId) === total
+        }
+        return false
+    }
+
+    function selectSingleTransition(id: string, label: string) {
+        activeTransition = id
+        randomTransitionCustom = false
+        lastNonCustomTransition = id
+        if (isFancyTransition(id) && activeTransitionDuration < 500)
+            activeTransitionDuration = 900
+        saveFolders()
+        showToast(qsTr("Transition: %1").arg(label || transitionLabel(id)))
+    }
+
+    function selectSmartAutoTransition() {
+        activeTransition = "auto"
+        randomTransitionCustom = false
+        lastNonCustomTransition = "auto"
+        if (activeTransitionDuration < 500)
+            activeTransitionDuration = 900
+        saveFolders()
+        showToast(qsTr("Transition: Smart Auto (Content-Aware)"))
+    }
+
+    function toggleCustomRandomMode() {
+        if (isCustomRandomMode()) {
+            const picked = Array.isArray(randomTransitionIds) ? randomTransitionIds : []
+            randomTransitionCustom = false
+            let fallback = "auto"
+            if (picked.length === 1)
+                fallback = picked[0]
+            else if (lastNonCustomTransition !== "" && lastNonCustomTransition !== "random")
+                fallback = lastNonCustomTransition
+            else if (picked.length > 0)
+                fallback = picked[0]
+            activeTransition = fallback
+            saveFolders()
+            showToast(qsTr("Transition: %1").arg(transitionLabel(activeTransition)))
+            return
+        }
+        if (activeTransition !== "random")
+            lastNonCustomTransition = activeTransition
+        const cur = Array.isArray(randomTransitionIds) ? randomTransitionIds : []
+        if (cur.length === 0) {
+            const canon = canonicalTransitionId(activeTransition)
+            if (isRandomizableTransition(canon))
+                randomTransitionIds = [canon]
+        }
+        syncRandomTransitionGroupsFromIds()
+        randomTransitionCustom = true
+        activeTransition = "random"
+        if (activeTransitionDuration < 500)
+            activeTransitionDuration = 900
+        saveFolders()
+        showToast(qsTr("Transition: %1").arg(transitionLabel("random")))
+    }
+
+    function clearCustomRandomTransitions() {
+        randomTransitionIds = []
+        randomTransitionGroups = []
+        randomTransitionBag = []
+        randomTransitionBagKey = ""
+        randomTransitionCustom = true
+        activeTransition = "random"
+        saveFolders()
+        showToast(qsTr("Cleared custom transitions — pick effects below"))
+    }
+
+    function toggleRandomTransitionId(id: string) {
+        const norm = canonicalTransitionId(id)
+        if (!isRandomizableTransition(norm))
+            return
+        let next = Array.isArray(randomTransitionIds) ? randomTransitionIds.slice() : []
+        if (!isCustomRandomMode()) {
+            if (activeTransition !== "random")
+                lastNonCustomTransition = activeTransition
+            if (next.length === 0) {
+                const curSingle = canonicalTransitionId(activeTransition)
+                if (isRandomizableTransition(curSingle) && curSingle !== norm)
+                    next.push(curSingle)
+            }
+        }
+        const idx = next.indexOf(norm)
+        if (idx >= 0)
+            next.splice(idx, 1)
+        else
+            next.push(norm)
+        randomTransitionIds = normalizeRandomTransitionIds(next)
+        syncRandomTransitionGroupsFromIds()
+        randomTransitionCustom = true
+        activeTransition = "random"
+        if (activeTransitionDuration < 500)
+            activeTransitionDuration = 900
+        saveFolders()
+        showToast(qsTr("Transition: %1").arg(transitionLabel("random")))
     }
 
     function toggleRandomTransitionGroup(groupId: string) {
-        let valid = false
+        let targetGrp = null
         for (let g = 0; g < transitionGroups.length; g++) {
             if (transitionGroups[g].id === groupId && transitionGroups[g].randomizable) {
-                valid = true
+                targetGrp = transitionGroups[g]
                 break
             }
         }
-        if (!valid)
+        if (!targetGrp)
             return
+        const grpIds = (targetGrp.items || []).map(it => it.id)
         let next = []
-        if (activeTransition !== "random") {
-            next = [groupId]
+        if (!isCustomRandomMode()) {
+            if (activeTransition !== "random")
+                lastNonCustomTransition = activeTransition
+            next = grpIds
         } else {
-            const cur = Array.isArray(randomTransitionGroups) ? randomTransitionGroups : []
-            if (cur.indexOf(groupId) >= 0) {
-                next = cur.filter(x => x !== groupId)
+            const cur = Array.isArray(randomTransitionIds) ? randomTransitionIds : []
+            const allSelected = grpIds.length > 0 && grpIds.every(x => cur.indexOf(x) >= 0)
+            if (allSelected) {
+                next = cur.filter(x => grpIds.indexOf(x) < 0)
             } else {
-                for (let g = 0; g < transitionGroups.length; g++) {
-                    const gid = transitionGroups[g].id
-                    if (!transitionGroups[g].randomizable)
-                        continue
-                    if (gid === groupId || cur.indexOf(gid) >= 0)
-                        next.push(gid)
-                }
+                next = cur.concat(grpIds)
             }
         }
-        randomTransitionGroups = next
+        randomTransitionIds = normalizeRandomTransitionIds(next)
+        syncRandomTransitionGroupsFromIds()
+        randomTransitionCustom = true
         activeTransition = "random"
         if (activeTransitionDuration < 500)
             activeTransitionDuration = 900
@@ -2351,7 +2567,7 @@ Item {
     }
 
     function selectAllRandomTransitions() {
-        randomTransitionGroups = []
+        randomTransitionCustom = false
         activeTransition = "random"
         if (activeTransitionDuration < 500)
             activeTransitionDuration = 900
@@ -2399,12 +2615,51 @@ Item {
         return transitionNeedsPrep(mode, imgPath)
     }
 
+    function buildTransitionShuffleBag(pool: var, avoidId: string): var {
+        const bag = pool.slice()
+        for (let i = bag.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1))
+            const tmp = bag[i]
+            bag[i] = bag[j]
+            bag[j] = tmp
+        }
+        if (bag.length > 1 && avoidId !== "" && bag[bag.length - 1] === avoidId) {
+            const swapIdx = Math.floor(Math.random() * (bag.length - 1))
+            const tmp = bag[bag.length - 1]
+            bag[bag.length - 1] = bag[swapIdx]
+            bag[swapIdx] = tmp
+        }
+        return bag
+    }
+
     function resolveFancyMode(id: string): string {
         if (id !== "random")
             return id
         const pool = randomTransitionPool()
         if (pool.length === 0)
             return "subject-scan"
+        const useShuffleBag = randomTransitionCustom
+            && Array.isArray(randomTransitionIds)
+            && randomTransitionIds.length > 0
+        if (useShuffleBag) {
+            const poolKey = pool.join("|")
+            let bag = (randomTransitionBagKey === poolKey && Array.isArray(randomTransitionBag))
+                ? randomTransitionBag.slice()
+                : []
+            if (bag.length === 0 || (bag.length === 1 && pool.length > 1 && bag[0] === lastRandomTransition)) {
+                bag = buildTransitionShuffleBag(pool, lastRandomTransition)
+            } else if (bag.length > 1 && lastRandomTransition !== "" && bag[bag.length - 1] === lastRandomTransition) {
+                const swapIdx = Math.floor(Math.random() * (bag.length - 1))
+                const tmp = bag[bag.length - 1]
+                bag[bag.length - 1] = bag[swapIdx]
+                bag[swapIdx] = tmp
+            }
+            const chosen = bag.pop()
+            randomTransitionBag = bag
+            randomTransitionBagKey = poolKey
+            lastRandomTransition = chosen
+            return chosen
+        }
         let candidates = pool
         if (pool.length > 1 && lastRandomTransition !== "") {
             const filtered = pool.filter(x => x !== lastRandomTransition)
@@ -3030,30 +3285,47 @@ Item {
     }
 
     function transitionLabel(id: string): string {
-        const legacy = { "subject-pop": "photo-cutout", "slats": "slat-turn", "sketch": "drawing", "fade": "crossfade", "sand": "sand-bloom" }
-        const norm = legacy[id] || id
+        const norm = canonicalTransitionId(id)
         if (norm === "auto")
             return qsTr("Smart Auto")
         if (norm === "random") {
-            const picked = Array.isArray(randomTransitionGroups) ? randomTransitionGroups : []
-            const randGrps = []
-            let totalRandGrps = 0
-            let poolCount = 0
+            if (!randomTransitionCustom)
+                return qsTr("Random (All Styles)")
+            const picked = Array.isArray(randomTransitionIds) ? randomTransitionIds : []
+            if (picked.length === 0)
+                return qsTr("Custom Random (0 picked · All)")
+            const allIds = allRandomizableTransitionIds()
+            if (picked.length >= allIds.length)
+                return qsTr("Random (All Styles)")
+            if (picked.length === 1)
+                return qsTr("Custom Random · %1").arg(transitionLabel(picked[0]))
+            const touched = []
+            let allTouchedFull = true
             for (let g = 0; g < transitionGroups.length; g++) {
                 const grp = transitionGroups[g]
                 if (!grp || !grp.randomizable)
                     continue
-                totalRandGrps++
-                if (picked.indexOf(grp.id) >= 0) {
-                    randGrps.push(grp)
-                    poolCount += (grp.items ? grp.items.length : 0)
+                const items = grp.items || []
+                let cnt = 0
+                for (let i = 0; i < items.length; i++) {
+                    if (picked.indexOf(items[i].id) >= 0)
+                        cnt++
+                }
+                if (cnt > 0) {
+                    touched.push({ grp: grp, count: cnt, total: items.length })
+                    if (cnt < items.length)
+                        allTouchedFull = false
                 }
             }
-            if (randGrps.length === 0 || randGrps.length === totalRandGrps)
-                return qsTr("Random (All Styles)")
-            if (randGrps.length === 1)
-                return qsTr("Random · %1 (%2)").arg(randGrps[0].shortLabel).arg(poolCount)
-            return qsTr("Random · %1 Styles (%2)").arg(randGrps.length).arg(poolCount)
+            if (touched.length === 1) {
+                const t = touched[0]
+                if (t.count === t.total)
+                    return qsTr("Random · %1 (%2)").arg(t.grp.shortLabel).arg(t.count)
+                return qsTr("Random · %1 (%2/%3)").arg(t.grp.shortLabel).arg(t.count).arg(t.total)
+            }
+            if (allTouchedFull && touched.length > 1)
+                return qsTr("Random · %1 Styles (%2)").arg(touched.length).arg(picked.length)
+            return qsTr("Custom Random (%1)").arg(picked.length)
         }
         for (let g = 0; g < transitionGroups.length; g++) {
             const items = transitionGroups[g].items
@@ -18761,37 +19033,72 @@ Item {
 
                                                 RowLayout {
                                                     Layout.fillWidth: true
+                                                    spacing: 6
                                                     ColumnLayout {
                                                         Layout.fillWidth: true; spacing: 1
                                                         Text {
                                                             text: {
                                                                 void wallpapers.randomTransitionGroups
+                                                                void wallpapers.randomTransitionIds
+                                                                void wallpapers.randomTransitionCustom
                                                                 return qsTr("Active Transition: %1").arg(wallpapers.transitionLabel(wallpapers.activeTransition))
                                                             }
                                                             color: wallpapers.settings.textColor
                                                             font: wallpapers.settings.popupTitleFont
                                                         }
-                                                        Text { text: qsTr("Smart Auto picks the best-matching transition per wallpaper. Random cycles all styles, or click any category header below to randomize only within selected style(s)."); color: wallpapers.settings.secondaryTextColor; font: wallpapers.settings.popupMicroFont; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                                                        Text {
+                                                            text: {
+                                                                void wallpapers.activeTransition
+                                                                void wallpapers.randomTransitionCustom
+                                                                return wallpapers.isCustomRandomMode()
+                                                                    ? qsTr("Custom active: click any effect below to select or unselect it, or use Select all on a category.")
+                                                                    : qsTr("Smart Auto matches each wallpaper. Click any effect to use it alone, or choose Custom to pick your own set.")
+                                                            }
+                                                            color: wallpapers.settings.secondaryTextColor
+                                                            font: wallpapers.settings.popupMicroFont
+                                                            wrapMode: Text.WordWrap
+                                                            Layout.fillWidth: true
+                                                        }
+                                                    }
+                                                    ActionPill {
+                                                        label: qsTr("None")
+                                                        primary: wallpapers.activeTransition === ""
+                                                        active: wallpapers.activeTransition === ""
+                                                        onTapped: wallpapers.selectSingleTransition("", qsTr("None"))
                                                     }
                                                     ActionPill {
                                                         label: qsTr("Smart Auto")
                                                         primary: wallpapers.activeTransition === "auto"
                                                         active: wallpapers.activeTransition === "auto"
-                                                        onTapped: {
-                                                            wallpapers.activeTransition = "auto"
-                                                            if (wallpapers.activeTransitionDuration < 500)
-                                                                wallpapers.activeTransitionDuration = 900
-                                                            wallpapers.saveFolders()
-                                                            wallpapers.showToast(qsTr("Transition: Smart Auto (Content-Aware)"))
-                                                        }
+                                                        onTapped: wallpapers.selectSmartAutoTransition()
                                                     }
                                                     ActionPill {
                                                         readonly property bool allRandomOn: wallpapers.activeTransition === "random"
-                                                            && (!Array.isArray(wallpapers.randomTransitionGroups) || wallpapers.randomTransitionGroups.length === 0)
+                                                            && !wallpapers.randomTransitionCustom
                                                         label: qsTr("Random (All)")
                                                         primary: allRandomOn
-                                                        active: wallpapers.activeTransition === "random"
+                                                        active: allRandomOn
                                                         onTapped: wallpapers.selectAllRandomTransitions()
+                                                    }
+                                                    ActionPill {
+                                                        readonly property bool customOn: wallpapers.activeTransition === "random"
+                                                            && wallpapers.randomTransitionCustom
+                                                        readonly property int pickedCount: Array.isArray(wallpapers.randomTransitionIds)
+                                                            ? wallpapers.randomTransitionIds.length : 0
+                                                        glyph: customOn ? wallpapers.theme.icons.check : ""
+                                                        label: pickedCount > 0 ? qsTr("Custom · %1").arg(pickedCount) : qsTr("Custom")
+                                                        primary: customOn
+                                                        active: customOn
+                                                        onTapped: wallpapers.toggleCustomRandomMode()
+                                                    }
+                                                    ActionPill {
+                                                        visible: wallpapers.activeTransition === "random"
+                                                            && wallpapers.randomTransitionCustom
+                                                            && Array.isArray(wallpapers.randomTransitionIds)
+                                                            && wallpapers.randomTransitionIds.length > 0
+                                                        subtle: true
+                                                        label: qsTr("Clear")
+                                                        onTapped: wallpapers.clearCustomRandomTransitions()
                                                     }
                                                 }
 
@@ -18820,10 +19127,18 @@ Item {
                                                 id: trGroupCard
                                                 required property var modelData
                                                 readonly property bool isRandomGroup: !!modelData.randomizable
-                                                readonly property bool groupSelected: {
-                                                    void wallpapers.randomTransitionGroups
-                                                    return isRandomGroup && wallpapers.isRandomGroupSelected(modelData.id)
+                                                readonly property bool customMode: wallpapers.activeTransition === "random" && wallpapers.randomTransitionCustom
+                                                readonly property bool canBulkSelect: isRandomGroup && customMode
+                                                readonly property int totalCount: modelData.items ? modelData.items.length : 0
+                                                readonly property int selCount: {
+                                                    void wallpapers.activeTransition
+                                                    void wallpapers.randomTransitionIds
+                                                    void wallpapers.randomTransitionCustom
+                                                    return isRandomGroup ? wallpapers.randomGroupSelectedCount(modelData.id) : 0
                                                 }
+                                                readonly property bool groupSelected: isRandomGroup && totalCount > 0 && selCount === totalCount
+                                                readonly property bool groupPartial: isRandomGroup && selCount > 0 && selCount < totalCount
+                                                readonly property bool groupHasAny: groupSelected || groupPartial
 
                                                 Layout.fillWidth: true
                                                 implicitHeight: trGrpCol.implicitHeight + 24
@@ -18832,7 +19147,9 @@ Item {
                                                 border.width: 1
                                                 border.color: groupSelected
                                                     ? Qt.alpha(wallpapers.settings.accentColor, 0.55)
-                                                    : wallpapers.settings.cardBorderColor
+                                                    : (groupPartial
+                                                        ? Qt.alpha(wallpapers.settings.accentColor, 0.35)
+                                                        : wallpapers.settings.cardBorderColor)
 
                                                 Behavior on border.color {
                                                     ColorAnimation { duration: 130; easing.type: Easing.OutCubic }
@@ -18847,7 +19164,7 @@ Item {
                                                         Layout.fillWidth: true
                                                         implicitHeight: 28
                                                         radius: 8
-                                                        color: trGroupCard.isRandomGroup && trGrpHdrHover.containsMouse
+                                                        color: trGroupCard.canBulkSelect && trGrpHdrHover.containsMouse
                                                             ? wallpapers.settings.hoverColor
                                                             : "transparent"
 
@@ -18857,7 +19174,7 @@ Item {
 
                                                         RowLayout {
                                                             anchors.fill: parent
-                                                            anchors.leftMargin: trGroupCard.isRandomGroup ? 4 : 0
+                                                            anchors.leftMargin: trGroupCard.canBulkSelect ? 4 : 0
                                                             anchors.rightMargin: 2
                                                             spacing: 8
 
@@ -18865,9 +19182,9 @@ Item {
                                                                 Layout.fillWidth: true
                                                                 elide: Text.ElideRight
                                                                 text: trGroupCard.modelData.title
-                                                                color: trGroupCard.groupSelected
+                                                                color: trGroupCard.groupHasAny
                                                                     ? wallpapers.settings.accentColor
-                                                                    : (trGroupCard.isRandomGroup && trGrpHdrHover.containsMouse
+                                                                    : (trGroupCard.canBulkSelect && trGrpHdrHover.containsMouse
                                                                         ? wallpapers.settings.textColor
                                                                         : wallpapers.settings.secondaryTextColor)
                                                                 font: wallpapers.settings.popupSmallFont
@@ -18878,19 +19195,23 @@ Item {
                                                             }
 
                                                             Rectangle {
-                                                                visible: trGroupCard.isRandomGroup
+                                                                visible: trGroupCard.canBulkSelect
                                                                 implicitHeight: 22
                                                                 implicitWidth: trGrpPillRow.implicitWidth + 14
                                                                 radius: 6
                                                                 color: trGroupCard.groupSelected
                                                                     ? wallpapers.settings.accentColor
-                                                                    : (trGrpHdrHover.containsMouse
-                                                                        ? Qt.alpha(wallpapers.settings.accentColor, 0.16)
-                                                                        : (wallpapers.dark ? Qt.alpha("#FFFFFF", 0.06) : Qt.alpha("#000000", 0.05)))
+                                                                    : (trGroupCard.groupPartial
+                                                                        ? Qt.alpha(wallpapers.settings.accentColor, trGrpHdrHover.containsMouse ? 0.28 : 0.20)
+                                                                        : (trGrpHdrHover.containsMouse
+                                                                            ? Qt.alpha(wallpapers.settings.accentColor, 0.16)
+                                                                            : (wallpapers.dark ? Qt.alpha("#FFFFFF", 0.06) : Qt.alpha("#000000", 0.05))))
                                                                 border.width: trGroupCard.groupSelected ? 0 : 1
-                                                                border.color: trGrpHdrHover.containsMouse
-                                                                    ? Qt.alpha(wallpapers.settings.accentColor, 0.40)
-                                                                    : wallpapers.settings.cardBorderColor
+                                                                border.color: trGroupCard.groupPartial
+                                                                    ? Qt.alpha(wallpapers.settings.accentColor, 0.50)
+                                                                    : (trGrpHdrHover.containsMouse
+                                                                        ? Qt.alpha(wallpapers.settings.accentColor, 0.40)
+                                                                        : wallpapers.settings.cardBorderColor)
 
                                                                 Behavior on color {
                                                                     ColorAnimation { duration: 120; easing.type: Easing.OutCubic }
@@ -18902,23 +19223,24 @@ Item {
                                                                     spacing: 4
 
                                                                     Text {
+                                                                        visible: trGroupCard.groupSelected
                                                                         anchors.verticalCenter: parent.verticalCenter
-                                                                        text: trGroupCard.groupSelected ? wallpapers.theme.icons.check : wallpapers.theme.icons.shuffle
-                                                                        color: trGroupCard.groupSelected
-                                                                            ? wallpapers.settings.textOnAccentColor
-                                                                            : (trGrpHdrHover.containsMouse ? wallpapers.settings.accentColor : wallpapers.settings.tertiaryTextColor)
+                                                                        text: wallpapers.theme.icons.check
+                                                                        color: wallpapers.settings.textOnAccentColor
                                                                         font.family: wallpapers.theme.iconFontFamily
                                                                         font.pixelSize: 11 + wallpapers.theme.iconSizeAdjust
                                                                     }
 
                                                                     Text {
                                                                         anchors.verticalCenter: parent.verticalCenter
-                                                                        text: trGroupCard.groupSelected
-                                                                            ? qsTr("Random · %1").arg(trGroupCard.modelData.items.length)
-                                                                            : qsTr("Randomize")
+                                                                        text: trGroupCard.groupHasAny
+                                                                            ? qsTr("%1/%2").arg(trGroupCard.selCount).arg(trGroupCard.totalCount)
+                                                                            : qsTr("Select all")
                                                                         color: trGroupCard.groupSelected
                                                                             ? wallpapers.settings.textOnAccentColor
-                                                                            : (trGrpHdrHover.containsMouse ? wallpapers.settings.textColor : wallpapers.settings.tertiaryTextColor)
+                                                                            : (trGroupCard.groupPartial
+                                                                                ? wallpapers.settings.accentColor
+                                                                                : (trGrpHdrHover.containsMouse ? wallpapers.settings.textColor : wallpapers.settings.tertiaryTextColor))
                                                                         font.family: wallpapers.settings.popupMicroFont.family
                                                                         font.pixelSize: 10
                                                                         font.weight: 600
@@ -18931,9 +19253,9 @@ Item {
                                                         MouseArea {
                                                             id: trGrpHdrHover
                                                             anchors.fill: parent
-                                                            enabled: trGroupCard.isRandomGroup
-                                                            hoverEnabled: trGroupCard.isRandomGroup
-                                                            cursorShape: trGroupCard.isRandomGroup ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                                            enabled: trGroupCard.canBulkSelect
+                                                            hoverEnabled: trGroupCard.canBulkSelect
+                                                            cursorShape: trGroupCard.canBulkSelect ? Qt.PointingHandCursor : Qt.ArrowCursor
                                                             onClicked: wallpapers.toggleRandomTransitionGroup(trGroupCard.modelData.id)
                                                         }
                                                     }
@@ -18948,27 +19270,47 @@ Item {
                                                             delegate: Rectangle {
                                                                 id: trOpt
                                                                 required property var modelData
-                                                                readonly property bool on: {
-                                                                    const legacy = { "subject-pop": "photo-cutout", "slats": "slat-turn", "sketch": "drawing", "fade": "crossfade", "sand": "sand-bloom" }
-                                                                    const cur = legacy[wallpapers.activeTransition] || wallpapers.activeTransition
-                                                                    return cur === modelData.id
+                                                                readonly property bool singleOn: wallpapers.canonicalTransitionId(wallpapers.activeTransition) === modelData.id
+                                                                readonly property bool customPicked: {
+                                                                    void wallpapers.activeTransition
+                                                                    void wallpapers.randomTransitionIds
+                                                                    void wallpapers.randomTransitionCustom
+                                                                    return trGroupCard.isRandomGroup && wallpapers.isTransitionInRandomPool(modelData.id)
                                                                 }
+                                                                readonly property bool on: singleOn || customPicked
 
                                                                 height: 28
-                                                                width: trOptTxt.implicitWidth + 18
+                                                                width: trOptRow.implicitWidth + 18
                                                                 radius: 7
                                                                 color: on ? wallpapers.settings.accentColor
                                                                     : trOptHover.containsMouse ? wallpapers.settings.hoverColor
                                                                     : (wallpapers.dark ? Qt.alpha("#000000", 0.22) : Qt.alpha("#000000", 0.04))
                                                                 border.width: on ? 0 : 1
-                                                                border.color: wallpapers.settings.cardBorderColor
+                                                                border.color: (trGroupCard.customMode && trGroupCard.isRandomGroup && trOptHover.containsMouse)
+                                                                    ? Qt.alpha(wallpapers.settings.accentColor, 0.45)
+                                                                    : wallpapers.settings.cardBorderColor
 
-                                                                Text {
-                                                                    id: trOptTxt
+                                                                Row {
+                                                                    id: trOptRow
                                                                     anchors.centerIn: parent
-                                                                    text: trOpt.modelData.label
-                                                                    color: trOpt.on ? wallpapers.settings.textOnAccentColor : wallpapers.settings.textColor
-                                                                    font: wallpapers.settings.popupMicroFont
+                                                                    spacing: 4
+
+                                                                    Text {
+                                                                        visible: trOpt.customPicked
+                                                                        anchors.verticalCenter: parent.verticalCenter
+                                                                        text: wallpapers.theme.icons.check
+                                                                        color: wallpapers.settings.textOnAccentColor
+                                                                        font.family: wallpapers.theme.iconFontFamily
+                                                                        font.pixelSize: 11 + wallpapers.theme.iconSizeAdjust
+                                                                    }
+
+                                                                    Text {
+                                                                        id: trOptTxt
+                                                                        anchors.verticalCenter: parent.verticalCenter
+                                                                        text: trOpt.modelData.label
+                                                                        color: trOpt.on ? wallpapers.settings.textOnAccentColor : wallpapers.settings.textColor
+                                                                        font: wallpapers.settings.popupMicroFont
+                                                                    }
                                                                 }
 
                                                                 MouseArea {
@@ -18976,12 +19318,12 @@ Item {
                                                                     anchors.fill: parent
                                                                     hoverEnabled: true
                                                                     cursorShape: Qt.PointingHandCursor
-                                                                    onClicked: {
-                                                                        wallpapers.activeTransition = trOpt.modelData.id
-                                                                        if (wallpapers.isFancyTransition(trOpt.modelData.id) && wallpapers.activeTransitionDuration < 500)
-                                                                            wallpapers.activeTransitionDuration = 900
-                                                                        wallpapers.saveFolders()
-                                                                        wallpapers.showToast(qsTr("Transition: %1").arg(trOpt.modelData.label))
+                                                                    onClicked: mouse => {
+                                                                        if (trGroupCard.isRandomGroup && (wallpapers.isCustomRandomMode() || (mouse.modifiers & Qt.ControlModifier))) {
+                                                                            wallpapers.toggleRandomTransitionId(trOpt.modelData.id)
+                                                                        } else {
+                                                                            wallpapers.selectSingleTransition(trOpt.modelData.id, trOpt.modelData.label)
+                                                                        }
                                                                     }
                                                                 }
                                                             }
