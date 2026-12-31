@@ -50,6 +50,7 @@ Rectangle {
     signal openDanbooruPool(string poolId, string poolName)
     signal openPawchiveCreator(string service, string creatorId, string name)
     signal searchPawchiveTag(string tag)
+    signal cropRequested(string rawUrl, string suggestedName, string referer)
 
     function copyText(txt: string, label: string) {
         if (!txt)
@@ -1786,6 +1787,30 @@ Rectangle {
                                     }
                                 }
 
+                                // Crop & Save Copy (visual images only)
+                                Rectangle {
+                                    visible: box.activeImageUrl !== "" && !box.isPlayableMedia && !box.isNonVisualFile && !box.isGif
+                                    height: 26; width: pCropTxt.implicitWidth + 14; radius: 7
+                                    color: pCropH.containsMouse ? box.media.settings.hoverColor : box.media.settings.cardColor
+                                    border.width: 1; border.color: box.media.settings.cardBorderColor
+                                    Text {
+                                        id: pCropTxt; anchors.centerIn: parent
+                                        text: qsTr("Crop & Save")
+                                        color: "#FFFFFF"
+                                        font: box.media.settings.popupMicroFont
+                                    }
+                                    MouseArea {
+                                        id: pCropH
+                                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            if (!box.pwPost || !box.activeRawImageUrl)
+                                                return
+                                            const fn = box.curPwMedia ? (box.curPwMedia.name || `pawchive_${box.pwPost.id}.jpg`) : `pawchive_${box.pwPost.id}.jpg`
+                                            box.cropRequested(box.activeRawImageUrl, fn, "https://pawchive.pw/")
+                                        }
+                                    }
+                                }
+
                                 // Open on pawchive.pw
                                 Rectangle {
                                     height: 26; width: pWebTxt.implicitWidth + 14; radius: 7
@@ -2168,6 +2193,31 @@ Rectangle {
                                             if (dbWpBtn.isBusy || !box.dbPost)
                                                 return
                                             box.media.downloadMedia(dbWpBtn.wpUrl, `danbooru_${box.dbPost.id}.${box.dbPost.fileExt || "jpg"}`, box.media.dbBaseUrl + "/", true)
+                                        }
+                                    }
+                                }
+
+                                // Crop & Save Copy (non-video / non-GIF images)
+                                Rectangle {
+                                    visible: box.dbPost !== null && box.dbPost.mediaKind !== "video" && !box.isGif
+                                    height: 26; width: dbCropTxt.implicitWidth + 14; radius: 7
+                                    color: dbCropH.containsMouse ? box.media.settings.hoverColor : box.media.settings.cardColor
+                                    border.width: 1; border.color: box.media.settings.cardBorderColor
+                                    Text {
+                                        id: dbCropTxt; anchors.centerIn: parent
+                                        text: qsTr("Crop & Save")
+                                        color: "#FFFFFF"
+                                        font: box.media.settings.popupMicroFont
+                                    }
+                                    MouseArea {
+                                        id: dbCropH
+                                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            if (!box.dbPost)
+                                                return
+                                            const url = box.dbPost.fileUrl || box.dbPost.sampleUrl || ""
+                                            if (!url) return
+                                            box.cropRequested(url, `danbooru_${box.dbPost.id}.${box.dbPost.fileExt || "jpg"}`, box.media.dbBaseUrl + "/")
                                         }
                                     }
                                 }

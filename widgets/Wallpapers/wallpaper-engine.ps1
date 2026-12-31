@@ -1071,7 +1071,7 @@ function Get-SavedWProperties([string]$ConfigPath, [string]$ProjectDir, [int]$Mo
     return $saved
 }
 
-function Read-WeProject([string]$ProjectDir, [string]$SourceKind) {
+function Read-WeProject([string]$ProjectDir, [string]$SourceKind, $WorkshopRoots = $null) {
     $pj = Join-Path $ProjectDir "project.json"
     if (-not (Test-Path -LiteralPath $pj)) { return $null }
     try {
@@ -1119,6 +1119,25 @@ function Read-WeProject([string]$ProjectDir, [string]$SourceKind) {
         if ($leaf -match '^\d{6,}$') { $wsId = $leaf }
     }
 
+    $depId = if ($meta.dependency) { ([string]$meta.dependency).Trim() } else { "" }
+    $missingDep = $false
+    if ($depId -match '^\d{6,}$') {
+        $depFound = $false
+        $parentDir = Split-Path -Parent $ProjectDir
+        if ($parentDir) {
+            $sibPj = Join-Path (Join-Path $parentDir $depId) "project.json"
+            if (Test-Path -LiteralPath $sibPj) { $depFound = $true }
+        }
+        if (-not $depFound -and $WorkshopRoots) {
+            foreach ($wr in $WorkshopRoots) {
+                if (-not $wr) { continue }
+                $candPj = Join-Path (Join-Path $wr $depId) "project.json"
+                if (Test-Path -LiteralPath $candPj) { $depFound = $true; break }
+            }
+        }
+        if (-not $depFound) { $missingDep = $true }
+    }
+
     $isGif = $previewPath.ToLowerInvariant().EndsWith(".gif")
     $mtime = 0
     try {
@@ -1142,6 +1161,8 @@ function Read-WeProject([string]$ProjectDir, [string]$SourceKind) {
         needsHdPreview          = $needsHdPreview
         previewIsGif            = ($animPreviewPath -ne "")
         workshopId              = $wsId
+        dependency              = $depId
+        missingDependency       = $missingDep
         tags                    = $tags
         modified                = $mtime
         propertyCount           = $propCount
@@ -2721,7 +2742,7 @@ foreach ($root in $workshopRoots) {
         }
         $norm = Normalize-FullPath $d.FullName
         if (-not $seenDirs.Add($norm)) { continue }
-        $proj = Read-WeProject $norm "workshop"
+        $proj = Read-WeProject $norm "workshop" $workshopRoots
         if ($proj) {
             $items.Add($proj)
             $workshopCount++
@@ -2736,7 +2757,7 @@ if (Test-Path -LiteralPath $myProjectsDir) {
     foreach ($d in $dirs) {
         $norm = Normalize-FullPath $d.FullName
         if (-not $seenDirs.Add($norm)) { continue }
-        $proj = Read-WeProject $norm "myprojects"
+        $proj = Read-WeProject $norm "myprojects" $workshopRoots
         if ($proj) {
             $items.Add($proj)
             $workshopCount++

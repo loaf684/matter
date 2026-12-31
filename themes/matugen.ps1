@@ -9,6 +9,7 @@
 # falls back cleanly to its built-in accent color.
 param(
     [string]$Image = "",
+    [string]$OverrideKey = "",
     [switch]$SyncCurrent,
     [switch]$Force
 )
@@ -166,7 +167,67 @@ public static class YasbMatugenWpeProbe {
     return ""
 }
 
+function Get-CanonicalOverrideKeys([string]$ImgPath, [string]$ExplicitKey) {
+    $keys = New-Object System.Collections.Generic.List[string]
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $addKey = {
+        param([string]$k)
+        if (-not $k) { return }
+        $t = $k.Trim().ToLowerInvariant()
+        if ($t -and $seen.Add($t)) { $keys.Add($t) }
+    }
+    if ($ExplicitKey) {
+        $ek = $ExplicitKey.Trim()
+        if ($ek -match '^(wh|wews):') {
+            & $addKey $ek
+        } else {
+            & $addKey (Normalize-ImagePath $ek)
+        }
+        if ($ek -match '(?:^|[\\/])wallhaven-([a-z0-9]{6})\.[a-z0-9]+$') {
+            & $addKey ("wh:" + $Matches[1])
+        }
+        if ($ek -match '[\\/]431960[\\/](\d{6,})[\\/]') {
+            & $addKey ("wews:" + $Matches[1])
+        }
+    }
+    if ($ImgPath) {
+        $norm = Normalize-ImagePath $ImgPath
+        & $addKey $norm
+        if ($norm -match '(?:^|[\\/])wallhaven-([a-z0-9]{6})\.[a-z0-9]+$') {
+            & $addKey ("wh:" + $Matches[1])
+        }
+        if ($norm -match '[\\/]431960[\\/](\d{6,})[\\/]') {
+            & $addKey ("wews:" + $Matches[1])
+        }
+        try {
+            $parentDir = Split-Path -Parent $ImgPath
+            if ($parentDir) {
+                $pj = Join-Path $parentDir "project.json"
+                if (Test-Path -LiteralPath $pj) {
+                    & $addKey (Normalize-ImagePath $pj)
+                }
+            }
+        } catch {}
+    }
+    return $keys
+}
+
+function Get-ContrastOnHex([string]$HexColor) {
+    try {
+        $h = $HexColor.Trim().TrimStart('#')
+        if ($h.Length -ne 6) { return "#FFFFFF" }
+        $r = [Convert]::ToInt32($h.Substring(0, 2), 16) / 255.0
+        $g = [Convert]::ToInt32($h.Substring(2, 2), 16) / 255.0
+        $b = [Convert]::ToInt32($h.Substring(4, 2), 16) / 255.0
+        $luma = 0.2126 * $r + 0.7152 * $g + 0.0722 * $b
+        if ($luma -gt 0.56) { return "#11131A" }
+    } catch {}
+    return "#FFFFFF"
+}
+
 $out = Join-Path $PSScriptRoot "matugen-colors.json"
+$univPath = Join-Path $env:LOCALAPPDATA "YASB\data\Matter\universal_settings.json"
+$overridesPath = Join-Path $env:LOCALAPPDATA "YASB\data\Matter\matugen_overrides.json"
 
 if ($SyncCurrent -or -not $Image) {
     # Prefer actively rendered Wallpaper Engine live wallpaper when present
@@ -193,7 +254,9 @@ if ($SyncCurrent -and -not $Force -and (Test-Path -LiteralPath $out)) {
         $targetImg = Normalize-ImagePath $Image
         $imgMtime = (Get-Item -LiteralPath $Image).LastWriteTimeUtc
         $outMtime = (Get-Item -LiteralPath $out).LastWriteTimeUtc
-        if ($existingImg -and $existingImg -eq $targetImg -and $existing.colors.primary.dark.color -and $imgMtime -le $outMtime) {
+        $univStale = (Test-Path -LiteralPath $univPath) -and ((Get-Item -LiteralPath $univPath).LastWriteTimeUtc -gt $outMtime)
+        $ovStale = (Test-Path -LiteralPath $overridesPath) -and ((Get-Item -LiteralPath $overridesPath).LastWriteTimeUtc -gt $outMtime)
+        if ($existingImg -and $existingImg -eq $targetImg -and $existing.colors.primary.dark.color -and $imgMtime -le $outMtime -and -not $univStale -and -not $ovStale) {
             return
         }
     } catch {}
@@ -206,7 +269,6 @@ if (-not $matugen) { return }
 # Read optional Matugen scheme type & contrast from Universal Settings
 $schemeType = "scheme-tonal-spot"
 $contrast = 0.0
-$univPath = Join-Path $env:LOCALAPPDATA "YASB\data\Matter\universal_settings.json"
 if (Test-Path -LiteralPath $univPath) {
     try {
         $u = [System.IO.File]::ReadAllText($univPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
@@ -215,6 +277,38 @@ if (Test-Path -LiteralPath $univPath) {
         }
         if ($null -ne $u.matugenContrast) {
             $contrast = [Math]::Max(-1.0, [Math]::Min(1.0, [double]$u.matugenContrast))
+        }
+    } catch {}
+}
+
+# Check per-wallpaper Matugen palette overrides (matugen_overrides.json)
+$matchedOverrideKey = ""
+$overrideAccent = ""
+if (Test-Path -LiteralPath $overridesPath) {
+    try {
+        $ovObj = [System.IO.File]::ReadAllText($overridesPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+        if ($ovObj) {
+            $ovLookup = @{}
+            foreach ($p in $ovObj.PSObject.Properties) {
+                if ($p.Name) { $ovLookup[$p.Name.ToLowerInvariant()] = $p.Value }
+            }
+            $candKeys = Get-CanonicalOverrideKeys $Image $OverrideKey
+            foreach ($ck in $candKeys) {
+                if ($ovLookup.ContainsKey($ck)) {
+                    $ov = $ovLookup[$ck]
+                    $matchedOverrideKey = $ck
+                    if ($ov.scheme -and ([string]$ov.scheme -match '^scheme-[a-z-]+$')) {
+                        $schemeType = [string]$ov.scheme
+                    }
+                    if ($null -ne $ov.contrast -and ([string]$ov.contrast -ne "")) {
+                        $contrast = [Math]::Max(-1.0, [Math]::Min(1.0, [double]$ov.contrast))
+                    }
+                    if ($ov.accent -and ([string]$ov.accent -match '^#[0-9A-Fa-f]{6}$')) {
+                        $overrideAccent = ([string]$ov.accent).ToUpperInvariant()
+                    }
+                    break
+                }
+            }
         }
     } catch {}
 }
@@ -229,6 +323,31 @@ if ($LASTEXITCODE -ne 0 -or -not $json) {
 }
 if ($LASTEXITCODE -ne 0 -or -not $json) { return }
 
+$rawJson = ($json -join "`n")
+try {
+    $parsed = $rawJson | ConvertFrom-Json
+    if ($parsed) {
+        $parsed | Add-Member -NotePropertyName "applied_scheme" -NotePropertyValue $schemeType -Force
+        $parsed | Add-Member -NotePropertyName "applied_contrast" -NotePropertyValue ([Math]::Round($contrast, 2)) -Force
+        if ($matchedOverrideKey) {
+            $parsed | Add-Member -NotePropertyName "override_key" -NotePropertyValue $matchedOverrideKey -Force
+        }
+        if ($overrideAccent) {
+            $parsed | Add-Member -NotePropertyName "override_accent" -NotePropertyValue $overrideAccent -Force
+            $onAcc = Get-ContrastOnHex $overrideAccent
+            if ($parsed.colors -and $parsed.colors.primary) {
+                if ($parsed.colors.primary.dark) { $parsed.colors.primary.dark.color = $overrideAccent }
+                if ($parsed.colors.primary.light) { $parsed.colors.primary.light.color = $overrideAccent }
+            }
+            if ($parsed.colors -and $parsed.colors.on_primary) {
+                if ($parsed.colors.on_primary.dark) { $parsed.colors.on_primary.dark.color = $onAcc }
+                if ($parsed.colors.on_primary.light) { $parsed.colors.on_primary.light.color = $onAcc }
+            }
+        }
+        $rawJson = $parsed | ConvertTo-Json -Depth 12
+    }
+} catch {}
+
 $tmp = "$out.$PID.tmp"
-[System.IO.File]::WriteAllText($tmp, ($json -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
+[System.IO.File]::WriteAllText($tmp, $rawJson, (New-Object System.Text.UTF8Encoding($false)))
 Move-Item -LiteralPath $tmp -Destination $out -Force

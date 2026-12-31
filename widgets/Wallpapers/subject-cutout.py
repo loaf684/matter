@@ -307,7 +307,126 @@ def rebuild_cache_index() -> None:
         _rebuild_cache_index_unlocked()
 
 
-def prune_cache(keep_prefix: str, max_items: int = 48, max_bytes: int = 32 * 1024 * 1024):
+_CONFIG_LOCK = threading.Lock()
+_DEFAULT_SUBJECT_CONFIG = {
+    "devicePref": "auto",          # "auto" | "dgpu" | "igpu" | "cpu"
+    "pausePrewarmOnBattery": True,
+    "cacheMaxItems": 128,
+    "cacheMaxMB": 128,
+}
+
+
+def subject_config_path() -> str:
+    return os.path.join(data_root(), "subject_config.json")
+
+
+def load_subject_config() -> dict:
+    cfg = dict(_DEFAULT_SUBJECT_CONFIG)
+    p = subject_config_path()
+    try:
+        if os.path.isfile(p):
+            with open(p, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                pref = str(raw.get("devicePref") or "auto").strip().lower()
+                if pref in ("auto", "dgpu", "igpu", "cpu"):
+                    cfg["devicePref"] = pref
+                if "pausePrewarmOnBattery" in raw:
+                    cfg["pausePrewarmOnBattery"] = bool(raw.get("pausePrewarmOnBattery"))
+                if "cacheMaxItems" in raw:
+                    cfg["cacheMaxItems"] = max(24, min(1000, int(raw.get("cacheMaxItems") or 128)))
+                if "cacheMaxMB" in raw:
+                    cfg["cacheMaxMB"] = max(32, min(2048, int(raw.get("cacheMaxMB") or 128)))
+    except Exception:
+        pass
+    return cfg
+
+
+def save_subject_config(patch: dict) -> dict:
+    with _CONFIG_LOCK:
+        cfg = load_subject_config()
+        if isinstance(patch, dict):
+            if "devicePref" in patch:
+                pref = str(patch.get("devicePref") or "auto").strip().lower()
+                if pref in ("auto", "dgpu", "igpu", "cpu"):
+                    cfg["devicePref"] = pref
+            if "pausePrewarmOnBattery" in patch:
+                cfg["pausePrewarmOnBattery"] = bool(patch.get("pausePrewarmOnBattery"))
+            if "cacheMaxItems" in patch:
+                cfg["cacheMaxItems"] = max(24, min(1000, int(patch.get("cacheMaxItems") or 128)))
+            if "cacheMaxMB" in patch:
+                cfg["cacheMaxMB"] = max(32, min(2048, int(patch.get("cacheMaxMB") or 128)))
+        p = subject_config_path()
+        tmp = _unique_tmp(p)
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=True)
+            os.replace(tmp, p)
+        except Exception:
+            pass
+        finally:
+            _cleanup_tmp(tmp)
+        return cfg
+
+
+def get_power_status() -> dict:
+    """Query Win32 GetSystemPowerStatus so hybrid laptops don't wake the dGPU on battery."""
+    try:
+        import ctypes
+
+        class SYSTEM_POWER_STATUS(ctypes.Structure):
+            _fields_ = [
+                ("ACLineStatus", ctypes.c_ubyte),
+                ("BatteryFlag", ctypes.c_ubyte),
+                ("BatteryLifePercent", ctypes.c_ubyte),
+                ("SystemStatusFlag", ctypes.c_ubyte),
+                ("BatteryLifeTime", ctypes.c_ulong),
+                ("BatteryFullLifeTime", ctypes.c_ulong),
+            ]
+
+        st = SYSTEM_POWER_STATUS()
+        _, _, k32, _, _ = _get_win32()
+        if k32.GetSystemPowerStatus(ctypes.byref(st)):
+            ac = int(st.ACLineStatus)
+            on_bat = (ac == 0)
+            pct = int(st.BatteryLifePercent)
+            if pct > 100:
+                pct = -1
+            return {
+                "onBattery": on_bat,
+                "acLine": ac,
+                "batteryPercent": pct,
+                "batterySaver": bool(st.SystemStatusFlag & 1),
+            }
+    except Exception:
+        pass
+    return {"onBattery": False, "acLine": 1, "batteryPercent": -1, "batterySaver": False}
+
+
+def get_cache_stats() -> dict:
+    d = cache_dir()
+    items = 0
+    total_bytes = 0
+    try:
+        for fn in os.listdir(d):
+            if fn.endswith("_cutout_fast.bmp"):
+                continue
+            fp = os.path.join(d, fn)
+            if os.path.isfile(fp):
+                total_bytes += os.path.getsize(fp)
+                if fn.endswith(".json") and fn != "index.json":
+                    items += 1
+    except Exception:
+        pass
+    return {"items": items, "bytes": total_bytes, "mb": round(total_bytes / (1024.0 * 1024.0), 1)}
+
+
+def prune_cache(keep_prefix: str, max_items: int = None, max_bytes: int = None):
+    cfg = load_subject_config()
+    if max_items is None:
+        max_items = int(cfg.get("cacheMaxItems", 128))
+    if max_bytes is None:
+        max_bytes = int(cfg.get("cacheMaxMB", 128)) * 1024 * 1024
     d = cache_dir()
     now = time.time()
     all_exts = (
@@ -492,8 +611,13 @@ _LEXICON = {
 _MODE_FAMILY = {
     "subject-scan": "subject",
     "photo-cutout": "subject",
+    "pop-out": "subject",
+    "punch-in": "subject",
+    "tape": "subject",
     "drawing": "sketch",
     "edge-transition": "sketch",
+    "colouring-book": "sketch",
+    "cel-layers": "sketch",
     "sand-bloom": "sand",
     "sand-maelstrom": "sand",
     "sand-murmuration": "sand",
@@ -507,6 +631,7 @@ _MODE_FAMILY = {
     "hyperspeed": "glitch",
     "liquid-ripple": "liquid",
     "wave-warp": "liquid",
+    "rain-window": "liquid",
     "heat-melt": "liquid",
     "ink-splash": "organic",
     "inkwell-drop": "organic",
@@ -521,6 +646,7 @@ _MODE_FAMILY = {
     "mosaic-tumble": "vivid_geo",
     "iris": "atmospheric",
     "smoke": "atmospheric",
+    "cloudburst": "atmospheric",
     "soft-warp-fade": "atmospheric",
 }
 
@@ -634,6 +760,22 @@ def score_transitions(
         )
         add("photo-cutout", cut_score, cut_reason)
 
+        add(
+            "pop-out",
+            0.50 * sub + 0.18 * vivid + 0.16 * illus + 0.12 * (1.0 if portrait else 0.3) + 0.12 * meta["character_hero"],
+            "Sticker pop-out hero subject",
+        )
+        add(
+            "punch-in",
+            0.46 * sub + 0.22 * radial + 0.16 * dark + 0.14 * (1.0 if emblem else 0.3) + 0.12 * max(neon, meta["cyber_neon"]),
+            "Dramatic subject portal zoom",
+        )
+        add(
+            "tape",
+            0.42 * sub + 0.18 * warm + 0.18 * bright + 0.16 * illus + 0.12 * meta["romance_cute"],
+            "Editorial masking-tape peel",
+        )
+
     # ── 2) PIXEL ART / RETRO ──
     pix_sig = max(pixel, meta["pixel_retro"])
     if pix_sig > 0.22:
@@ -660,6 +802,17 @@ def score_transitions(
         0.26 * edge_hi + 0.28 * max(arch, neon) + 0.42 * meta["monochrome_ink"] + 0.18 * illus * mono,
         "Crisp contour edge lines",
     )
+    add(
+        "colouring-book",
+        0.58 * ink + 0.46 * meta["monochrome_ink"] + 0.36 * illus + 0.22 * sub + 0.14 * bright,
+        "Illustrated colouring-book wash",
+    )
+    if sub >= 0.30 or illus > 0.38:
+        add(
+            "cel-layers",
+            0.48 * illus + 0.38 * sub + 0.18 * vivid + 0.16 * meta["character_hero"] + 0.12 * edge_hi,
+            "Multi-plane anime cel layers",
+        )
 
     # ── 4) CYBERPUNK / NEON / GLITCH ──
     add(
@@ -705,6 +858,16 @@ def score_transitions(
         "wave-warp",
         0.46 * water + 0.56 * meta["water_ocean"] + 0.18 * blue * (1.0 - sub * 0.5) + 0.12 * dark * blue,
         "Deep water / flowing waves",
+    )
+    add(
+        "rain-window",
+        0.54 * water + 0.66 * meta["water_ocean"] + 0.22 * noir + 0.18 * blue * dark + 0.14 * neon,
+        "Rain-streaked atmospheric glass",
+    )
+    add(
+        "cloudburst",
+        0.56 * meta["vortex_storm"] + 0.42 * water + 0.36 * sky + 0.22 * blue + 0.18 * dark,
+        "Dramatic storm cloudburst",
     )
 
     # ── 7) GOLDEN HOUR / SUNSET / FIRE / DESERT ──
@@ -1232,8 +1395,9 @@ def refine_alpha_and_decontaminate(work_bgr, raw_alpha_f32):
     return bgra, alpha_u8
 
 
-def _best_dml_device_id() -> int:
-    """Pick the highest-VRAM hardware DXGI GPU adapter (e.g. discrete RTX over integrated UHD)."""
+def enumerate_dml_adapters() -> list:
+    """Enumerate all hardware DXGI GPU adapters with VRAM & discrete/integrated classification."""
+    out = []
     try:
         import ctypes
 
@@ -1274,12 +1438,10 @@ def _best_dml_device_id() -> int:
         )
         factory = ctypes.c_void_p()
         if dxgi.CreateDXGIFactory1(ctypes.byref(iid), ctypes.byref(factory)) != 0:
-            return 0
+            return out
         vt = ctypes.cast(ctypes.cast(factory, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
         enum_fn = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p))(vt[12])
         rel_factory = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vt[2])
-        best_idx = 0
-        best_vram = -1
         idx = 0
         while True:
             adp = ctypes.c_void_p()
@@ -1290,42 +1452,110 @@ def _best_dml_device_id() -> int:
             rel_adp = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(avt[2])
             desc = DXGI_ADAPTER_DESC1()
             if desc_fn(adp, ctypes.byref(desc)) == 0:
-                if (desc.Flags & 2) == 0 and int(desc.DedicatedVideoMemory) > best_vram:
-                    best_vram = int(desc.DedicatedVideoMemory)
-                    best_idx = idx
+                if (desc.Flags & 2) == 0:
+                    vram_mb = int(int(desc.DedicatedVideoMemory) // (1024 * 1024))
+                    name = str(desc.Description or "").strip()
+                    low = name.lower()
+                    is_igpu_hint = ("uhd" in low or "iris" in low or "radeon(tm) graphics" in low or "vega" in low) and vram_mb < 2048
+                    out.append({
+                        "id": idx,
+                        "name": name or f"GPU {idx}",
+                        "vramMB": vram_mb,
+                        "isDiscrete": (vram_mb >= 2048) or (not is_igpu_hint and vram_mb >= 1024),
+                    })
             rel_adp(adp)
             idx += 1
         rel_factory(factory)
-        return best_idx
     except Exception:
-        return 0
+        pass
+    return out
+
+
+def _select_dml_device(device_pref: str = "auto") -> tuple:
+    """Return (device_id, device_name) respecting Auto / dGPU / iGPU override & battery policy."""
+    adapters = enumerate_dml_adapters()
+    if not adapters:
+        return (0, "Default GPU")
+    pref = (device_pref or "auto").strip().lower()
+    if pref == "auto":
+        # On hybrid laptops running on battery, prefer integrated GPU so we never wake a sleeping dGPU!
+        if len(adapters) >= 2 and get_power_status().get("onBattery", False):
+            igpus = sorted(adapters, key=lambda a: a["vramMB"])
+            return (int(igpus[0]["id"]), str(igpus[0]["name"]))
+        pref = "dgpu"
+    if pref == "igpu":
+        igpus = [a for a in adapters if not a.get("isDiscrete")]
+        pick = min(igpus, key=lambda a: a["vramMB"]) if igpus else min(adapters, key=lambda a: a["vramMB"])
+        return (int(pick["id"]), str(pick["name"]))
+    # dgpu
+    pick = max(adapters, key=lambda a: a["vramMB"])
+    return (int(pick["id"]), str(pick["name"]))
+
+
+def _best_dml_device_id() -> int:
+    return _select_dml_device("dgpu")[0]
 
 
 # Singleton warm segmentation session (reused across calls inside the persistent HTTP worker!)
 _SEG_LOCK = threading.Lock()
 _SEG_INFER_LOCK = threading.Lock()
 _MODEL_DL_LOCK = threading.Lock()
-_SEG_STATE = {"loaded": False, "sess": None, "method": "", "input_name": "", "size": 1024, "kind": "", "provider": ""}
+_SEG_STATE = {
+    "loaded": False,
+    "sess": None,
+    "method": "",
+    "input_name": "",
+    "size": 1024,
+    "kind": "",
+    "provider": "",
+    "devicePref": "auto",
+    "deviceName": "",
+    "fallbackNotice": "",
+}
 
 
 def _reset_seg_session() -> None:
     with _SEG_LOCK:
-        _SEG_STATE.update(loaded=False, sess=None, method="", input_name="", size=1024, kind="", provider="")
+        _SEG_STATE.update(
+            loaded=False,
+            sess=None,
+            method="",
+            input_name="",
+            size=1024,
+            kind="",
+            provider="",
+            deviceName="",
+            fallbackNotice="",
+        )
 
 
-def _get_seg_session(allow_download: bool = True, force_cpu: bool = False):
+def _get_seg_session(allow_download: bool = True, force_cpu: bool = False, device_pref: str = None):
+    cfg = load_subject_config()
+    eff_pref = (device_pref or cfg.get("devicePref") or "auto").strip().lower()
+    if eff_pref not in ("auto", "dgpu", "igpu", "cpu"):
+        eff_pref = "auto"
+    want_cpu = bool(force_cpu or eff_pref == "cpu")
+
     with _SEG_LOCK:
         if _SEG_STATE["loaded"] and _SEG_STATE["sess"] is not None:
-            if not force_cpu or _SEG_STATE.get("provider") == "CPUExecutionProvider":
+            same_pref = (_SEG_STATE.get("devicePref") == eff_pref) or (want_cpu and _SEG_STATE.get("provider") == "CPUExecutionProvider")
+            if same_pref and (not want_cpu or _SEG_STATE.get("provider") == "CPUExecutionProvider"):
                 return dict(_SEG_STATE)
+            # Device preference changed: clear session so we rebind to the chosen device
+            _SEG_STATE.update(loaded=False, sess=None, method="", input_name="", kind="", provider="", deviceName="", fallbackNotice="")
 
     import onnxruntime as ort
 
     avail = ort.get_available_providers()
-    has_cuda = (not force_cpu) and ("CUDAExecutionProvider" in avail)
-    has_dml = (not force_cpu) and ("DmlExecutionProvider" in avail)
+    # Respect explicit iGPU override by skipping CUDA (which always binds NVIDIA dGPU)
+    has_cuda = (not want_cpu) and (eff_pref != "igpu") and ("CUDAExecutionProvider" in avail)
+    has_dml = (not want_cpu) and ("DmlExecutionProvider" in avail)
+    if eff_pref == "auto" and get_power_status().get("onBattery", False):
+        adapters = enumerate_dml_adapters()
+        if len(adapters) >= 2:
+            has_cuda = False  # Don't wake NVIDIA dGPU on battery when an iGPU is available
 
-    # 1) GPU path (CUDA or DirectML on RTX/Radeon/Arc): use FP16 RMBG-1.4 (~47-68ms vs 2682ms CPU!)
+    # 1) GPU path (CUDA or DirectML on RTX/Radeon/Arc/iGPU): use FP16 RMBG-1.4 (~47-68ms vs 2682ms CPU!)
     # Perform any HTTP downloads OUTSIDE _SEG_LOCK so background warmup never blocks active clicks!
     if has_cuda or has_dml:
         fp16_path = os.path.join(models_dir(), "rmbg14_fp16.onnx")
@@ -1337,7 +1567,7 @@ def _get_seg_session(allow_download: bool = True, force_cpu: bool = False):
                 fp16_path = ""
         if fp16_path:
             with _SEG_LOCK:
-                if _SEG_STATE["loaded"] and _SEG_STATE["sess"] is not None:
+                if _SEG_STATE["loaded"] and _SEG_STATE["sess"] is not None and _SEG_STATE.get("devicePref") == eff_pref:
                     return dict(_SEG_STATE)
                 try:
                     opts = ort.SessionOptions()
@@ -1346,9 +1576,12 @@ def _get_seg_session(allow_download: bool = True, force_cpu: bool = False):
                     opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
                     if has_cuda:
                         provs = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-                        dev_id = 0
+                        dev_id, dev_name = 0, "CUDA GPU"
+                        adapters = enumerate_dml_adapters()
+                        if adapters:
+                            dev_name = max(adapters, key=lambda a: a["vramMB"])["name"]
                     else:
-                        dev_id = _best_dml_device_id()
+                        dev_id, dev_name = _select_dml_device(eff_pref)
                         provs = [("DmlExecutionProvider", {"device_id": dev_id}), "CPUExecutionProvider"]
                     sess = ort.InferenceSession(fp16_path, sess_options=opts, providers=provs)
                     active_providers = sess.get_providers()
@@ -1365,6 +1598,9 @@ def _get_seg_session(allow_download: bool = True, force_cpu: bool = False):
                             size=1024,
                             kind="rmbg14",
                             provider=pname,
+                            devicePref=eff_pref,
+                            deviceName=dev_name,
+                            fallbackNotice="",
                         )
                         # Prune obsolete CPU/legacy models ONLY once GPU FP16 is genuinely active (~47 MB reclaimed)
                         for old_m in ("rmbg14_q8.onnx", "u2netp.onnx"):
@@ -1392,7 +1628,7 @@ def _get_seg_session(allow_download: bool = True, force_cpu: bool = False):
     if q8_path:
         with _SEG_LOCK:
             if _SEG_STATE["loaded"] and _SEG_STATE["sess"] is not None:
-                if not force_cpu or _SEG_STATE.get("provider") == "CPUExecutionProvider":
+                if want_cpu and _SEG_STATE.get("provider") == "CPUExecutionProvider":
                     return dict(_SEG_STATE)
             try:
                 opts = ort.SessionOptions()
@@ -1401,6 +1637,7 @@ def _get_seg_session(allow_download: bool = True, force_cpu: bool = False):
                 opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
                 opts.log_severity_level = 3
                 sess = ort.InferenceSession(q8_path, sess_options=opts, providers=["CPUExecutionProvider"])
+                fb_msg = "" if eff_pref == "cpu" else "GPU unavailable — fell back to CPU (RMBG-1.4 INT8)"
                 _SEG_STATE.update(
                     loaded=True,
                     sess=sess,
@@ -1409,12 +1646,15 @@ def _get_seg_session(allow_download: bool = True, force_cpu: bool = False):
                     size=1024,
                     kind="rmbg14",
                     provider="CPUExecutionProvider",
+                    devicePref=eff_pref,
+                    deviceName="CPU",
+                    fallbackNotice=fb_msg,
                 )
                 return dict(_SEG_STATE)
             except Exception:
                 pass
 
-    # 3) Lightweight fallback: u2netp (GPU DML if available & not force_cpu, else CPU)
+    # 3) Lightweight fallback: u2netp (GPU DML if available & not want_cpu, else CPU)
     u2_path = os.path.join(models_dir(), "u2netp.onnx")
     if not (os.path.isfile(u2_path) and os.path.getsize(u2_path) > 1_000_000):
         if allow_download:
@@ -1425,7 +1665,7 @@ def _get_seg_session(allow_download: bool = True, force_cpu: bool = False):
     if u2_path:
         with _SEG_LOCK:
             if _SEG_STATE["loaded"] and _SEG_STATE["sess"] is not None:
-                if not force_cpu or _SEG_STATE.get("provider") == "CPUExecutionProvider":
+                if want_cpu and _SEG_STATE.get("provider") == "CPUExecutionProvider":
                     return dict(_SEG_STATE)
             try:
                 opts = ort.SessionOptions()
@@ -1433,18 +1673,21 @@ def _get_seg_session(allow_download: bool = True, force_cpu: bool = False):
                 if has_dml:
                     opts.enable_mem_pattern = False
                     opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-                    dev_id = _best_dml_device_id()
+                    dev_id, dev_name = _select_dml_device(eff_pref)
                     provs = [("DmlExecutionProvider", {"device_id": dev_id}), "CPUExecutionProvider"]
                 else:
                     opts.intra_op_num_threads = max(4, min(8, os.cpu_count() or 4))
-                    dev_id = 0
+                    dev_id, dev_name = 0, "CPU"
                     provs = ["CPUExecutionProvider"]
                 sess = ort.InferenceSession(u2_path, sess_options=opts, providers=provs)
                 active_providers = sess.get_providers()
                 if "DmlExecutionProvider" in active_providers:
                     method, pname = f"u2netp-dml{dev_id}", "DmlExecutionProvider"
+                    fb_msg = "Using light segmentation pack (u2netp on GPU)"
                 else:
                     method, pname = "u2netp-ort", "CPUExecutionProvider"
+                    dev_name = "CPU"
+                    fb_msg = "Using light CPU fallback (u2netp)"
                 _SEG_STATE.update(
                     loaded=True,
                     sess=sess,
@@ -1453,13 +1696,16 @@ def _get_seg_session(allow_download: bool = True, force_cpu: bool = False):
                     size=320,
                     kind="u2netp",
                     provider=pname,
+                    devicePref=eff_pref,
+                    deviceName=dev_name,
+                    fallbackNotice=fb_msg,
                 )
                 return dict(_SEG_STATE)
             except Exception:
                 pass
 
     # 4) Emergency CPU recovery when GPU failed after legacy CPU models were pruned and download is disabled
-    if force_cpu:
+    if want_cpu:
         fp16_path = os.path.join(models_dir(), "rmbg14_fp16.onnx")
         if os.path.isfile(fp16_path) and os.path.getsize(fp16_path) > 50_000_000:
             with _SEG_LOCK:
@@ -1479,6 +1725,9 @@ def _get_seg_session(allow_download: bool = True, force_cpu: bool = False):
                         size=1024,
                         kind="rmbg14",
                         provider="CPUExecutionProvider",
+                        devicePref=eff_pref,
+                        deviceName="CPU",
+                        fallbackNotice="GPU recovered via CPU fallback (RMBG-1.4 FP16)" if eff_pref != "cpu" else "",
                     )
                     return dict(_SEG_STATE)
                 except Exception:
@@ -2107,7 +2356,7 @@ def _flush_archiver(timeout: float = 4.0):
 
 def _mode_needs_sketch(mode: str) -> bool:
     m = (mode or "").strip().lower()
-    return m in ("", "auto", "random", "drawing", "sketch", "edge-transition")
+    return m in ("", "auto", "random", "drawing", "sketch", "edge-transition", "colouring-book", "cel-layers")
 
 
 def _mode_needs_full(mode: str) -> bool:
@@ -2367,6 +2616,10 @@ def cmd_prepare(
 
     result = dict(cache_record)
     result["desktopLayout"] = get_desktop_layout()
+    result["provider"] = _SEG_STATE.get("provider", "")
+    result["deviceName"] = _SEG_STATE.get("deviceName", "")
+    result["fallbackNotice"] = _SEG_STATE.get("fallbackNotice", "") if method != "opencv" else "ONNX unavailable — using OpenCV GrabCut fallback"
+    result["onBattery"] = bool(get_power_status().get("onBattery", False))
     if old_path and os.path.isfile(old_path):
         old_grid = build_color_grid_from_path(old_path, target_aspect)
         if old_grid:
@@ -2802,6 +3055,73 @@ def cmd_grid(image_path: str, target_aspect: float = 16.0 / 9.0) -> dict:
     return {"ok": True, "colorGrid": grid}
 
 
+def cmd_crop(src_path: str, dst_path: str, rx: float, ry: float, rw: float, rh: float, max_width: int = 0) -> dict:
+    """Lossless/high-quality aspect-locked crop & save copy (supports PNG, JPG, WebP, AVIF, BMP)."""
+    from PIL import Image, ImageOps
+
+    if not src_path or not os.path.isfile(src_path):
+        return {"ok": False, "error": "Source image not found"}
+    if not dst_path:
+        return {"ok": False, "error": "Destination path required"}
+    try:
+        with Image.open(src_path) as raw_im:
+            im = ImageOps.exif_transpose(raw_im)
+            w, h = im.size
+            x0 = max(0, min(w - 1, int(round(max(0.0, min(1.0, float(rx))) * w))))
+            y0 = max(0, min(h - 1, int(round(max(0.0, min(1.0, float(ry))) * h))))
+            cw = max(16, int(round(max(0.01, min(1.0, float(rw))) * w)))
+            ch = max(16, int(round(max(0.01, min(1.0, float(rh))) * h)))
+            x1 = min(w, x0 + cw)
+            y1 = min(h, y0 + ch)
+            if x1 - x0 < 16:
+                x0 = max(0, x1 - 16)
+            if y1 - y0 < 16:
+                y0 = max(0, y1 - 16)
+            cropped = im.crop((x0, y0, x1, y1))
+            if max_width > 0 and cropped.width > max_width:
+                sc = float(max_width) / float(cropped.width)
+                cropped = cropped.resize((max_width, max(1, int(round(cropped.height * sc)))), Image.Resampling.LANCZOS)
+            os.makedirs(os.path.dirname(os.path.abspath(dst_path)), exist_ok=True)
+            ext = os.path.splitext(dst_path)[1].lower()
+            tmp = _unique_tmp(dst_path)
+            try:
+                if ext == ".png":
+                    cropped.save(tmp, format="PNG", compress_level=6)
+                elif ext == ".webp":
+                    cropped.save(tmp, format="WEBP", quality=94, method=4)
+                else:
+                    if cropped.mode not in ("RGB", "L"):
+                        cropped = cropped.convert("RGB")
+                    cropped.save(tmp, format="JPEG", quality=95, subsampling=0)
+                os.replace(tmp, dst_path)
+            finally:
+                _cleanup_tmp(tmp)
+            return {
+                "ok": True,
+                "path": os.path.abspath(dst_path),
+                "width": int(cropped.width),
+                "height": int(cropped.height),
+            }
+    except Exception as ex:
+        return {"ok": False, "error": str(ex)}
+
+
+def cmd_status() -> dict:
+    cfg = load_subject_config()
+    pwr = get_power_status()
+    return {
+        "ok": True,
+        "config": cfg,
+        "power": pwr,
+        "adapters": enumerate_dml_adapters(),
+        "cache": get_cache_stats(),
+        "provider": _SEG_STATE.get("provider", ""),
+        "method": _SEG_STATE.get("method", ""),
+        "deviceName": _SEG_STATE.get("deviceName", ""),
+        "fallbackNotice": _SEG_STATE.get("fallbackNotice", ""),
+    }
+
+
 # ── Persistent Warm GPU HTTP Worker (zero Python/ORT/GPU startup latency!) ──
 
 _LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -3001,9 +3321,85 @@ def cmd_serve(token: str, idle_sec: int = 90) -> None:
     st_path = worker_state_path()
     my_pid = os.getpid()
 
+    bulk_lock = threading.Lock()
+    bulk_cancel = threading.Event()
+    bulk_state = {
+        "running": False,
+        "cancelled": False,
+        "total": 0,
+        "done": 0,
+        "prepared": 0,
+        "cached": 0,
+        "skipped": 0,
+        "failed": 0,
+        "skipReasons": {"battery": 0, "flat_no_subject": 0, "missing": 0, "error": 0},
+        "currentTitle": "",
+        "fallbackNotice": "",
+    }
+
     def touch():
         with act_lock:
             last_activity[0] = time.monotonic()
+
+    def _run_bulk_job(items_list: list, mode_str: str, respect_battery: bool):
+        try:
+            for item in items_list:
+                if bulk_cancel.is_set() or stop_event.is_set():
+                    with bulk_lock:
+                        bulk_state["cancelled"] = True
+                    break
+                touch()
+                p = str(item.get("path") or "") if isinstance(item, dict) else str(item or "")
+                title = str(item.get("title") or os.path.basename(p)) if isinstance(item, dict) else os.path.basename(p)
+                tags = str(item.get("tags") or "") if isinstance(item, dict) else ""
+                is_anim = bool(item.get("animated", False)) if isinstance(item, dict) else False
+                with bulk_lock:
+                    bulk_state["currentTitle"] = title
+                if respect_battery and get_power_status().get("onBattery", False):
+                    with bulk_lock:
+                        bulk_state["skipped"] += 1
+                        bulk_state["skipReasons"]["battery"] += 1
+                        bulk_state["done"] += 1
+                    continue
+                if not p or not os.path.isfile(p):
+                    with bulk_lock:
+                        bulk_state["skipped"] += 1
+                        bulk_state["skipReasons"]["missing"] += 1
+                        bulk_state["done"] += 1
+                    continue
+                try:
+                    res = cmd_prepare(
+                        p,
+                        allow_download=True,
+                        is_animated=is_anim,
+                        title=title,
+                        tags=tags,
+                        mode=mode_str or "auto",
+                        async_archive=False,
+                    )
+                    with bulk_lock:
+                        if res.get("ok"):
+                            if res.get("cached"):
+                                bulk_state["cached"] += 1
+                            else:
+                                bulk_state["prepared"] += 1
+                            if float(res.get("subjectScore", 1.0)) < 0.18:
+                                bulk_state["skipReasons"]["flat_no_subject"] += 1
+                            if res.get("fallbackNotice"):
+                                bulk_state["fallbackNotice"] = str(res["fallbackNotice"])
+                        else:
+                            bulk_state["failed"] += 1
+                            bulk_state["skipReasons"]["error"] += 1
+                        bulk_state["done"] += 1
+                except Exception:
+                    with bulk_lock:
+                        bulk_state["failed"] += 1
+                        bulk_state["skipReasons"]["error"] += 1
+                        bulk_state["done"] += 1
+        finally:
+            with bulk_lock:
+                bulk_state["running"] = False
+                bulk_state["currentTitle"] = ""
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -3033,6 +3429,8 @@ def cmd_serve(token: str, idle_sec: int = 90) -> None:
                 return
             if parsed.path == "/health":
                 touch()
+                cfg = load_subject_config()
+                pwr = get_power_status()
                 self._send_json(
                     200,
                     {
@@ -3041,9 +3439,30 @@ def cmd_serve(token: str, idle_sec: int = 90) -> None:
                         "ready": warm_ready[0],
                         "provider": _SEG_STATE.get("provider", ""),
                         "method": _SEG_STATE.get("method", ""),
+                        "deviceName": _SEG_STATE.get("deviceName", ""),
+                        "devicePref": cfg.get("devicePref", "auto"),
+                        "fallbackNotice": _SEG_STATE.get("fallbackNotice", ""),
+                        "onBattery": pwr.get("onBattery", False),
+                        "batteryPercent": pwr.get("batteryPercent", -1),
+                        "batterySaver": pwr.get("batterySaver", False),
+                        "pausePrewarmOnBattery": cfg.get("pausePrewarmOnBattery", True),
+                        "cacheMaxItems": cfg.get("cacheMaxItems", 128),
+                        "cacheMaxMB": cfg.get("cacheMaxMB", 128),
+                        "cache": get_cache_stats(),
+                        "adapters": enumerate_dml_adapters(),
                         "idle": round(time.monotonic() - last_activity[0], 1),
                     },
                 )
+                return
+            if parsed.path == "/bulk-status":
+                touch()
+                with bulk_lock:
+                    snap = dict(bulk_state)
+                    snap["skipReasons"] = dict(bulk_state["skipReasons"])
+                snap["ok"] = True
+                snap["cache"] = get_cache_stats()
+                snap["onBattery"] = get_power_status().get("onBattery", False)
+                self._send_json(200, snap)
                 return
             if parsed.path == "/shutdown":
                 self._send_json(200, {"ok": True})
@@ -3066,9 +3485,84 @@ def cmd_serve(token: str, idle_sec: int = 90) -> None:
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 body = json.loads(raw.decode("utf-8")) if raw else {}
 
+                if parsed.path == "/config":
+                    old_pref = load_subject_config().get("devicePref", "auto")
+                    cfg = save_subject_config(body if isinstance(body, dict) else {})
+                    if cfg.get("devicePref") != old_pref:
+                        _reset_seg_session()
+                        warm_ready[0] = False
+                        threading.Thread(
+                            target=lambda: (warmup_seg_session(), warm_ready.__setitem__(0, True)),
+                            name="subject-gpu-rebind",
+                            daemon=True,
+                        ).start()
+                    if isinstance(body, dict) and ("cacheMaxItems" in body or "cacheMaxMB" in body):
+                        prune_cache("")
+                    st_out = cmd_status()
+                    st_out["ready"] = warm_ready[0]
+                    self._send_json(200, st_out)
+                    return
+
+                if parsed.path == "/bulk-prepare":
+                    items_list = body.get("items") if isinstance(body.get("items"), list) else []
+                    mode_str = str(body.get("mode") or "auto")
+                    respect_bat = bool(body.get("respectBattery", load_subject_config().get("pausePrewarmOnBattery", True)))
+                    with bulk_lock:
+                        if bulk_state["running"]:
+                            self._send_json(200, {"ok": True, "alreadyRunning": True, **bulk_state})
+                            return
+                        bulk_cancel.clear()
+                        bulk_state.update(
+                            running=True,
+                            cancelled=False,
+                            total=len(items_list),
+                            done=0,
+                            prepared=0,
+                            cached=0,
+                            skipped=0,
+                            failed=0,
+                            skipReasons={"battery": 0, "flat_no_subject": 0, "missing": 0, "error": 0},
+                            currentTitle="",
+                            fallbackNotice="",
+                        )
+                    threading.Thread(
+                        target=_run_bulk_job,
+                        args=(items_list, mode_str, respect_bat),
+                        name="subject-bulk-prepare",
+                        daemon=True,
+                    ).start()
+                    self._send_json(200, {"ok": True, "started": True, "total": len(items_list)})
+                    return
+
+                if parsed.path == "/bulk-cancel":
+                    bulk_cancel.set()
+                    with bulk_lock:
+                        bulk_state["cancelled"] = True
+                    self._send_json(200, {"ok": True})
+                    return
+
+                if parsed.path == "/crop":
+                    out = cmd_crop(
+                        str(body.get("src") or ""),
+                        str(body.get("dst") or ""),
+                        float(body.get("x", 0.0)),
+                        float(body.get("y", 0.0)),
+                        float(body.get("w", 1.0)),
+                        float(body.get("h", 1.0)),
+                        int(body.get("maxWidth", 0) or 0),
+                    )
+                    self._send_json(200, out)
+                    return
+
                 if parsed.path == "/prepare":
                     img_path = str(body.get("path") or "")
                     grid_only = bool(body.get("gridOnly"))
+                    is_prewarm = bool(body.get("prewarm", False))
+                    if is_prewarm:
+                        cfg_p = load_subject_config()
+                        if cfg_p.get("pausePrewarmOnBattery", True) and get_power_status().get("onBattery", False):
+                            self._send_json(200, {"ok": False, "skipped": True, "skipReason": "battery", "onBattery": True})
+                            return
                     mode = str(body.get("mode") or "")
                     title = str(body.get("title") or "")
                     tags = str(body.get("tags") or "")
@@ -3203,6 +3697,9 @@ def cmd_serve(token: str, idle_sec: int = 90) -> None:
             with act_lock:
                 busy = active_reqs[0] > 0
                 idle_for = time.monotonic() - last_activity[0]
+            with bulk_lock:
+                if bulk_state["running"]:
+                    busy = True
             if not busy and idle_for >= idle_limit:
                 stop_event.set()
                 try:
@@ -3260,6 +3757,9 @@ def main():
     parser.add_argument("--serve", action="store_true", help="Run persistent warm localhost HTTP GPU worker")
     parser.add_argument("--token", default="", help="Auth token for --serve")
     parser.add_argument("--idle", type=int, default=90, help="Idle auto-exit seconds for --serve")
+    parser.add_argument("--status", action="store_true", help="Return hardware GPU adapters, battery, and cache status")
+    parser.add_argument("--set-config", default="", help="JSON string to update subject_config.json")
+    parser.add_argument("--crop", default="", help="JSON string {src,dst,x,y,w,h,maxWidth} to crop and save copy")
     args = parser.parse_args()
 
     if args.serve:
@@ -3268,7 +3768,25 @@ def main():
 
     try:
         recent_list = [s.strip() for s in args.recent.split(",") if s.strip()] if args.recent else []
-        if args.worker_start:
+        if args.status:
+            res = cmd_status()
+        elif args.set_config:
+            cfg = save_subject_config(json.loads(args.set_config))
+            prune_cache("")
+            res = cmd_status()
+            res["config"] = cfg
+        elif args.crop:
+            c = json.loads(args.crop)
+            res = cmd_crop(
+                str(c.get("src") or ""),
+                str(c.get("dst") or ""),
+                float(c.get("x", 0.0)),
+                float(c.get("y", 0.0)),
+                float(c.get("w", 1.0)),
+                float(c.get("h", 1.0)),
+                int(c.get("maxWidth", 0) or 0),
+            )
+        elif args.worker_start:
             res = cmd_worker_start(idle_sec=args.idle)
         elif args.worker_stop:
             res = cmd_worker_stop()

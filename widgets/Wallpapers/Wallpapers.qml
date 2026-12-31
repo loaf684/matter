@@ -125,6 +125,46 @@ Item {
     property string slicePreset: "M" // "XS" | "S" | "M" | "L" | "XL"
     property int hexRadius: 108
     property bool hexArc: true
+    // Saved layout presets for Desktop Quick Preview + anti-repeat random wallpaper ring buffer
+    property var layoutPresets: []
+    property int layoutPresetsRev: 0
+    property var randomWallpaperHistory: []
+    // Per-display Monitor Lock & target monitor selector (-1 = All Unlocked, >=0 = specific Display)
+    property var lockedMonitors: ({})
+    property int lockedMonitorsRev: 0
+    property var monitorWallpapers: ({})
+    property int monitorWallpapersRev: 0
+    property int pickerTargetMonitor: -1
+    // Direction-biased neighbor prewarm tracking
+    property int lastPrewarmIndex: -1
+    property int lastPrewarmDir: 1
+    // Subject AI engine status, hardware device preference, battery guard, cache cap & bulk Prepare Library
+    property string subjectDevicePref: "auto"
+    property bool subjectPauseOnBattery: true
+    property int subjectCacheMaxItems: 128
+    property int subjectCacheMaxMB: 128
+    property string subjectActiveProvider: ""
+    property string subjectActiveDeviceName: ""
+    property string subjectFallbackNotice: ""
+    property bool subjectOnBattery: false
+    property int subjectBatteryPercent: -1
+    property var subjectAdapters: []
+    property var subjectCacheStats: ({ items: 0, bytes: 0, mb: 0 })
+    property var subjectBulkState: ({
+        running: false,
+        cancelled: false,
+        total: 0,
+        done: 0,
+        prepared: 0,
+        cached: 0,
+        skipped: 0,
+        failed: 0,
+        skipReasons: ({ battery: 0, flat_no_subject: 0, missing: 0, error: 0 }),
+        currentTitle: "",
+        fallbackNotice: ""
+    })
+    property bool subjectPendingBulkStart: false
+    property bool subjectPendingBulkIgnoreBattery: false
     property var subjectCache: ({})
     property var subjectDiskIndex: ({})
     property bool subjectDiskIndexLoaded: false
@@ -150,6 +190,7 @@ Item {
     property bool liveHostStarting: false
     property bool pendingWhCacheClean: false
     property string pendingMatugenImagePath: ""
+    property string pendingMatugenOverrideKey: ""
     property bool pendingWeHdExtract: false
     property var weWsPollMissMap: ({})
     property var pendingWeClose: null
@@ -1100,6 +1141,20 @@ Item {
                 hexRadius = Math.max(74, Math.min(155, Math.round(parsed.hexRadius)))
             if (typeof parsed.hexArc === "boolean")
                 hexArc = parsed.hexArc
+            if (Array.isArray(parsed.layoutPresets)) {
+                layoutPresets = parsed.layoutPresets.filter(p => p && typeof p === "object" && p.id && p.name && validViewModes.indexOf(p.viewMode) >= 0)
+                layoutPresetsRev++
+            }
+            if (parsed.lockedMonitors && typeof parsed.lockedMonitors === "object" && !Array.isArray(parsed.lockedMonitors)) {
+                const lm = {}
+                for (const k in parsed.lockedMonitors) {
+                    if (parsed.lockedMonitors[k]) lm[String(k)] = true
+                }
+                lockedMonitors = lm
+                lockedMonitorsRev++
+            }
+            if (typeof parsed.pickerTargetMonitor === "number")
+                pickerTargetMonitor = Math.max(-1, Math.round(parsed.pickerTargetMonitor))
             if (Array.isArray(parsed.desktopSources)) {
                 const picked = desktopSourceOptions.filter(id => parsed.desktopSources.indexOf(id) >= 0)
                 if (picked.length > 0)
@@ -1110,6 +1165,192 @@ Item {
                 desktopSources = [parsed.desktopSource]
             }
         } catch (e) {}
+    }
+
+    readonly property var builtinLayoutPresets: [
+        { id: "preset_sleek_slices", name: qsTr("Sleek Slices"), builtin: true, viewMode: "slices", slicePreset: "M", sliceSkew: 28, sliceRoundCorners: true, hexRadius: 108, hexArc: true, desktopSources: null },
+        { id: "preset_sandy_stage", name: qsTr("Sandy Hero"), builtin: true, viewMode: "sandy", slicePreset: "L", sliceSkew: 24, sliceRoundCorners: true, hexRadius: 108, hexArc: true, desktopSources: null },
+        { id: "preset_arc_hex", name: qsTr("Arc Honeycomb"), builtin: true, viewMode: "hex", slicePreset: "M", sliceSkew: 28, sliceRoundCorners: true, hexRadius: 112, hexArc: true, desktopSources: null },
+        { id: "preset_card_hand", name: qsTr("Card Hand"), builtin: true, viewMode: "hand", slicePreset: "M", sliceSkew: 28, sliceRoundCorners: true, hexRadius: 108, hexArc: true, desktopSources: null }
+    ]
+
+    function allLayoutPresets(): var {
+        void layoutPresetsRev
+        return builtinLayoutPresets.concat(layoutPresets || [])
+    }
+
+    function saveLayoutPreset(rawName: string) {
+        const name = String(rawName || "").trim()
+        if (name === "")
+            return
+        const entry = {
+            id: "usr_" + String(Date.now()),
+            name: name.slice(0, 32),
+            builtin: false,
+            viewMode: viewMode,
+            slicePreset: slicePreset,
+            sliceSkew: sliceSkew,
+            sliceRoundCorners: sliceRoundCorners,
+            hexRadius: hexRadius,
+            hexArc: hexArc,
+            desktopSources: (desktopSources || []).slice()
+        }
+        layoutPresets = (layoutPresets || []).filter(p => p && p.name.toLowerCase() !== entry.name.toLowerCase()).concat([entry])
+        layoutPresetsRev++
+        saveFolders()
+        showToast(qsTr("Saved layout preset: %1").arg(entry.name))
+    }
+
+    function applyLayoutPreset(preset: var) {
+        if (!preset || typeof preset !== "object")
+            return
+        if (validViewModes.indexOf(preset.viewMode) >= 0)
+            viewMode = preset.viewMode
+        if (preset.slicePreset)
+            slicePreset = preset.slicePreset
+        if (typeof preset.sliceSkew === "number")
+            sliceSkew = Math.max(0, Math.min(60, Math.round(preset.sliceSkew)))
+        if (typeof preset.sliceRoundCorners === "boolean")
+            sliceRoundCorners = preset.sliceRoundCorners
+        if (typeof preset.hexRadius === "number")
+            hexRadius = Math.max(74, Math.min(155, Math.round(preset.hexRadius)))
+        if (typeof preset.hexArc === "boolean")
+            hexArc = preset.hexArc
+        if (Array.isArray(preset.desktopSources) && preset.desktopSources.length > 0) {
+            const valid = desktopSourceOptions.filter(id => preset.desktopSources.indexOf(id) >= 0)
+            if (valid.length > 0)
+                desktopSources = valid
+        }
+        saveFolders()
+        showToast(qsTr("Layout preset: %1").arg(preset.name || preset.viewMode))
+    }
+
+    function deleteLayoutPreset(id: string) {
+        const next = (layoutPresets || []).filter(p => p && p.id !== id)
+        if (next.length === (layoutPresets || []).length)
+            return
+        layoutPresets = next
+        layoutPresetsRev++
+        saveFolders()
+        showToast(qsTr("Removed layout preset"))
+    }
+
+    function isMonitorLocked(idx: int): bool {
+        void lockedMonitorsRev
+        return idx >= 0 && !!(lockedMonitors && lockedMonitors[String(idx)])
+    }
+
+    function allMonitorsLocked(): bool {
+        void lockedMonitorsRev
+        const n = Math.max(1, library.screenCount())
+        for (let i = 0; i < n; i++) {
+            if (!lockedMonitors || !lockedMonitors[String(i)])
+                return false
+        }
+        return true
+    }
+
+    function unlockedMonitorIndices(): var {
+        void lockedMonitorsRev
+        const n = Math.max(1, library.screenCount())
+        const out = []
+        for (let i = 0; i < n; i++) {
+            if (!lockedMonitors || !lockedMonitors[String(i)])
+                out.push(i)
+        }
+        return out
+    }
+
+    function toggleMonitorLock(idx: int) {
+        if (idx < 0)
+            return
+        const k = String(idx)
+        const next = Object.assign({}, lockedMonitors || ({}))
+        if (next[k]) {
+            delete next[k]
+            showToast(qsTr("Unlocked Display %1").arg(idx + 1))
+        } else {
+            next[k] = true
+            showToast(qsTr("Locked Display %1").arg(idx + 1))
+        }
+        lockedMonitors = next
+        lockedMonitorsRev++
+        saveFolders()
+    }
+
+    function setPickerTargetMonitor(idx: int) {
+        const n = Math.max(1, library.screenCount())
+        const clamped = (idx < 0 || idx >= n) ? -1 : idx
+        if (pickerTargetMonitor === clamped)
+            return
+        pickerTargetMonitor = clamped
+        saveFolders()
+        showToast(clamped < 0 ? qsTr("Picker target: All Unlocked Displays") : qsTr("Picker target: Display %1").arg(clamped + 1))
+    }
+
+    function recordMonitorWallpaper(screen: int, info: var) {
+        if (!info)
+            return
+        const n = Math.max(1, library.screenCount())
+        const next = Object.assign({}, monitorWallpapers || ({}))
+        if (screen < 0) {
+            for (let i = 0; i < n; i++) {
+                if (!isMonitorLocked(i))
+                    next[String(i)] = info
+            }
+        } else if (screen < n) {
+            next[String(screen)] = info
+        }
+        monitorWallpapers = next
+        monitorWallpapersRev++
+    }
+
+    function displayInfoList(): var {
+        void lockedMonitorsRev
+        void monitorWallpapersRev
+        void stateRev
+        const screens = Qt.application.screens || []
+        const layoutMons = (desktopWallpaperLayout && Array.isArray(desktopWallpaperLayout.monitors)) ? desktopWallpaperLayout.monitors : []
+        const n = Math.max(1, library.screenCount(), screens.length, layoutMons.length)
+        const out = []
+        for (let i = 0; i < n; i++) {
+            const scr = i < screens.length ? screens[i] : null
+            const lm = i < layoutMons.length ? layoutMons[i] : null
+            const dpr = scr ? Math.max(1.0, scr.devicePixelRatio || 1.0) : 1.0
+            const pxW = lm && lm.w > 0 ? Number(lm.w) : (scr ? Math.round(scr.width * dpr) : 1920)
+            const pxH = lm && lm.h > 0 ? Number(lm.h) : (scr ? Math.round(scr.height * dpr) : 1080)
+            const vx = lm ? Number(lm.x || 0) : (scr ? Math.round((scr.virtualX || 0) * dpr) : i * pxW)
+            const vy = lm ? Number(lm.y || 0) : (scr ? Math.round((scr.virtualY || 0) * dpr) : 0)
+            const name = (scr && scr.name) ? String(scr.name) : `Display ${i + 1}`
+            let wp = (monitorWallpapers && monitorWallpapers[String(i)]) ? monitorWallpapers[String(i)] : null
+            if (!wp) {
+                if (weActive && weActiveProjectPath !== "") {
+                    wp = { kind: "we", path: weActiveProjectPath, previewPath: weActivePreviewPath, title: qsTr("Wallpaper Engine Live") }
+                } else {
+                    const cIdx = (scr && scr.name) ? library.currentIndex(scr.name) : -1
+                    if (cIdx >= 0 && cIdx < library.images.length) {
+                        const img = library.images[cIdx]
+                        wp = { kind: "static", path: img.path, previewPath: galleryFastThumbForPath(img.path) || img.path, title: stemOf(img) }
+                    } else if (lastAppliedImagePath !== "" && FileStore.exists(lastAppliedImagePath)) {
+                        wp = { kind: "static", path: lastAppliedImagePath, previewPath: galleryFastThumbForPath(lastAppliedImagePath) || lastAppliedImagePath, title: stemOf({ path: lastAppliedImagePath }) }
+                    }
+                }
+            }
+            out.push({
+                index: i,
+                name: name,
+                primary: (lm && typeof lm.primary === "boolean") ? lm.primary : (i === 0),
+                x: vx,
+                y: vy,
+                width: pxW,
+                height: pxH,
+                scalePct: Math.round(dpr * 100),
+                locked: isMonitorLocked(i),
+                targeted: pickerTargetMonitor === i,
+                wallpaper: wp
+            })
+        }
+        return out
     }
 
     function desktopSourcesAllOn() {
@@ -1151,7 +1392,10 @@ Item {
             sliceRoundCorners: sliceRoundCorners,
             slicePreset: slicePreset,
             hexRadius: hexRadius,
-            hexArc: hexArc
+            hexArc: hexArc,
+            layoutPresets: layoutPresets,
+            lockedMonitors: lockedMonitors,
+            pickerTargetMonitor: pickerTargetMonitor
         }))
     }
 
@@ -2207,7 +2451,12 @@ Item {
             items: [
                 { id: "subject-scan", label: qsTr("Subject Scan") },
                 { id: "photo-cutout", label: qsTr("Photo Cutout") },
+                { id: "pop-out", label: qsTr("Pop Out") },
+                { id: "punch-in", label: qsTr("Punch In") },
+                { id: "tape", label: qsTr("Tape Peel") },
                 { id: "drawing", label: qsTr("Drawing / Sketch") },
+                { id: "colouring-book", label: qsTr("Colouring Book") },
+                { id: "cel-layers", label: qsTr("Cel Layers") },
                 { id: "edge-transition", label: qsTr("Edge Transition") },
                 { id: "slat-turn", label: qsTr("Slat Turn") },
                 { id: "crop-relay", label: qsTr("Crop Relay") },
@@ -2263,7 +2512,9 @@ Item {
                 { id: "heat-melt", label: qsTr("Heat Melt") },
                 { id: "liquid-ripple", label: qsTr("Liquid Ripple") },
                 { id: "wave-warp", label: qsTr("Wave Warp") },
-                { id: "plasma-flow", label: qsTr("Plasma Flow") }
+                { id: "plasma-flow", label: qsTr("Plasma Flow") },
+                { id: "rain-window", label: qsTr("Rain Window") },
+                { id: "cloudburst", label: qsTr("Cloudburst") }
             ]
         },
         {
@@ -2577,7 +2828,9 @@ Item {
 
     function transitionNeedsSubject(mode: string): bool {
         return mode === "auto" || mode === "subject-scan" || mode === "photo-cutout" || mode === "subject-pop"
-            || mode === "drawing" || mode === "sketch" || mode === "edge-transition" || mode === "iris"
+            || mode === "pop-out" || mode === "punch-in" || mode === "tape"
+            || mode === "drawing" || mode === "sketch" || mode === "colouring-book" || mode === "cel-layers"
+            || mode === "edge-transition" || mode === "iris"
     }
 
     function transitionPoolNeedsSubject(mode: string): bool {
@@ -2638,35 +2891,26 @@ Item {
         const pool = randomTransitionPool()
         if (pool.length === 0)
             return "subject-scan"
-        const useShuffleBag = randomTransitionCustom
-            && Array.isArray(randomTransitionIds)
-            && randomTransitionIds.length > 0
-        if (useShuffleBag) {
-            const poolKey = pool.join("|")
-            let bag = (randomTransitionBagKey === poolKey && Array.isArray(randomTransitionBag))
-                ? randomTransitionBag.slice()
-                : []
-            if (bag.length === 0 || (bag.length === 1 && pool.length > 1 && bag[0] === lastRandomTransition)) {
-                bag = buildTransitionShuffleBag(pool, lastRandomTransition)
-            } else if (bag.length > 1 && lastRandomTransition !== "" && bag[bag.length - 1] === lastRandomTransition) {
-                const swapIdx = Math.floor(Math.random() * (bag.length - 1))
-                const tmp = bag[bag.length - 1]
-                bag[bag.length - 1] = bag[swapIdx]
-                bag[swapIdx] = tmp
-            }
-            const chosen = bag.pop()
-            randomTransitionBag = bag
-            randomTransitionBagKey = poolKey
-            lastRandomTransition = chosen
-            return chosen
+        if (pool.length === 1) {
+            lastRandomTransition = pool[0]
+            return pool[0]
         }
-        let candidates = pool
-        if (pool.length > 1 && lastRandomTransition !== "") {
-            const filtered = pool.filter(x => x !== lastRandomTransition)
-            if (filtered.length > 0)
-                candidates = filtered
+        // Always use Fisher-Yates shuffle bag for BOTH Custom Random and All-Styles Random
+        const poolKey = pool.join("|")
+        let bag = (randomTransitionBagKey === poolKey && Array.isArray(randomTransitionBag))
+            ? randomTransitionBag.slice()
+            : []
+        if (bag.length === 0 || (bag.length === 1 && bag[0] === lastRandomTransition)) {
+            bag = buildTransitionShuffleBag(pool, lastRandomTransition)
+        } else if (bag.length > 1 && lastRandomTransition !== "" && bag[bag.length - 1] === lastRandomTransition) {
+            const swapIdx = Math.floor(Math.random() * (bag.length - 1))
+            const tmp = bag[bag.length - 1]
+            bag[bag.length - 1] = bag[swapIdx]
+            bag[swapIdx] = tmp
         }
-        const chosen = candidates[Math.floor(Math.random() * candidates.length)]
+        const chosen = bag.pop()
+        randomTransitionBag = bag
+        randomTransitionBagKey = poolKey
         lastRandomTransition = chosen
         return chosen
     }
@@ -2676,12 +2920,14 @@ Item {
         if (m === "random") {
             const pool = randomTransitionPool()
             for (let i = 0; i < pool.length; i++) {
-                if (pool[i] === "drawing" || pool[i] === "sketch" || pool[i] === "edge-transition")
+                if (pool[i] === "drawing" || pool[i] === "sketch" || pool[i] === "edge-transition"
+                    || pool[i] === "colouring-book" || pool[i] === "cel-layers")
                     return true
             }
             return false
         }
         return m === "" || m === "auto" || m === "drawing" || m === "sketch" || m === "edge-transition"
+            || m === "colouring-book" || m === "cel-layers"
     }
 
     function effectivePrewarmMode(): string {
@@ -2824,16 +3070,277 @@ Item {
         subjectPrewarmTimer.restart()
     }
 
-    function prewarmItemAndNeighbors(itemsList: var, centerIdx: int, wrap: bool) {
+    function applySubjectStatusPayload(d: var) {
+        if (!d || typeof d !== "object")
+            return
+        if (d.config && typeof d.config === "object") {
+            if (typeof d.config.devicePref === "string")
+                subjectDevicePref = d.config.devicePref
+            if (typeof d.config.pausePrewarmOnBattery === "boolean")
+                subjectPauseOnBattery = d.config.pausePrewarmOnBattery
+            if (typeof d.config.cacheMaxItems === "number")
+                subjectCacheMaxItems = Math.max(16, Math.round(d.config.cacheMaxItems))
+            if (typeof d.config.cacheMaxMB === "number")
+                subjectCacheMaxMB = Math.max(16, Math.round(d.config.cacheMaxMB))
+        }
+        if (typeof d.devicePref === "string" && d.devicePref !== "")
+            subjectDevicePref = d.devicePref
+        if (typeof d.pausePrewarmOnBattery === "boolean")
+            subjectPauseOnBattery = d.pausePrewarmOnBattery
+        if (typeof d.cacheMaxItems === "number")
+            subjectCacheMaxItems = Math.max(16, Math.round(d.cacheMaxItems))
+        if (typeof d.cacheMaxMB === "number")
+            subjectCacheMaxMB = Math.max(16, Math.round(d.cacheMaxMB))
+        if (d.power && typeof d.power === "object") {
+            if (typeof d.power.onBattery === "boolean")
+                subjectOnBattery = d.power.onBattery
+            if (typeof d.power.batteryPercent === "number")
+                subjectBatteryPercent = Math.round(d.power.batteryPercent)
+        }
+        if (typeof d.onBattery === "boolean")
+            subjectOnBattery = d.onBattery
+        if (typeof d.batteryPercent === "number")
+            subjectBatteryPercent = Math.round(d.batteryPercent)
+        if (typeof d.provider === "string" && d.provider !== "")
+            subjectActiveProvider = d.provider
+        if (typeof d.deviceName === "string" && d.deviceName !== "")
+            subjectActiveDeviceName = d.deviceName
+        if (typeof d.fallbackNotice === "string")
+            subjectFallbackNotice = d.fallbackNotice
+        if (Array.isArray(d.adapters))
+            subjectAdapters = d.adapters
+        if (d.cache && typeof d.cache === "object")
+            subjectCacheStats = d.cache
+    }
+
+    function refreshSubjectStatus() {
+        if (subjectWorkerPort > 0 && subjectWorkerToken !== "") {
+            const xhr = new XMLHttpRequest()
+            xhr.open("GET", "http://127.0.0.1:" + subjectWorkerPort + "/health?t=" + encodeURIComponent(subjectWorkerToken))
+            xhr.onreadystatechange = function() {
+                if (xhr.readyState !== XMLHttpRequest.DONE)
+                    return
+                if (xhr.status === 200) {
+                    try {
+                        applySubjectStatusPayload(JSON.parse(xhr.responseText || "{}"))
+                        return
+                    } catch (e) {}
+                }
+                if (!subjectStatusProc.running) {
+                    const script = widgetFile("subject-cutout.py")
+                    if (script !== "") {
+                        subjectStatusProc.command = ["python", "-B", script, "--status"]
+                        subjectStatusProc.run()
+                    }
+                }
+            }
+            xhr.send()
+            return
+        }
+        if (subjectStatusProc.running)
+            return
+        const script = widgetFile("subject-cutout.py")
+        if (script === "")
+            return
+        subjectStatusProc.command = ["python", "-B", script, "--status"]
+        subjectStatusProc.run()
+    }
+
+    function updateSubjectConfig(patch: var) {
+        if (!patch || typeof patch !== "object")
+            return
+        if (typeof patch.devicePref === "string")
+            subjectDevicePref = patch.devicePref
+        if (typeof patch.pausePrewarmOnBattery === "boolean")
+            subjectPauseOnBattery = patch.pausePrewarmOnBattery
+        if (typeof patch.cacheMaxItems === "number")
+            subjectCacheMaxItems = patch.cacheMaxItems
+        if (typeof patch.cacheMaxMB === "number")
+            subjectCacheMaxMB = patch.cacheMaxMB
+
+        if (subjectWorkerPort > 0 && subjectWorkerToken !== "") {
+            const xhr = new XMLHttpRequest()
+            xhr.open("POST", "http://127.0.0.1:" + subjectWorkerPort + "/config?t=" + encodeURIComponent(subjectWorkerToken))
+            xhr.setRequestHeader("Content-Type", "application/json")
+            xhr.onreadystatechange = function() {
+                if (xhr.readyState !== XMLHttpRequest.DONE)
+                    return
+                if (xhr.status === 200) {
+                    try {
+                        applySubjectStatusPayload(JSON.parse(xhr.responseText || "{}"))
+                        showToast(qsTr("Updated Subject AI settings"))
+                        return
+                    } catch (e) {}
+                }
+                const script = widgetFile("subject-cutout.py")
+                if (script !== "" && !subjectConfigProc.running) {
+                    subjectConfigProc.command = ["python", "-B", script, "--set-config", JSON.stringify(patch)]
+                    subjectConfigProc.run()
+                }
+            }
+            xhr.send(JSON.stringify(patch))
+            return
+        }
+        const script = widgetFile("subject-cutout.py")
+        if (script === "" || subjectConfigProc.running)
+            return
+        subjectConfigProc.command = ["python", "-B", script, "--set-config", JSON.stringify(patch)]
+        subjectConfigProc.run()
+    }
+
+    function _collectBulkPrepareItems(): var {
+        const items = []
+        const seen = {}
+        const imgs = library.images || []
+        for (let i = 0; i < imgs.length; i++) {
+            const p = cleanDirPath(imgs[i] ? (imgs[i].path || "") : "")
+            if (p === "" || !FileStore.exists(p))
+                continue
+            const norm = normalizePath(p)
+            if (seen[norm]) continue
+            seen[norm] = true
+            const prev = galleryHdThumbForPath(p) || p
+            items.push({ path: prev, title: stemOf(imgs[i]), tags: "", animated: false })
+        }
+        const weList = weItems || []
+        for (let i = 0; i < weList.length; i++) {
+            const w = weList[i]
+            if (!w || w.builtin || !w.projectPath) continue
+            const p = cleanDirPath(resolveWePreviewPath(w.projectPath, w.previewPath || ""))
+            if (p === "" || !FileStore.exists(p)) continue
+            const norm = normalizePath(p)
+            if (seen[norm]) continue
+            seen[norm] = true
+            items.push({ path: p, title: w.title || "Wallpaper Engine", tags: Array.isArray(w.tags) ? w.tags.join(",") : "", animated: true })
+        }
+        return items
+    }
+
+    function startBulkPrepareLibrary(ignoreBattery: bool) {
+        if (subjectBulkState && subjectBulkState.running)
+            return
+        if (subjectWorkerPort <= 0 || subjectWorkerToken === "") {
+            subjectPendingBulkStart = true
+            subjectPendingBulkIgnoreBattery = !!ignoreBattery
+            ensureSubjectWorker(false)
+            showToast(qsTr("Starting Subject AI worker for library preparation…"))
+            return
+        }
+        subjectPendingBulkStart = false
+        const items = _collectBulkPrepareItems()
+        if (items.length === 0) {
+            showToast(qsTr("No local or Wallpaper Engine items to prepare"))
+            return
+        }
+        const xhr = new XMLHttpRequest()
+        xhr.open("POST", "http://127.0.0.1:" + subjectWorkerPort + "/bulk-prepare?t=" + encodeURIComponent(subjectWorkerToken))
+        xhr.setRequestHeader("Content-Type", "application/json")
+        xhr.onreadystatechange = function() {
+            if (xhr.readyState !== XMLHttpRequest.DONE)
+                return
+            if (xhr.status === 200) {
+                try {
+                    const d = JSON.parse(xhr.responseText || "{}")
+                    if (d && d.ok) {
+                        subjectBulkState = Object.assign({}, subjectBulkState, {
+                            running: true,
+                            cancelled: false,
+                            total: d.total || items.length,
+                            done: 0,
+                            prepared: 0,
+                            cached: 0,
+                            skipped: 0,
+                            failed: 0
+                        })
+                        subjectBulkPollTimer.start()
+                        showToast(qsTr("Preparing %1 wallpapers for instant transitions…").arg(d.total || items.length))
+                        return
+                    }
+                } catch (e) {}
+            }
+            showToast(qsTr("Could not start bulk library preparation"))
+        }
+        xhr.send(JSON.stringify({
+            items: items,
+            mode: isFancyTransition(activeTransition) ? activeTransition : "auto",
+            respectBattery: !ignoreBattery && subjectPauseOnBattery
+        }))
+    }
+
+    function cancelBulkPrepareLibrary() {
+        subjectPendingBulkStart = false
+        if (subjectWorkerPort <= 0 || subjectWorkerToken === "")
+            return
+        const xhr = new XMLHttpRequest()
+        xhr.open("POST", "http://127.0.0.1:" + subjectWorkerPort + "/bulk-cancel?t=" + encodeURIComponent(subjectWorkerToken))
+        xhr.setRequestHeader("Content-Type", "application/json")
+        xhr.send("{}")
+        showToast(qsTr("Cancelling library preparation…"))
+    }
+
+    function pollBulkPrepareStatus() {
+        if (subjectWorkerPort <= 0 || subjectWorkerToken === "") {
+            subjectBulkPollTimer.stop()
+            return
+        }
+        const xhr = new XMLHttpRequest()
+        xhr.open("GET", "http://127.0.0.1:" + subjectWorkerPort + "/bulk-status?t=" + encodeURIComponent(subjectWorkerToken))
+        xhr.onreadystatechange = function() {
+            if (xhr.readyState !== XMLHttpRequest.DONE)
+                return
+            if (xhr.status !== 200) {
+                subjectBulkPollTimer.stop()
+                return
+            }
+            try {
+                const d = JSON.parse(xhr.responseText || "{}")
+                if (!d || !d.ok) return
+                subjectBulkState = d
+                if (d.cache && typeof d.cache === "object")
+                    subjectCacheStats = d.cache
+                if (typeof d.onBattery === "boolean")
+                    subjectOnBattery = d.onBattery
+                if (d.fallbackNotice)
+                    subjectFallbackNotice = String(d.fallbackNotice)
+                if (!d.running) {
+                    subjectBulkPollTimer.stop()
+                    loadSubjectDiskIndex(true)
+                    refreshSubjectStatus()
+                    const sr = d.skipReasons || {}
+                    const batSk = Number(sr.battery || 0)
+                    const tail = batSk > 0 ? qsTr(" · %1 paused (battery)").arg(batSk) : ""
+                    showToast(d.cancelled
+                        ? qsTr("Preparation cancelled (%1/%2)").arg(d.done || 0).arg(d.total || 0)
+                        : qsTr("Prepared %1 new · %2 cached%3").arg(d.prepared || 0).arg(d.cached || 0).arg(tail))
+                }
+            } catch (e) {}
+        }
+        xhr.send()
+    }
+
+    function prewarmItemAndNeighbors(itemsList: var, centerIdx: int, wrap: bool, dirHint = 0) {
         if (!itemsList || itemsList.length === 0 || activeTransition === "")
             return
         if (!isFancyTransition(activeTransition))
             return
         if (!transitionPoolNeedsSubject(activeTransition))
             return
+        if (subjectPauseOnBattery && subjectOnBattery)
+            return
         ensureSubjectWorker(false)
         const n = itemsList.length
-        const offsets = [0, 1, -1, 2, -2]
+        let dir = Number(dirHint || 0)
+        if (dir === 0 && lastPrewarmIndex >= 0 && centerIdx !== lastPrewarmIndex) {
+            let delta = centerIdx - lastPrewarmIndex
+            if (wrap && Math.abs(delta) > n * 0.5)
+                delta = delta > 0 ? (delta - n) : (delta + n)
+            dir = delta >= 0 ? 1 : -1
+        }
+        if (dir !== 0)
+            lastPrewarmDir = dir > 0 ? 1 : -1
+        lastPrewarmIndex = centerIdx
+        // Direction-biased lookahead: prioritize 3 steps in the direction of motion + 1 step behind
+        const offsets = lastPrewarmDir >= 0 ? [0, 1, 2, 3, -1] : [0, -1, -2, -3, 1]
         const added = []
         const seen = {}
         for (let k = 0; k < offsets.length; k++) {
@@ -2910,6 +3417,13 @@ Item {
                 true,
                 d => {
                     subjectPrewarmBusy = false
+                    if (d && typeof d === "object")
+                        applySubjectStatusPayload(d)
+                    if (d && d.skipped && d.skipReason === "battery") {
+                        // Paused cleanly on battery: clear queue without counting as failure
+                        subjectPrewarmQueue = []
+                        return
+                    }
                     if (d && d.ok && !d.gridOnly && d.cutoutPath && FileStore.exists(d.cutoutPath)) {
                         const tagged = Object.assign({}, d, { _title: next.title || "", _tags: next.tags || "" })
                         const copy = Object.assign({}, wallpapers.subjectCache)
@@ -2943,7 +3457,8 @@ Item {
                     } else {
                         Qt.callLater(drainSubjectPrewarmQueue)
                     }
-                }
+                },
+                true
             )
             return
         }
@@ -2959,7 +3474,7 @@ Item {
         subjectPrewarmQueue = rq2.slice(0, 6)
     }
 
-    function postSubjectWorkerPrepare(imgPath: string, mode: string, isAnimated: bool, titleText: string, tagsText: string, oldPath: string, gridOnly: bool, allowDownload: bool, onOk: var, onErr: var) {
+    function postSubjectWorkerPrepare(imgPath: string, mode: string, isAnimated: bool, titleText: string, tagsText: string, oldPath: string, gridOnly: bool, allowDownload: bool, onOk: var, onErr: var, isPrewarm = false) {
         const xhr = new XMLHttpRequest()
         let settled = false
         const guardTimer = subjectXhrTimerComp.createObject(wallpapers, {
@@ -3024,7 +3539,8 @@ Item {
             oldPath: (oldPath && FileStore.exists(oldPath)) ? oldPath : "",
             aspect: aspect,
             gridOnly: !!gridOnly,
-            allowDownload: !!allowDownload
+            allowDownload: !!allowDownload,
+            prewarm: !!isPrewarm
         }))
     }
 
@@ -3256,6 +3772,8 @@ Item {
             ? m.desktopLayout
             : wallpapers.desktopWallpaperLayout
 
+        if (m && typeof m === "object")
+            applySubjectStatusPayload(m)
         transitionOverlay.play({
             screen: wallpapers.Screen,
             mode: resolvedMode,
@@ -3265,6 +3783,8 @@ Item {
             cutoutUrl: (m && m.cutoutPath && FileStore.exists(m.cutoutPath)) ? pathToFileUrl(m.cutoutPath) : "",
             sketchUrl: (m && m.sketchPath && FileStore.exists(m.sketchPath)) ? pathToFileUrl(m.sketchPath) : "",
             accentColor: (m && m.accent) ? m.accent : wallpapers.settings.accentColor,
+            paperColor: wallpapers.dark ? "#EFE9DB" : "#F6F2E8",
+            inkColor: "#1B1824",
             titleText: job.title || "",
             metaText: subMeta,
             bbox: (m && m.bbox) ? m.bbox : null,
@@ -3855,10 +4375,12 @@ Item {
         if (!path)
             return
         paletteSyncTimer.stop()
+        const ovKey = canonicalFavKeyFromId(path) || normalizePath(path)
         if (transitionOverlay.active) {
             wallpapers.pendingMatugenImagePath = path
+            wallpapers.pendingMatugenOverrideKey = ovKey
         } else {
-            wallpapers.runMatugenForImage(path)
+            wallpapers.runMatugenForImage(path, ovKey)
         }
         for (let i = 0; i < runAfterCommands.count; i++) {
             const cmd = wallpapers.settings.runAfter[i]
@@ -4038,16 +4560,47 @@ Item {
     function applyLocalStaticFile(filePath: string, screen: int, titleText: string, tagsText: string): bool {
         if (!filePath)
             return false
+        const parts = String(filePath).replace(/\\/g, "/").split("/")
+        const fallbackName = parts[parts.length - 1].replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ")
+        const label = titleText || fallbackName
+        if (screen >= 0 && isMonitorLocked(screen)) {
+            showToast(qsTr("Display %1 is locked — unlock it to change").arg(screen + 1))
+            return false
+        }
+        if (screen < 0) {
+            const unlocked = unlockedMonitorIndices()
+            const totalMons = Math.max(1, library.screenCount())
+            if (unlocked.length === 0) {
+                showToast(qsTr("All displays are locked — unlock a display first"))
+                return false
+            }
+            if (unlocked.length < totalMons) {
+                let anyOk = false
+                for (let i = 0; i < unlocked.length; i++) {
+                    if (applyLocalStaticDirect(filePath, unlocked[i], false, false, 0)) {
+                        anyOk = true
+                        recordMonitorWallpaper(unlocked[i], { kind: "static", path: filePath, previewPath: galleryFastThumbForPath(filePath) || filePath, title: label })
+                    }
+                }
+                if (anyOk) {
+                    showToast(qsTr("Applied to %1 unlocked display(s) · locked preserved").arg(unlocked.length))
+                    if (closePreviewOnApply) {
+                        if (galleryVisible) opened.dismiss()
+                        if (desktopPickerVisible) desktopPicker.dismiss()
+                    }
+                }
+                return anyOk
+            }
+        }
+        recordMonitorWallpaper(screen, { kind: "static", path: filePath, previewPath: galleryFastThumbForPath(filePath) || filePath, title: label })
         const switchingFromWe = weActive || (weRunning && intentKind === "we")
         if (screen < 0 && activeTransition !== "" && (isFancyTransition(activeTransition) || switchingFromWe)) {
-            const parts = String(filePath).replace(/\\/g, "/").split("/")
-            const fallbackName = parts[parts.length - 1].replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ")
             const fitM = (desktopWallpaperLayout && desktopWallpaperLayout.fitMode) ? String(desktopWallpaperLayout.fitMode) : "fill"
             const needOrigPixels = (fitM === "center" || fitM === "tile")
             const fastPreview = (!needOrigPixels && galleryHdThumbForPath(filePath)) || filePath
             // Always waitForCommit=true so TransitionOverlay holds finalHold until Windows
             // finishes applying & settling the new desktop wallpaper (zero flash-back to old image!).
-            startFancyTransition(fastPreview, titleText || fallbackName, "STATIC", tok => {
+            startFancyTransition(fastPreview, label, "STATIC", tok => {
                 applyLocalStaticDirect(filePath, screen, false, true, tok)
             }, true, tagsText || "")
             return true
@@ -4075,14 +4628,30 @@ Item {
         matugenSync.run()
     }
 
-    function runMatugenForImage(imagePath: string) {
+    function matugenOverrideKeyForItem(item: var): string {
+        if (!item)
+            return ""
+        const canon = canonicalFavKeyForItem(item)
+        if (canon !== "")
+            return canon
+        if (item.path)
+            return normalizePath(item.path)
+        return String(item.id || "").toLowerCase()
+    }
+
+    function runMatugenForImage(imagePath: string, overrideKey = "") {
         if (!imagePath)
             return
         const launcher = themeFile("matugen.vbs")
         const script = themeFile("matugen.ps1")
         if (launcher === "" || script === "")
             return
-        matugenApply.command = ["wscript", "//B", launcher, script, imagePath]
+        const cmd = ["wscript", "//B", launcher, script, imagePath]
+        if (overrideKey && String(overrideKey).trim() !== "") {
+            cmd.push("-OverrideKey")
+            cmd.push(String(overrideKey).trim())
+        }
+        matugenApply.command = cmd
         matugenApply.run()
     }
 
@@ -4147,6 +4716,8 @@ Item {
                 || Number(x.propertyCount || 0) !== Number(y.propertyCount || 0)
                 || !!x.needsHdPreview !== !!y.needsHdPreview
                 || String(x.workshopId || "") !== String(y.workshopId || "")
+                || String(x.dependency || "") !== String(y.dependency || "")
+                || !!x.missingDependency !== !!y.missingDependency
                 || String(x.previewQuality || "") !== String(y.previewQuality || "")
                 || Number(x.previewRev || 0) !== Number(y.previewRev || 0)
                 || !!x.supportsAudioProcessing !== !!y.supportsAudioProcessing)
@@ -4501,10 +5072,43 @@ Item {
         execWeApplyProcImpl(item, screen, commitToken, false)
     }
 
+    function isDependencyMissing(item: var): bool {
+        void weWsStateRev
+        void stateRev
+        if (!item || item.kind !== "we")
+            return false
+        const dep = String(item.dependency || "").trim()
+        if (dep === "")
+            return false
+        if (!item.missingDependency)
+            return false
+        return findInstalledWeByWorkshopId(dep) === null
+    }
+
     function applyWeWallpaper(item: var, screen: int) {
         const projPath = item ? (item.path || item.projectPath || "") : ""
         if (!item || projPath === "")
             return
+        if (screen >= 0 && isMonitorLocked(screen)) {
+            showToast(qsTr("Display %1 is locked — unlock it to change").arg(screen + 1))
+            return
+        }
+        const totalMons = Math.max(1, library.screenCount())
+        if (screen < 0) {
+            const unlocked = unlockedMonitorIndices()
+            if (unlocked.length === 0) {
+                showToast(qsTr("All displays are locked — unlock a display first"))
+                return
+            }
+            if (unlocked.length < totalMons) {
+                for (let i = 0; i < unlocked.length; i++)
+                    execWeApplyProc(item, unlocked[i], 0)
+                recordMonitorWallpaper(-1, { kind: "we", path: projPath, previewPath: resolveWePreviewPath(projPath, item.previewPath || ""), title: item.title || "Wallpaper Engine" })
+                showToast(qsTr("Applied to %1 unlocked display(s) · locked preserved").arg(unlocked.length))
+                return
+            }
+        }
+        recordMonitorWallpaper(screen, { kind: "we", path: projPath, previewPath: resolveWePreviewPath(projPath, item.previewPath || ""), title: item.title || "Wallpaper Engine" })
         const wid = String(item.workshopId || item.wsId || "").trim()
         if (screen < 0 && weWsAutoApplyId !== "" && wid !== weWsAutoApplyId)
             weWsAutoApplyId = ""
@@ -6563,8 +7167,10 @@ Item {
         onFinished: {
             if (wallpapers.pendingMatugenImagePath !== "") {
                 const mp = wallpapers.pendingMatugenImagePath
+                const mk = wallpapers.pendingMatugenOverrideKey
                 wallpapers.pendingMatugenImagePath = ""
-                wallpapers.runMatugenForImage(mp)
+                wallpapers.pendingMatugenOverrideKey = ""
+                wallpapers.runMatugenForImage(mp, mk)
             }
             if (wallpapers.pendingWhCacheClean) {
                 wallpapers.pendingWhCacheClean = false
@@ -6630,9 +7236,51 @@ Item {
             if (d && d.ok && d.port > 0 && d.token) {
                 wallpapers.subjectWorkerPort = Number(d.port)
                 wallpapers.subjectWorkerToken = String(d.token)
+                wallpapers.refreshSubjectStatus()
+                if (wallpapers.subjectPendingBulkStart) {
+                    const ignBat = wallpapers.subjectPendingBulkIgnoreBattery
+                    wallpapers.subjectPendingBulkStart = false
+                    wallpapers.startBulkPrepareLibrary(ignBat)
+                }
                 wallpapers.drainSubjectPrewarmQueue()
+            } else {
+                wallpapers.subjectPendingBulkStart = false
             }
         }
+    }
+
+    Process {
+        id: subjectStatusProc
+
+        format: "json"
+        timeout: 8000
+        onFinished: {
+            const d = subjectStatusProc.data
+            if (d && d.ok)
+                wallpapers.applySubjectStatusPayload(d)
+        }
+    }
+
+    Process {
+        id: subjectConfigProc
+
+        format: "json"
+        timeout: 12000
+        onFinished: {
+            const d = subjectConfigProc.data
+            if (d && d.ok) {
+                wallpapers.applySubjectStatusPayload(d)
+                wallpapers.showToast(qsTr("Updated Subject AI settings"))
+            }
+        }
+    }
+
+    Timer {
+        id: subjectBulkPollTimer
+
+        interval: 600
+        repeat: true
+        onTriggered: wallpapers.pollBulkPrepareStatus()
     }
 
     Component {
@@ -7321,10 +7969,14 @@ Item {
                 else if (liveJob)
                     transitionOverlay.stopNow()
                 if (bestFrame !== "") {
-                    if (transitionOverlay.active || liveJob !== null)
+                    const weOvKey = (tItem ? wallpapers.matugenOverrideKeyForItem(tItem) : "")
+                        || (d.activeProjectPath ? wallpapers.normalizePath(d.activeProjectPath) : "")
+                    if (transitionOverlay.active || liveJob !== null) {
                         wallpapers.pendingMatugenImagePath = bestFrame
-                    else
-                        wallpapers.runMatugenForImage(bestFrame)
+                        wallpapers.pendingMatugenOverrideKey = weOvKey
+                    } else {
+                        wallpapers.runMatugenForImage(bestFrame, weOvKey)
+                    }
                 } else {
                     wallpapers.refreshThemePalette()
                 }
@@ -8841,9 +9493,10 @@ Item {
 
         // Active dropdown inside Wallhaven / Workshop filter row: "", "purity", "res", "ratio", "color", "we_type", "we_res", "we_genre", "we_rating", "we_days"
         property string openDropdown: ""
-        // Per-wallpaper live settings drawer inside left inspector
+        // Per-wallpaper live settings drawer & per-wallpaper Matugen palette override drawer inside left inspector
         property bool weSettingsOpen: false
         property string weColorPickerKey: ""
+        property bool matugenOverrideOpen: false
         // Favorite Authors quick strip state (collapsed by default — never auto-shows favorites)
         property bool favAuthorsCollapsed: true
         property bool favAuthorsHintOpen: false
@@ -9059,11 +9712,13 @@ Item {
                     weType: (we.type || "scene").toLowerCase(),
                     weSource: we.source || "workshop",
                     workshopId: we.workshopId || "",
+                    dependency: we.dependency || "",
+                    missingDependency: !!we.missingDependency,
                     propertyCount: we.propertyCount || 0,
                     supportsAudioProcessing: !!we.supportsAudioProcessing,
                     tags: tagList,
                     builtin: !!we.builtin,
-                    searchBlob: (title + " wallpaper engine live " + (we.type || "") + " " + (we.source || "") + " " + (we.workshopId || "") + " " + tagList.join(" ")).toLowerCase()
+                    searchBlob: (title + " wallpaper engine live " + (we.type || "") + " " + (we.source || "") + " " + (we.workshopId || "") + " " + (we.dependency || "") + " " + tagList.join(" ")).toLowerCase()
                 })
             }
             // In-flight Workshop downloads appear here immediately with a
@@ -9182,6 +9837,8 @@ Item {
                     weType: (we.type || "scene").toLowerCase(),
                     weSource: we.source || "workshop",
                     workshopId: wid,
+                    dependency: we.dependency || "",
+                    missingDependency: !!we.missingDependency,
                     propertyCount: we.propertyCount || 0,
                     supportsAudioProcessing: !!we.supportsAudioProcessing,
                     tags: wallpapers.toJsArray(we.tags),
@@ -9218,17 +9875,171 @@ Item {
             return out
         }
 
-        readonly property var folderImageCounts: {
-            const counts = {}
-            for (const item of localGalleryItems) {
-                if (item.folderKey !== "")
-                    counts[item.folderKey] = (counts[item.folderKey] || 0) + 1
+        // Structured Search Parser supporting:
+        //   f:<folder> | res:<4k|1440p|1080p|uw|portrait|WxH> | w:<op><N> | h:<op><N> |
+        //   id:<val> | type:<val> | -exclude | a|b alternation | "quoted phrase"
+        function parseStructuredSearch(rawQuery: string): var {
+            const raw = String(rawQuery || "").trim()
+            if (raw === "")
+                return []
+            const tokens = []
+            const re = /(-?[a-z]+:(?:"[^"]*"|\S+)|-?"[^"]+"|\S+)/gi
+            let m
+            while ((m = re.exec(raw)) !== null) {
+                let tok = m[1]
+                if (!tok) continue
+                let neg = false
+                if (tok.startsWith("-") && tok.length > 1) {
+                    neg = true
+                    tok = tok.slice(1)
+                }
+                const colonIdx = tok.indexOf(":")
+                let field = ""
+                let val = tok
+                if (colonIdx > 0) {
+                    const candF = tok.slice(0, colonIdx).toLowerCase()
+                    if (candF === "f" || candF === "folder" || candF === "res" || candF === "w" || candF === "h" || candF === "id" || candF === "type" || candF === "t") {
+                        field = candF === "folder" ? "f" : (candF === "t" ? "type" : candF)
+                        val = tok.slice(colonIdx + 1)
+                    }
+                } else {
+                    const cmpM = tok.match(/^([wh])(>=|<=|>|<|=)(\d+)$/i)
+                    if (cmpM) {
+                        field = cmpM[1].toLowerCase()
+                        val = cmpM[2] + cmpM[3]
+                    }
+                }
+                if (val.startsWith("\"") && val.endsWith("\"") && val.length >= 2)
+                    val = val.slice(1, -1)
+                val = val.trim().toLowerCase()
+                if (val === "") continue
+                const alts = val.split("|").map(s => s.trim()).filter(s => s !== "")
+                if (alts.length > 0)
+                    tokens.push({ neg: neg, field: field, alts: alts })
             }
-            return counts
+            return tokens
         }
 
+        function _itemDims(item: var): var {
+            if (!item) return { w: 0, h: 0 }
+            let w = Number(item.width || 0), h = Number(item.height || 0)
+            if (w <= 0 || h <= 0) {
+                const resStr = String(item.rawResolution || item.resolution || item.name || item.title || "")
+                const rm = resStr.match(/(\d{3,5})\s*[x×]\s*(\d{3,5})/i)
+                if (rm) {
+                    w = parseInt(rm[1], 10) || 0
+                    h = parseInt(rm[2], 10) || 0
+                }
+            }
+            if ((w <= 0 || h <= 0) && item.path) {
+                const cached = wallpapers.subjectCache[wallpapers.normalizePath(item.path)]
+                if (cached && cached.width > 0 && cached.height > 0) {
+                    w = Number(cached.width)
+                    h = Number(cached.height)
+                }
+            }
+            return { w: w, h: h }
+        }
+
+        function _matchNumCmp(actual: int, expr: string): bool {
+            if (actual <= 0) return false
+            const m = String(expr || "").match(/^(>=|<=|>|<|=)?(\d+)$/)
+            if (!m) return false
+            const op = m[1] || ">="
+            const target = parseInt(m[2], 10)
+            if (op === ">=") return actual >= target
+            if (op === "<=") return actual <= target
+            if (op === ">") return actual > target
+            if (op === "<") return actual < target
+            return actual === target
+        }
+
+        function _matchResSpec(dims: var, item: var, spec: string): bool {
+            const w = dims.w, h = dims.h
+            const s = String(spec || "").toLowerCase()
+            if (s === "4k" || s === "uhd") return w >= 3840 || h >= 2160
+            if (s === "5k") return w >= 5120 || h >= 2880
+            if (s === "1440p" || s === "2k" || s === "qhd") return (w >= 2560 || h >= 1440)
+            if (s === "1080p" || s === "fhd") return (w >= 1920 && h >= 1080)
+            if (s === "uw" || s === "ultrawide") return (w > 0 && h > 0 && (w / h) >= 2.05)
+            if (s === "portrait" || s === "vertical") return (w > 0 && h > 0 && h > w)
+            if (s === "landscape" || s === "wide") return (w > 0 && h > 0 && w >= h)
+            const rm = s.match(/^(\d{3,5})[x×](\d{3,5})$/)
+            if (rm) return w === parseInt(rm[1], 10) && h === parseInt(rm[2], 10)
+            const resText = String(item.rawResolution || item.resolution || "").toLowerCase().replace(/\s+/g, "")
+            return resText.includes(s)
+        }
+
+        function matchesStructuredQuery(item: var, parsedTokens: var): bool {
+            if (!parsedTokens || parsedTokens.length === 0)
+                return true
+            if (!item)
+                return false
+            const blob = item.searchBlob || ((item.title || "") + " " + (item.category || "") + " " + (item.folder || "") + " " + (item.weType || "") + " " + (item.resolution || "") + " " + (item.whId || "") + " " + (item.wsId || "") + " " + (item.workshopId || "") + " " + (Array.isArray(item.tags) ? item.tags.join(" ") : "")).toLowerCase()
+            let dimsCache = null
+            for (let i = 0; i < parsedTokens.length; i++) {
+                const tok = parsedTokens[i]
+                let hit = false
+                for (let j = 0; j < tok.alts.length; j++) {
+                    const a = tok.alts[j]
+                    if (tok.field === "") {
+                        if (blob.includes(a)) { hit = true; break }
+                    } else if (tok.field === "f") {
+                        const fld = ((item.folder || "") + " " + (item.openDir || "")).toLowerCase()
+                        if (fld.includes(a)) { hit = true; break }
+                    } else if (tok.field === "id") {
+                        const ids = [item.whId, item.wsId, item.workshopId, item.dependency, item.id, item.name].map(v => String(v || "").toLowerCase()).join(" ")
+                        if (ids.includes(a)) { hit = true; break }
+                    } else if (tok.field === "type") {
+                        const ty = ((item.weType || "") + " " + (item.kind || "") + " " + (item.category || "")).toLowerCase()
+                        if (ty.includes(a)) { hit = true; break }
+                    } else if (tok.field === "res") {
+                        if (dimsCache === null) dimsCache = _itemDims(item)
+                        if (_matchResSpec(dimsCache, item, a)) { hit = true; break }
+                    } else if (tok.field === "w") {
+                        if (dimsCache === null) dimsCache = _itemDims(item)
+                        if (_matchNumCmp(dimsCache.w, a)) { hit = true; break }
+                    } else if (tok.field === "h") {
+                        if (dimsCache === null) dimsCache = _itemDims(item)
+                        if (_matchNumCmp(dimsCache.h, a)) { hit = true; break }
+                    }
+                }
+                if (tok.neg ? hit : !hit)
+                    return false
+            }
+            return true
+        }
+
+        // Single-pass disjunctive facet counts + filtered items for Gallery
+        readonly property var galleryFacetPass: {
+            const tokens = parseStructuredSearch(gallerySearch)
+            const f = galleryFilter
+            const mode = wallpapers.sortMode
+            const items = []
+            const counts = {}
+            let totalMatching = 0
+            for (let i = 0; i < localGalleryItems.length; i++) {
+                const item = localGalleryItems[i]
+                if (!matchesStructuredQuery(item, tokens))
+                    continue
+                totalMatching++
+                if (item.folderKey !== "")
+                    counts[item.folderKey] = (counts[item.folderKey] || 0) + 1
+                if (!f.startsWith("folder:") || item.folderKey === f)
+                    items.push(item)
+            }
+            if (mode === "name")
+                items.sort((a, b) => a.title.localeCompare(b.title))
+            else if (mode === "newest")
+                items.sort((a, b) => (b.modified - a.modified) || a.title.localeCompare(b.title))
+            return { items: items, counts: counts, total: totalMatching }
+        }
+
+        readonly property var folderImageCounts: galleryFacetPass.counts
+        readonly property var filteredGalleryItems: galleryFacetPass.items
+
         readonly property var galleryFilterTabs: {
-            const tabs = [{ id: "__all__", label: qsTr("All Folders"), count: localGalleryItems.length, kind: "all" }]
+            const tabs = [{ id: "__all__", label: qsTr("All Folders"), count: galleryFacetPass.total, kind: "all" }]
             for (const meta of wallpapers.folderMetaList) {
                 tabs.push({
                     id: meta.id,
@@ -9259,37 +10070,15 @@ Item {
 
         readonly property var visibleWeWorkshopItems: {
             const hidden = wallpapers.hiddenMap
-            const q = wallpapers.weWsAuthorId !== "" ? wallpapers.weWsQuery.trim().toLowerCase() : ""
+            const tokens = wallpapers.weWsAuthorId !== "" ? parseStructuredSearch(wallpapers.weWsQuery) : []
             const out = []
             for (const item of wallpapers.weWsItems) {
                 if (hidden[item.norm])
                     continue
-                if (q !== "") {
-                    const blob = ((item.title || "") + " " + (item.weType || "") + " " + (item.resolution || "") + " " + (item.tags ? item.tags.join(" ") : "")).toLowerCase()
-                    if (!blob.includes(q))
-                        continue
-                }
-                out.push(item)
-            }
-            return out
-        }
-
-        readonly property var filteredGalleryItems: {
-            const q = gallerySearch.trim().toLowerCase()
-            const f = galleryFilter
-            const mode = wallpapers.sortMode
-            const out = []
-            for (const item of localGalleryItems) {
-                if (f.startsWith("folder:") && item.folderKey !== f)
-                    continue
-                if (q !== "" && !item.searchBlob.includes(q))
+                if (tokens.length > 0 && !matchesStructuredQuery(item, tokens))
                     continue
                 out.push(item)
             }
-            if (mode === "name")
-                out.sort((a, b) => a.title.localeCompare(b.title))
-            else if (mode === "newest")
-                out.sort((a, b) => (b.modified - a.modified) || a.title.localeCompare(b.title))
             return out
         }
 
@@ -9312,60 +10101,78 @@ Item {
             selectedId = ""
         }
 
-        readonly property var filteredWeItems: {
-            const q = weSearch.trim().toLowerCase()
+        // Single-pass disjunctive facet counts + filtered items for Installed Wallpaper Engine
+        readonly property var weFacetPass: {
+            const tokens = parseStructuredSearch(weSearch)
             const tf = String(weTypeFilter || "1111")
             const allowAll = (tf === "all" || tf === "1111")
             const isMask = tf.length === 4 && /^[01]{4}$/.test(tf)
             const typeIdx = { scene: 0, video: 1, web: 2, application: 3 }
-            const out = []
-            for (const item of allWeItems) {
+            const typeCounts = [0, 0, 0, 0]
+            const items = []
+            for (let i = 0; i < allWeItems.length; i++) {
+                const item = allWeItems[i]
+                if (!matchesStructuredQuery(item, tokens))
+                    continue
+                const idx = typeIdx[item.weType]
+                if (idx !== undefined)
+                    typeCounts[idx]++
                 if (!allowAll) {
                     if (isMask) {
-                        const idx = typeIdx[item.weType]
                         if (idx !== undefined && tf.charAt(idx) !== "1")
                             continue
                     } else if (item.weType !== tf) {
                         continue
                     }
                 }
-                if (q !== "" && !item.searchBlob.includes(q))
-                    continue
-                out.push(item)
+                items.push(item)
             }
-            return out
+            return { items: items, typeCounts: typeCounts }
         }
 
-        readonly property var filteredFavoriteItems: {
-            const q = favSearch.trim().toLowerCase()
+        readonly property var filteredWeItems: weFacetPass.items
+        readonly property var weTypeFacetCounts: weFacetPass.typeCounts
+
+        // Single-pass disjunctive facet counts + filtered items for Unified Favorites
+        readonly property var favFacetPass: {
+            const tokens = parseStructuredSearch(favSearch)
             const sf = favSourceFilter
-            const out = []
-            for (const item of allFavoriteItems) {
+            const counts = { all: 0, we: 0, wallhaven: 0, static: 0 }
+            const items = []
+            for (let i = 0; i < allFavoriteItems.length; i++) {
+                const item = allFavoriteItems[i]
+                if (!matchesStructuredQuery(item, tokens))
+                    continue
+                counts.all++
+                if (item.kind === "we" || item.kind === "we_workshop")
+                    counts.we++
+                else if (item.kind === "wallhaven")
+                    counts.wallhaven++
+                else if (item.kind === "static")
+                    counts.static++
                 if (sf === "we") {
                     if (item.kind !== "we" && item.kind !== "we_workshop")
                         continue
                 } else if (sf !== "all" && item.kind !== sf) {
                     continue
                 }
-                if (q !== "") {
-                    const blob = ((item.title || "") + " " + (item.category || "") + " " + (item.folder || "") + " " + (item.weType || "")).toLowerCase()
-                    if (!blob.includes(q))
-                        continue
-                }
-                out.push(item)
+                items.push(item)
             }
-            return out
+            return { items: items, counts: counts }
         }
+
+        readonly property var filteredFavoriteItems: favFacetPass.items
+        readonly property var favFacetCounts: favFacetPass.counts
 
         readonly property var weHiddenItems: wallpapers.hiddenItems.filter(it => wallpapers.hiddenScopeOfItem(it) === "we")
         readonly property var whHiddenItems: wallpapers.hiddenItems.filter(it => wallpapers.hiddenScopeOfItem(it) === "wallhaven")
         readonly property var galleryHiddenItems: wallpapers.hiddenItems.filter(it => wallpapers.hiddenScopeOfItem(it) === "gallery")
 
         function filterHiddenList(list: var, rawQ: string): var {
-            const q = String(rawQ || "").trim().toLowerCase()
-            if (q === "")
+            const tokens = parseStructuredSearch(rawQ)
+            if (tokens.length === 0)
                 return list
-            return list.filter(it => ((it.title || "") + " " + (it.category || "") + " " + (it.folder || "") + " " + (it.weType || "")).toLowerCase().includes(q))
+            return list.filter(it => matchesStructuredQuery(it, tokens))
         }
 
         readonly property var filteredWeHiddenItems: filterHiddenList(weHiddenItems, weHiddenSearch)
@@ -10035,6 +10842,7 @@ Item {
             mediaCtrl.dbAutocomplete = []
             weSettingsOpen = false
             weColorPickerKey = ""
+            matugenOverrideOpen = false
             selectedId = ""
             clearMultiSelect()
             const newKey = wallpapers.tabStateKey(activeTab, wallpapers.weSubTab, whHiddenView, galleryFilter)
@@ -10075,22 +10883,23 @@ Item {
             }
         }
 
+        property int lastGridSelectIdx: -1
+        property int lastGridSelectDir: 1
+
         function selectIndex(idx: int) {
             if (activeItems.length === 0)
                 return
             userSelected = true
             const clamped = Math.max(0, Math.min(activeItems.length - 1, idx))
+            if (lastGridSelectIdx >= 0 && clamped !== lastGridSelectIdx)
+                lastGridSelectDir = clamped > lastGridSelectIdx ? 1 : -1
+            lastGridSelectIdx = clamped
             selectedId = activeItems[clamped].id
             if (lastTabKey !== "" && lastTabKey !== "styles")
                 wallpapers.tabSelectedId[lastTabKey] = selectedId
             const selIt = activeItems[clamped]
             if (selIt && (selIt.kind === "static" || selIt.kind === "we"))
-                wallpapers.scheduleSubjectPrewarm(
-                    wallpapers.subjectPreviewPathForItem(selIt),
-                    selIt.kind === "we",
-                    selIt.title || "",
-                    Array.isArray(selIt.tags) ? selIt.tags.join(",") : ""
-                )
+                wallpapers.prewarmItemAndNeighbors(activeItems, clamped, false, lastGridSelectDir)
             thumbGrid.positionViewAtIndex(clamped, GridView.Contain)
             // Auto-paginate Wallhaven or Steam Workshop when arrow-keying near the end
             if (activeTab === "wallhaven" && !whHiddenView && clamped >= activeItems.length - 6
@@ -10160,13 +10969,46 @@ Item {
             const pool = activeItems
             if (pool.length === 0)
                 return
-            const candidates = pool.length > 1
-                ? pool.filter(item => item.norm !== currentWallpaperNorm)
-                : pool
+            // Anti-repeat ring buffer history: avoid recently picked wallpapers until ~60% of pool cycled
+            const maxHist = Math.max(1, Math.min(20, Math.floor(pool.length * 0.6)))
+            const recent = (wallpapers.randomWallpaperHistory || []).slice(0, maxHist)
+            const recentMap = {}
+            for (let i = 0; i < recent.length; i++)
+                recentMap[recent[i]] = true
+            if (currentWallpaperNorm !== "")
+                recentMap[currentWallpaperNorm] = true
+
+            let candidates = pool.filter(item => item && !recentMap[item.norm])
+            if (candidates.length === 0) {
+                candidates = pool.length > 1
+                    ? pool.filter(item => item && item.norm !== currentWallpaperNorm)
+                    : pool
+            }
             const pick = candidates[Math.floor(Math.random() * candidates.length)]
             if (pick) {
+                const nextHist = [pick.norm].concat((wallpapers.randomWallpaperHistory || []).filter(k => k !== pick.norm)).slice(0, 24)
+                wallpapers.randomWallpaperHistory = nextHist
                 selectedId = pick.id
                 applyItem(pick, -1)
+            }
+        }
+
+        function openCropForItem(item: var) {
+            if (!item)
+                return
+            if (item.kind === "static" && item.path) {
+                const cached = wallpapers.lookupSubjectCache(item.path, "")
+                cropModal.openLocal(item.path, item.title || item.name || "", cached ? cached.bbox : null)
+            } else if (item.kind === "wallhaven") {
+                const savedP = wallpapers.whSavedPath(item)
+                const cachedP = wallpapers.whCachedPath(item)
+                if (savedP !== "" && FileStore.exists(savedP)) {
+                    cropModal.openLocal(savedP, item.whId || item.title || "wallhaven", null)
+                } else if (cachedP !== "" && FileStore.exists(cachedP)) {
+                    cropModal.openLocal(cachedP, item.whId || item.title || "wallhaven", null)
+                } else if (item.fullUrl) {
+                    cropModal.openRemote(item.fullUrl, wallpapers.whFileName(item), "https://wallhaven.cc/")
+                }
             }
         }
 
@@ -10220,6 +11062,8 @@ Item {
             activeTab = "styles"
             if (typeof settingsFlick !== "undefined" && settingsFlick)
                 settingsFlick.contentY = 0
+            if (target === "transitions")
+                wallpapers.refreshSubjectStatus()
             if (target === "accounts" || target === "storage") {
                 mediaCtrl.ensureBridge(() => {
                     if (!mediaCtrl.statusSyncedOnce) {
@@ -11237,8 +12081,11 @@ Item {
                     onPressed: window.closeContextMenu()
                 }
 
-                Keys.onEscapePressed: {
-                    if (mediaLightbox.open) {
+                Keys.onEscapePressed: event => {
+                    if (event.isAutoRepeat) { event.accepted = true; return }
+                    if (cropModal.open) {
+                        cropModal.close()
+                    } else if (mediaLightbox.open) {
                         mediaLightbox.open = false
                     } else if (mediaCtrl.dbAutocomplete.length > 0) {
                         mediaCtrl.dbAutocomplete = []
@@ -11248,6 +12095,8 @@ Item {
                         window.fullScreenPreview = false
                     } else if (window.openDropdown !== "") {
                         window.openDropdown = ""
+                    } else if (window.matugenOverrideOpen) {
+                        window.matugenOverrideOpen = false
                     } else if (window.weSettingsOpen) {
                         window.weSettingsOpen = false
                         window.weColorPickerKey = ""
@@ -11297,34 +12146,38 @@ Item {
                         window.dismiss()
                     }
                 }
-                Keys.onReturnPressed: {
-                    if (window.activeTab !== "styles" && !window.isMediaTab && !mediaLightbox.open && window.selectedItem)
+                Keys.onReturnPressed: event => {
+                    if (event.isAutoRepeat) { event.accepted = true; return }
+                    if (window.activeTab !== "styles" && !window.isMediaTab && !mediaLightbox.open && !cropModal.open && window.selectedItem)
                         window.applyItem(window.selectedItem, -1)
                 }
-                Keys.onEnterPressed: {
-                    if (window.activeTab !== "styles" && !window.isMediaTab && !mediaLightbox.open && window.selectedItem)
+                Keys.onEnterPressed: event => {
+                    if (event.isAutoRepeat) { event.accepted = true; return }
+                    if (window.activeTab !== "styles" && !window.isMediaTab && !mediaLightbox.open && !cropModal.open && window.selectedItem)
                         window.applyItem(window.selectedItem, -1)
                 }
                 Keys.onPressed: event => {
+                    if (cropModal.open)
+                        return
                     if (mediaLightbox.open) {
-                        if (event.key === Qt.Key_Space && mediaLightbox.isPlayableMedia) { mediaLightbox.toggleVideoPlay(); event.accepted = true }
-                        else if (event.key === Qt.Key_M && mediaLightbox.isPlayableMedia) { mediaLightbox.toggleVideoMute(); event.accepted = true }
+                        if (event.key === Qt.Key_Space && mediaLightbox.isPlayableMedia) { if (!event.isAutoRepeat) mediaLightbox.toggleVideoPlay(); event.accepted = true }
+                        else if (event.key === Qt.Key_M && mediaLightbox.isPlayableMedia) { if (!event.isAutoRepeat) mediaLightbox.toggleVideoMute(); event.accepted = true }
                         else if (event.key === Qt.Key_J && mediaLightbox.isPlayableMedia) { mediaLightbox.seekVideoBy(-5); event.accepted = true }
                         else if (event.key === Qt.Key_L && mediaLightbox.isPlayableMedia) { mediaLightbox.seekVideoBy(5); event.accepted = true }
                         else if (event.key === Qt.Key_Left) { mediaLightbox.stepMedia(-1); event.accepted = true }
                         else if (event.key === Qt.Key_Right) { mediaLightbox.stepMedia(1); event.accepted = true }
                         else if (event.key === Qt.Key_Plus || event.key === Qt.Key_Equal) { mediaLightbox.setZoom(mediaLightbox.zoomLevel + 0.25); event.accepted = true }
                         else if (event.key === Qt.Key_Minus) { mediaLightbox.setZoom(mediaLightbox.zoomLevel - 0.25); event.accepted = true }
-                        else if (event.key === Qt.Key_0) { mediaLightbox.setZoom(1.0); event.accepted = true }
+                        else if (event.key === Qt.Key_0) { if (!event.isAutoRepeat) mediaLightbox.setZoom(1.0); event.accepted = true }
                         return
                     }
                     if (event.key === Qt.Key_Back || ((event.modifiers & Qt.AltModifier) && event.key === Qt.Key_Left)) {
-                        window.navigateBack()
+                        if (!event.isAutoRepeat) window.navigateBack()
                         event.accepted = true
                         return
                     }
                     if (event.key === Qt.Key_Forward || ((event.modifiers & Qt.AltModifier) && event.key === Qt.Key_Right)) {
-                        window.navigateForward()
+                        if (!event.isAutoRepeat) window.navigateForward()
                         event.accepted = true
                         return
                     }
@@ -11345,11 +12198,12 @@ Item {
                     if (window.isMediaTab)
                         return
                     if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_A && !searchInput.activeFocus) {
-                        window.selectAllVisible()
+                        if (!event.isAutoRepeat) window.selectAllVisible()
                         event.accepted = true
                         return
                     }
                     if (event.key === Qt.Key_Space && window.selectedItem) {
+                        if (event.isAutoRepeat) { event.accepted = true; return }
                         if (window.closeContextMenu())
                             return
                         window.fullScreenPreview = !window.fullScreenPreview
@@ -11357,6 +12211,7 @@ Item {
                         return
                     }
                     if (event.key === Qt.Key_S) {
+                        if (event.isAutoRepeat) { event.accepted = true; return }
                         if (window.multiSelectedCount > 0 && window.multiSelectedSummary.whUnsaved.length > 0) {
                             wallpapers.batchSaveWallhaven(window.multiSelectedSummary.whUnsaved)
                             window.clearMultiSelect()
@@ -11370,6 +12225,7 @@ Item {
                         }
                     }
                     if (event.key === Qt.Key_F && !window.inHiddenView) {
+                        if (event.isAutoRepeat) { event.accepted = true; return }
                         if (window.multiSelectedCount > 0) {
                             const addFav = !(window.activeTab === "favorites" || window.multiSelectedSummary.allFav)
                             wallpapers.batchFavoriteItems(window.multiSelectedItems, addFav)
@@ -11736,17 +12592,17 @@ Item {
                                                     if (window.activeTab === "wallhaven")
                                                         return window.whHiddenView ? qsTr("Search hidden Wallhaven…") : qsTr("Search wallhaven")
                                                     if (window.activeTab === "gallery")
-                                                        return window.galleryFilter === "__hidden__" ? qsTr("Search hidden Gallery…") : qsTr("Search local folders…")
+                                                        return window.galleryFilter === "__hidden__" ? qsTr("Search hidden Gallery…") : qsTr("Search (f: res:4k w>=2560 -excl a|b)…")
                                                     if (window.activeTab === "we") {
                                                         if (wallpapers.weSubTab === "hidden")
                                                             return qsTr("Search hidden Wallpaper Engine…")
                                                         return wallpapers.weSubTab === "workshop"
                                                             ? (wallpapers.weWsAuthorId !== ""
-                                                                ? qsTr("Filter %1's wallpapers…").arg(wallpapers.weWsAuthorName || qsTr("author"))
+                                                                ? qsTr("Filter %1's wallpapers (res: -excl a|b)…").arg(wallpapers.weWsAuthorName || qsTr("author"))
                                                                 : qsTr("Search Steam Workshop or paste ID / profile URL…"))
-                                                            : qsTr("Search installed Wallpaper Engine…")
+                                                            : qsTr("Search WE (id: type: -excl a|b)…")
                                                     }
-                                                    if (window.activeTab === "favorites") return qsTr("Search all favorites…")
+                                                    if (window.activeTab === "favorites") return qsTr("Search favorites (f: res: type: -excl a|b)…")
                                                     return qsTr("Search…")
                                                 }
                                                 color: wallpapers.settings.tertiaryTextColor
@@ -12704,13 +13560,46 @@ Item {
                                                     onTapped: if (window.selectedItem) wallpapers.openInExplorer(window.selectedItem.openDir)
                                                 }
 
+                                                // Crop & Save Copy (Gallery & Wallhaven static images)
+                                                ActionPill {
+                                                    visible: window.selectedItem !== null
+                                                        && (window.selectedItem.kind === "static" || window.selectedItem.kind === "wallhaven")
+                                                        && !window.inHiddenView
+                                                    label: qsTr("Crop")
+                                                    onTapped: if (window.selectedItem) window.openCropForItem(window.selectedItem)
+                                                }
+
+                                                // Per-Wallpaper Matugen Palette Override toggle
+                                                ToolIconButton {
+                                                    readonly property bool hasOverride: {
+                                                        void wallpapers.theme.matugenOverridesRev
+                                                        const k = wallpapers.matugenOverrideKeyForItem(window.selectedItem)
+                                                        return k !== "" && wallpapers.theme.getMatugenOverride(k) !== null
+                                                    }
+                                                    visible: window.selectedItem !== null
+                                                        && (window.selectedItem.kind === "static" || window.selectedItem.kind === "wallhaven" || window.selectedItem.kind === "we")
+                                                        && !window.inHiddenView
+                                                    btnSize: 32
+                                                    glyph: wallpapers.theme.icons.palette
+                                                    active: window.matugenOverrideOpen || hasOverride
+                                                    tip: hasOverride ? qsTr("Custom Matugen palette override active (click to edit)") : qsTr("Customize Matugen palette for this wallpaper")
+                                                    onTapped: {
+                                                        window.matugenOverrideOpen = !window.matugenOverrideOpen
+                                                        if (window.matugenOverrideOpen)
+                                                            window.weSettingsOpen = false
+                                                    }
+                                                }
+
                                                 // Wallpaper Engine (Installed or Installed Workshop): Live Settings toggle
                                                 ActionPill {
                                                     visible: window.selectedWeProjectPath !== "" && !window.inHiddenView
                                                     glyph: wallpapers.theme.icons.controlCenter
                                                     label: qsTr("Settings")
                                                     active: window.weSettingsOpen
-                                                    onTapped: window.toggleWeSettingsDrawer()
+                                                    onTapped: {
+                                                        window.matugenOverrideOpen = false
+                                                        window.toggleWeSettingsDrawer()
+                                                    }
                                                 }
 
                                                 // Wallpaper Engine Workshop: Unsubscribe button (installed Workshop item or subscribed Discover item)
@@ -13002,6 +13891,266 @@ Item {
                                                             return tagPill.tagId > 0
                                                                 ? `${roleLabel} · id:${tagPill.tagId}`
                                                                 : roleLabel
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        // Row 2b: Missing Wallpaper Engine Dependency Warning Banner + One-Click Subscribe
+                                        Rectangle {
+                                            id: weDepWarnBanner
+                                            readonly property bool depMissing: wallpapers.isDependencyMissing(window.selectedItem)
+                                            readonly property string depId: (window.selectedItem && window.selectedItem.dependency) ? String(window.selectedItem.dependency) : ""
+                                            readonly property var depState: depId !== "" ? wallpapers.weWorkshopState(depId) : null
+                                            readonly property bool depBusy: depState !== null && (depState.downloading || depState.downloadPending || depState.busyAction === "subscribe")
+
+                                            visible: depMissing && depId !== ""
+                                            Layout.fillWidth: true
+                                            implicitHeight: depWarnRow.implicitHeight + 14
+                                            radius: 9
+                                            color: Qt.alpha("#F59E0B", wallpapers.dark ? 0.14 : 0.12)
+                                            border.width: 1
+                                            border.color: Qt.alpha("#F59E0B", 0.52)
+
+                                            RowLayout {
+                                                id: depWarnRow
+                                                anchors.fill: parent
+                                                anchors.leftMargin: 10
+                                                anchors.rightMargin: 8
+                                                spacing: 8
+
+                                                Text {
+                                                    text: wallpapers.theme.icons.alert
+                                                    color: "#FBBF24"
+                                                    font.family: wallpapers.theme.iconFontFamily
+                                                    font.pixelSize: 15 + wallpapers.theme.iconSizeAdjust
+                                                }
+
+                                                Text {
+                                                    Layout.fillWidth: true
+                                                    Layout.minimumWidth: 0
+                                                    elide: Text.ElideRight
+                                                    text: qsTr("Missing required Workshop dependency #%1 — subscribe so this wallpaper renders.").arg(weDepWarnBanner.depId)
+                                                    color: wallpapers.dark ? "#FDE68A" : "#92400E"
+                                                    font: wallpapers.settings.popupMicroFont
+                                                }
+
+                                                ActionPill {
+                                                    implicitHeight: 24
+                                                    primary: true
+                                                    glyph: wallpapers.theme.icons.download
+                                                    enabledBtn: !weDepWarnBanner.depBusy
+                                                    label: {
+                                                        const st = weDepWarnBanner.depState
+                                                        if (st && (st.downloading || st.downloadPending)) {
+                                                            const pct = Math.round((st.progress || 0) * 100)
+                                                            return pct > 0 ? qsTr("Downloading %1%").arg(pct) : qsTr("Downloading…")
+                                                        }
+                                                        if (st && st.busyAction === "subscribe")
+                                                            return qsTr("Subscribing…")
+                                                        return qsTr("Subscribe Dependency")
+                                                    }
+                                                    onTapped: {
+                                                        if (weDepWarnBanner.depId !== "")
+                                                            wallpapers.subscribeWeWorkshop(weDepWarnBanner.depId, false)
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        // Row 2c: Per-Wallpaper Matugen Palette Override Drawer
+                                        Rectangle {
+                                            id: matugenOverrideDrawer
+                                            readonly property string ovKey: wallpapers.matugenOverrideKeyForItem(window.selectedItem)
+                                            readonly property var curOv: {
+                                                void wallpapers.theme.matugenOverridesRev
+                                                return ovKey !== "" ? wallpapers.theme.getMatugenOverride(ovKey) : null
+                                            }
+                                            readonly property string curScheme: (curOv && curOv.scheme) ? curOv.scheme : ""
+                                            readonly property bool hasCustomContrast: curOv !== null && typeof curOv.contrast === "number"
+                                            readonly property real curContrast: hasCustomContrast ? curOv.contrast : Number(wallpapers.theme.matugenContrast || 0)
+                                            readonly property string curAccent: (curOv && curOv.accent) ? curOv.accent : ""
+
+                                            function applyOverridePatch(nextScheme, nextContrast, nextAccent) {
+                                                if (ovKey === "")
+                                                    return
+                                                const obj = {}
+                                                if (nextScheme && String(nextScheme).startsWith("scheme-"))
+                                                    obj.scheme = String(nextScheme)
+                                                if (typeof nextContrast === "number" && isFinite(nextContrast))
+                                                    obj.contrast = nextContrast
+                                                if (nextAccent && /^#[0-9a-fA-F]{6}$/.test(String(nextAccent).trim()))
+                                                    obj.accent = String(nextAccent).trim().toUpperCase()
+                                                wallpapers.theme.setMatugenOverride(ovKey, obj)
+                                                if (window.selectedIsCurrent) {
+                                                    const imgP = (window.selectedItem && window.selectedItem.kind === "we")
+                                                        ? (wallpapers.weActivePreviewPath || window.selectedItem.previewPath || "")
+                                                        : (window.selectedItem ? (window.selectedItem.path || "") : "")
+                                                    if (imgP !== "" && FileStore.exists(imgP))
+                                                        wallpapers.runMatugenForImage(imgP, ovKey)
+                                                    else
+                                                        wallpapers.syncCurrentPalette(true)
+                                                }
+                                            }
+
+                                            visible: window.matugenOverrideOpen && window.selectedItem !== null && ovKey !== ""
+                                            Layout.fillWidth: true
+                                            implicitHeight: visible ? (matOvCol.implicitHeight + 20) : 0
+                                            radius: 10
+                                            color: wallpapers.dark ? Qt.alpha("#0B0D14", 0.68) : Qt.alpha("#FFFFFF", 0.78)
+                                            border.width: 1
+                                            border.color: Qt.alpha(wallpapers.settings.accentColor, 0.36)
+                                            clip: true
+
+                                            ColumnLayout {
+                                                id: matOvCol
+                                                anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 10
+                                                spacing: 8
+
+                                                RowLayout {
+                                                    Layout.fillWidth: true
+                                                    spacing: 8
+                                                    Text {
+                                                        text: wallpapers.theme.icons.palette
+                                                        color: wallpapers.settings.accentColor
+                                                        font.family: wallpapers.theme.iconFontFamily
+                                                        font.pixelSize: 14 + wallpapers.theme.iconSizeAdjust
+                                                    }
+                                                    Text {
+                                                        text: qsTr("Per-Wallpaper Matugen Palette")
+                                                        color: wallpapers.settings.textColor
+                                                        font.family: wallpapers.settings.popupSmallFont.family
+                                                        font.pixelSize: 12; font.weight: 700
+                                                    }
+                                                    Rectangle {
+                                                        visible: matugenOverrideDrawer.curOv !== null
+                                                        Layout.preferredHeight: 18; Layout.preferredWidth: ovActTxt.implicitWidth + 10; radius: 9
+                                                        color: Qt.alpha(wallpapers.settings.accentColor, 0.22)
+                                                        Text { id: ovActTxt; anchors.centerIn: parent; text: qsTr("Override Active"); color: wallpapers.settings.accentColor; font: wallpapers.settings.popupMicroFont }
+                                                    }
+                                                    Item { Layout.fillWidth: true }
+                                                    ActionPill {
+                                                        visible: matugenOverrideDrawer.curOv !== null
+                                                        implicitHeight: 22; subtle: true; label: qsTr("Reset to Global")
+                                                        onTapped: {
+                                                            wallpapers.theme.clearMatugenOverride(matugenOverrideDrawer.ovKey)
+                                                            if (window.selectedIsCurrent)
+                                                                wallpapers.syncCurrentPalette(true)
+                                                            wallpapers.showToast(qsTr("Cleared wallpaper palette override"))
+                                                        }
+                                                    }
+                                                    ToolIconButton {
+                                                        btnSize: 22; glyph: wallpapers.theme.icons.close; tip: qsTr("Close")
+                                                        onTapped: window.matugenOverrideOpen = false
+                                                    }
+                                                }
+
+                                                // Scheme Override pills
+                                                Flow {
+                                                    Layout.fillWidth: true
+                                                    spacing: 5
+                                                    Repeater {
+                                                        model: [
+                                                            { id: "", label: qsTr("Global") },
+                                                            { id: "scheme-tonal-spot", label: qsTr("Tonal Spot") },
+                                                            { id: "scheme-expressive", label: qsTr("Expressive") },
+                                                            { id: "scheme-vibrant", label: qsTr("Vibrant") },
+                                                            { id: "scheme-content", label: qsTr("Content") },
+                                                            { id: "scheme-fidelity", label: qsTr("Fidelity") },
+                                                            { id: "scheme-rainbow", label: qsTr("Rainbow") },
+                                                            { id: "scheme-neutral", label: qsTr("Neutral") },
+                                                            { id: "scheme-monochrome", label: qsTr("Mono") }
+                                                        ]
+                                                        delegate: Rectangle {
+                                                            id: ovSchOpt; required property var modelData
+                                                            readonly property bool on: matugenOverrideDrawer.curScheme === modelData.id
+                                                            height: 22; width: ovSchTxt.implicitWidth + 12; radius: 6
+                                                            color: on ? wallpapers.settings.accentColor : ovSchH.containsMouse ? wallpapers.settings.hoverColor : wallpapers.settings.cardColor
+                                                            border.width: on ? 0 : 1; border.color: wallpapers.settings.cardBorderColor
+                                                            Text { id: ovSchTxt; anchors.centerIn: parent; text: ovSchOpt.modelData.label; color: ovSchOpt.on ? wallpapers.settings.textOnAccentColor : wallpapers.settings.textColor; font: wallpapers.settings.popupMicroFont }
+                                                            MouseArea {
+                                                                id: ovSchH; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                                                onClicked: matugenOverrideDrawer.applyOverridePatch(ovSchOpt.modelData.id, matugenOverrideDrawer.hasCustomContrast ? matugenOverrideDrawer.curContrast : null, matugenOverrideDrawer.curAccent)
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
+                                                // Contrast override slider
+                                                RowLayout {
+                                                    Layout.fillWidth: true
+                                                    spacing: 8
+                                                    Text { text: qsTr("Contrast"); color: wallpapers.settings.secondaryTextColor; font: wallpapers.settings.popupMicroFont }
+                                                    Slider {
+                                                        Layout.fillWidth: true; implicitHeight: 20; from: -10; to: 10; stepSize: 1
+                                                        value: Math.round(matugenOverrideDrawer.curContrast * 10)
+                                                        onMoved: matugenOverrideDrawer.applyOverridePatch(matugenOverrideDrawer.curScheme, Math.round(value) / 10.0, matugenOverrideDrawer.curAccent)
+                                                    }
+                                                    Text {
+                                                        Layout.preferredWidth: 46; horizontalAlignment: Text.AlignRight
+                                                        text: matugenOverrideDrawer.hasCustomContrast ? Number(matugenOverrideDrawer.curContrast).toFixed(1) : qsTr("Auto")
+                                                        color: wallpapers.settings.textColor; font: wallpapers.settings.popupMicroFont
+                                                    }
+                                                }
+
+                                                // Accent color override swatches + hex input
+                                                RowLayout {
+                                                    Layout.fillWidth: true
+                                                    spacing: 5
+                                                    Text { text: qsTr("Accent"); color: wallpapers.settings.secondaryTextColor; font: wallpapers.settings.popupMicroFont }
+
+                                                    Rectangle {
+                                                        height: 20; width: 38; radius: 5
+                                                        color: matugenOverrideDrawer.curAccent === "" ? wallpapers.settings.accentColor : wallpapers.settings.cardColor
+                                                        border.width: 1; border.color: wallpapers.settings.cardBorderColor
+                                                        Text { anchors.centerIn: parent; text: qsTr("Auto"); color: matugenOverrideDrawer.curAccent === "" ? wallpapers.settings.textOnAccentColor : wallpapers.settings.textColor; font: wallpapers.settings.popupMicroFont }
+                                                        MouseArea {
+                                                            anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                                            onClicked: matugenOverrideDrawer.applyOverridePatch(matugenOverrideDrawer.curScheme, matugenOverrideDrawer.hasCustomContrast ? matugenOverrideDrawer.curContrast : null, "")
+                                                        }
+                                                    }
+
+                                                    Repeater {
+                                                        model: {
+                                                            const base = ["#5EA0FF", "#F5C2E7", "#A6E3A1", "#FAB387", "#F38BA8", "#CBA6F7", "#74C7EC", "#F9E2AF"]
+                                                            const extra = (window.selectedItem && window.selectedItem.kind === "wallhaven" && Array.isArray(window.selectedItem.colors))
+                                                                ? window.selectedItem.colors.slice(0, 5) : []
+                                                            return extra.concat(base).slice(0, 10)
+                                                        }
+                                                        delegate: Rectangle {
+                                                            id: ovSw; required property string modelData
+                                                            readonly property string hexUp: String(modelData || "").toUpperCase()
+                                                            readonly property bool on: matugenOverrideDrawer.curAccent === hexUp
+                                                            width: 18; height: 18; radius: 9
+                                                            color: hexUp
+                                                            border.width: on ? 2 : 1
+                                                            border.color: on ? "#FFFFFF" : Qt.alpha("#FFFFFF", 0.28)
+                                                            MouseArea {
+                                                                anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                                                onClicked: matugenOverrideDrawer.applyOverridePatch(matugenOverrideDrawer.curScheme, matugenOverrideDrawer.hasCustomContrast ? matugenOverrideDrawer.curContrast : null, ovSw.hexUp)
+                                                            }
+                                                        }
+                                                    }
+
+                                                    Rectangle {
+                                                        Layout.preferredWidth: 74; Layout.preferredHeight: 22; radius: 5
+                                                        color: wallpapers.dark ? Qt.alpha("#000000", 0.32) : Qt.alpha("#000000", 0.05)
+                                                        border.width: 1; border.color: ovHexIn.activeFocus ? wallpapers.settings.accentColor : wallpapers.settings.cardBorderColor
+                                                        TextInput {
+                                                            id: ovHexIn
+                                                            anchors.fill: parent; anchors.leftMargin: 5; anchors.rightMargin: 5
+                                                            verticalAlignment: Text.AlignVCenter
+                                                            color: wallpapers.settings.textColor; font: wallpapers.settings.popupMicroFont
+                                                            text: matugenOverrideDrawer.curAccent
+                                                            selectByMouse: true; clip: true
+                                                            onEditingFinished: {
+                                                                let v = text.trim()
+                                                                if (v !== "" && !v.startsWith("#")) v = "#" + v
+                                                                if (/^#[0-9a-fA-F]{6}$/.test(v))
+                                                                    matugenOverrideDrawer.applyOverridePatch(matugenOverrideDrawer.curScheme, matugenOverrideDrawer.hasCustomContrast ? matugenOverrideDrawer.curContrast : null, v)
+                                                            }
+                                                            Text { anchors.verticalCenter: parent.verticalCenter; visible: parent.text === ""; text: "#RRGGBB"; color: wallpapers.settings.tertiaryTextColor; font: wallpapers.settings.popupMicroFont }
                                                         }
                                                     }
                                                 }
@@ -15532,7 +16681,7 @@ Item {
                                                                     id: weTabTxt
 
                                                                     anchors.centerIn: parent
-                                                                    text: weTabPill.modelData.label
+                                                                    text: `${weTabPill.modelData.label} ${window.weTypeFacetCounts[weTabPill.modelData.idx] || 0}`
                                                                     color: weTabPill.on ? wallpapers.settings.textColor : wallpapers.settings.tertiaryTextColor
                                                                     font.family: wallpapers.settings.popupMicroFont.family
                                                                     font.pixelSize: 11
@@ -16520,7 +17669,7 @@ Item {
                                                         id: favPillTxt
 
                                                         anchors.centerIn: parent
-                                                        text: favPill.modelData.label
+                                                        text: `${favPill.modelData.label} ${window.favFacetCounts[favPill.modelData.id] || 0}`
                                                         color: favPill.on ? wallpapers.settings.textColor : wallpapers.settings.secondaryTextColor
                                                         font.family: wallpapers.settings.popupMicroFont.family
                                                         font.pixelSize: 11
@@ -17289,6 +18438,32 @@ Item {
                                                     }
                                                 }
 
+                                                // Missing Wallpaper Engine Workshop Dependency badge
+                                                Rectangle {
+                                                    visible: cardCell.isWe && wallpapers.isDependencyMissing(cardCell.itemData)
+                                                    anchors.right: parent.right
+                                                    anchors.top: parent.top
+                                                    anchors.rightMargin: cardCell.isCurrent ? 25 : 4
+                                                    anchors.topMargin: 4
+                                                    height: 15
+                                                    width: depCardTxt.implicitWidth + 8
+                                                    radius: 4
+                                                    z: 3
+                                                    color: Qt.alpha("#92400E", 0.90)
+                                                    border.width: 1
+                                                    border.color: Qt.alpha("#FBBF24", 0.78)
+
+                                                    Text {
+                                                        id: depCardTxt
+                                                        anchors.centerIn: parent
+                                                        text: qsTr("⚠ Dep")
+                                                        color: "#FEF3C7"
+                                                        font.family: wallpapers.settings.popupMicroFont.family
+                                                        font.pixelSize: 9
+                                                        font.weight: 700
+                                                    }
+                                                }
+
                                                 // Active check badge
                                                 Rectangle {
                                                     visible: cardCell.isCurrent
@@ -17930,7 +19105,7 @@ Item {
                                                     : window.settingsSubTab === "selector"
                                                         ? qsTr("Choose your desktop wallpaper selector style from skwd-wall (Slices, Radial, Hex, Wall, Mosaic, or boxed Manager), geometry presets, and trigger.")
                                                         : window.settingsSubTab === "transitions"
-                                                            ? qsTr("All 50+ skwd-wall & skwd-paper transitions — subject-aware cutouts, all 9 sand particle physics styles, cinematic & organic shaders.")
+                                                            ? qsTr("All 65 GPU ShaderEffect transitions (skwd-wall v1.0.1 & skwd-paper) — hardware shaders, subject AI power/cache controls, and bulk library prep.")
                                                             : window.settingsSubTab === "we"
                                                                 ? qsTr("Live wallpaper library, frame-rate cap, graphics quality, and automatic pause rules.")
                                                                 : window.settingsSubTab === "accounts"
@@ -18182,6 +19357,38 @@ Item {
                                                         }
                                                     }
                                                     Text { Layout.preferredWidth: 44; horizontalAlignment: Text.AlignRight; text: Number(wallpapers.theme.matugenContrast || 0).toFixed(1); color: wallpapers.settings.textColor; font: wallpapers.settings.popupSmallFont }
+                                                }
+
+                                                // Per-Wallpaper Palette Overrides summary & reset
+                                                RowLayout {
+                                                    readonly property int ovCount: {
+                                                        void wallpapers.theme.matugenOverridesRev
+                                                        return Object.keys(wallpapers.theme.matugenOverrides || ({})).length
+                                                    }
+                                                    Layout.fillWidth: true
+                                                    spacing: 8
+
+                                                    Text {
+                                                        Layout.fillWidth: true
+                                                        text: parent.ovCount > 0
+                                                            ? qsTr("%1 per-wallpaper palette override(s) saved (edit via the palette icon in the wallpaper inspector).").arg(parent.ovCount)
+                                                            : qsTr("Tip: click the palette icon on any wallpaper in the inspector to customize its Matugen scheme or accent individually.")
+                                                        color: wallpapers.settings.tertiaryTextColor
+                                                        font: wallpapers.settings.popupMicroFont
+                                                        wrapMode: Text.WordWrap
+                                                    }
+
+                                                    ActionPill {
+                                                        visible: parent.ovCount > 0
+                                                        implicitHeight: 26
+                                                        subtle: true
+                                                        label: qsTr("Clear Overrides")
+                                                        onTapped: {
+                                                            wallpapers.theme.clearAllMatugenOverrides()
+                                                            wallpapers.syncCurrentPalette(true)
+                                                            wallpapers.showToast(qsTr("Cleared all per-wallpaper palette overrides"))
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -18531,12 +19738,169 @@ Item {
                                     }
 
                                     // ═══════════════════════════════════════════════════
-                                    // 3) DESKTOP VIEW STYLE (ALL skwd-wall Selector Modes)
+                                    // 3) DESKTOP VIEW STYLE (ALL skwd-wall Selector Modes & Per-Display Overview)
                                     // ═══════════════════════════════════════════════════
                                     ColumnLayout {
                                         Layout.fillWidth: true
                                         visible: window.settingsSubTab === "selector"
                                         spacing: 12
+
+                                        // Per-Display Overview & Monitor Lock Card
+                                        Rectangle {
+                                            Layout.fillWidth: true
+                                            implicitHeight: dispOvCol.implicitHeight + 28
+                                            radius: 12
+                                            color: wallpapers.settings.cardColor
+                                            border.width: 1
+                                            border.color: wallpapers.settings.cardBorderColor
+
+                                            ColumnLayout {
+                                                id: dispOvCol
+                                                anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 14
+                                                spacing: 10
+
+                                                RowLayout {
+                                                    Layout.fillWidth: true
+                                                    spacing: 8
+                                                    ColumnLayout {
+                                                        Layout.fillWidth: true; spacing: 2
+                                                        Text { text: qsTr("Displays & Monitor Lock"); color: wallpapers.settings.textColor; font: wallpapers.settings.popupTitleFont }
+                                                        Text {
+                                                            Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                                            text: qsTr("Lock any display to protect its wallpaper during All-Display switches, or pick a target display for Desktop Quick Preview.")
+                                                            color: wallpapers.settings.secondaryTextColor; font: wallpapers.settings.popupMicroFont
+                                                        }
+                                                    }
+                                                    ActionPill {
+                                                        visible: wallpapers.pickerTargetMonitor >= 0
+                                                        implicitHeight: 26
+                                                        label: qsTr("Target All Unlocked")
+                                                        onTapped: wallpapers.setPickerTargetMonitor(-1)
+                                                    }
+                                                }
+
+                                                GridLayout {
+                                                    Layout.fillWidth: true
+                                                    columns: Math.min(3, Math.max(1, dispRepeater.count))
+                                                    columnSpacing: 10
+                                                    rowSpacing: 10
+
+                                                    Repeater {
+                                                        id: dispRepeater
+                                                        model: {
+                                                            void wallpapers.lockedMonitorsRev
+                                                            void wallpapers.monitorWallpapersRev
+                                                            void wallpapers.stateRev
+                                                            void wallpapers.pickerTargetMonitor
+                                                            return wallpapers.displayInfoList()
+                                                        }
+
+                                                        delegate: Rectangle {
+                                                            id: dispCard
+                                                            required property var modelData
+                                                            readonly property var wpInfo: modelData.wallpaper
+                                                            readonly property string wpPrevUrl: (wpInfo && wpInfo.previewPath && FileStore.exists(wpInfo.previewPath))
+                                                                ? wallpapers.pathToFileUrl(wpInfo.previewPath) : ""
+
+                                                            Layout.fillWidth: true
+                                                            implicitHeight: dispCardCol.implicitHeight + 18
+                                                            radius: 10
+                                                            color: wallpapers.dark ? Qt.alpha("#000000", 0.24) : Qt.alpha("#000000", 0.04)
+                                                            border.width: modelData.locked || modelData.targeted ? 1.5 : 1
+                                                            border.color: modelData.locked
+                                                                ? Qt.alpha("#F59E0B", 0.70)
+                                                                : (modelData.targeted ? wallpapers.settings.accentColor : wallpapers.settings.cardBorderColor)
+
+                                                            ColumnLayout {
+                                                                id: dispCardCol
+                                                                anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 9
+                                                                spacing: 8
+
+                                                                // Monitor Thumbnail Preview
+                                                                Rectangle {
+                                                                    Layout.fillWidth: true
+                                                                    Layout.preferredHeight: 88
+                                                                    radius: 7
+                                                                    color: Qt.alpha("#06080E", 0.70)
+                                                                    clip: true
+                                                                    border.width: 1
+                                                                    border.color: Qt.alpha("#FFFFFF", 0.10)
+
+                                                                    Image {
+                                                                        anchors.fill: parent
+                                                                        visible: dispCard.wpPrevUrl !== ""
+                                                                        source: dispCard.wpPrevUrl
+                                                                        fillMode: Image.PreserveAspectCrop
+                                                                        asynchronous: true
+                                                                        smooth: true
+                                                                    }
+
+                                                                    Rectangle {
+                                                                        visible: dispCard.modelData.locked
+                                                                        anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 6
+                                                                        height: 20; width: lckBdgTxt.implicitWidth + 12; radius: 10
+                                                                        color: Qt.alpha("#92400E", 0.92)
+                                                                        border.width: 1; border.color: "#FBBF24"
+                                                                        Text { id: lckBdgTxt; anchors.centerIn: parent; text: qsTr("🔒 Locked"); color: "#FEF3C7"; font: wallpapers.settings.popupMicroFont }
+                                                                    }
+
+                                                                    Rectangle {
+                                                                        anchors.left: parent.left; anchors.bottom: parent.bottom; anchors.margins: 6
+                                                                        height: 18; width: monResTxt.implicitWidth + 10; radius: 5
+                                                                        color: Qt.alpha("#090C14", 0.80)
+                                                                        Text {
+                                                                            id: monResTxt; anchors.centerIn: parent
+                                                                            text: `${dispCard.modelData.width}×${dispCard.modelData.height} · ${dispCard.modelData.scalePct}%`
+                                                                            color: "#FFFFFF"; font.pixelSize: 10; font.weight: 600
+                                                                        }
+                                                                    }
+                                                                }
+
+                                                                ColumnLayout {
+                                                                    Layout.fillWidth: true; spacing: 1
+                                                                    Text {
+                                                                        Layout.fillWidth: true; elide: Text.ElideRight
+                                                                        text: dispCard.modelData.primary
+                                                                            ? qsTr("Display %1 · Primary").arg(dispCard.modelData.index + 1)
+                                                                            : qsTr("Display %1").arg(dispCard.modelData.index + 1)
+                                                                        color: wallpapers.settings.textColor
+                                                                        font.family: wallpapers.settings.popupSmallFont.family; font.pixelSize: 12; font.weight: 700
+                                                                    }
+                                                                    Text {
+                                                                        Layout.fillWidth: true; elide: Text.ElideRight
+                                                                        text: (dispCard.wpInfo && dispCard.wpInfo.title) ? dispCard.wpInfo.title : dispCard.modelData.name
+                                                                        color: wallpapers.settings.tertiaryTextColor
+                                                                        font: wallpapers.settings.popupMicroFont
+                                                                    }
+                                                                }
+
+                                                                RowLayout {
+                                                                    Layout.fillWidth: true
+                                                                    spacing: 6
+
+                                                                    ActionPill {
+                                                                        Layout.fillWidth: true
+                                                                        implicitHeight: 26
+                                                                        glyph: wallpapers.theme.icons.lock
+                                                                        active: dispCard.modelData.locked
+                                                                        label: dispCard.modelData.locked ? qsTr("Unlock") : qsTr("Lock")
+                                                                        onTapped: wallpapers.toggleMonitorLock(dispCard.modelData.index)
+                                                                    }
+
+                                                                    ActionPill {
+                                                                        Layout.fillWidth: true
+                                                                        implicitHeight: 26
+                                                                        primary: dispCard.modelData.targeted
+                                                                        label: dispCard.modelData.targeted ? qsTr("Targeted") : qsTr("Target")
+                                                                        onTapped: wallpapers.setPickerTargetMonitor(dispCard.modelData.targeted ? -1 : dispCard.modelData.index)
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
 
                                         // Desktop Selector Mode & Presets Card
                                         Rectangle {
@@ -19119,7 +20483,219 @@ Item {
                                             }
                                         }
 
-                                        // Categorized cards for ALL 50+ skwd-wall & skwd-paper transitions
+                                        // Subject AI Engine, Power Guard, Cache Cap & Bulk Prepare Library Card
+                                        Rectangle {
+                                            Layout.fillWidth: true
+                                            implicitHeight: subjAiCol.implicitHeight + 28
+                                            radius: 12
+                                            color: wallpapers.settings.cardColor
+                                            border.width: 1
+                                            border.color: wallpapers.subjectFallbackNotice !== ""
+                                                ? Qt.alpha("#F59E0B", 0.55)
+                                                : wallpapers.settings.cardBorderColor
+
+                                            ColumnLayout {
+                                                id: subjAiCol
+                                                anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 14
+                                                spacing: 10
+
+                                                RowLayout {
+                                                    Layout.fillWidth: true
+                                                    spacing: 8
+                                                    ColumnLayout {
+                                                        Layout.fillWidth: true; spacing: 2
+                                                        Text { text: qsTr("Subject AI Engine, Power & Cache"); color: wallpapers.settings.textColor; font: wallpapers.settings.popupTitleFont }
+                                                        Text {
+                                                            Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                                            text: {
+                                                                const dev = wallpapers.subjectActiveDeviceName !== "" ? wallpapers.subjectActiveDeviceName : wallpapers.subjectDevicePref.toUpperCase()
+                                                                const pwr = wallpapers.subjectOnBattery
+                                                                    ? (wallpapers.subjectBatteryPercent >= 0 ? qsTr("On Battery (%1%)").arg(wallpapers.subjectBatteryPercent) : qsTr("On Battery"))
+                                                                    : qsTr("AC Power")
+                                                                const c = wallpapers.subjectCacheStats || {}
+                                                                return qsTr("Active: %1  ·  %2  ·  Cache: %3 items (%4 MB)").arg(dev).arg(pwr).arg(c.items || 0).arg(c.mb || 0)
+                                                            }
+                                                            color: wallpapers.settings.secondaryTextColor
+                                                            font: wallpapers.settings.popupMicroFont
+                                                        }
+                                                    }
+                                                    ActionPill {
+                                                        implicitHeight: 26
+                                                        subtle: true
+                                                        glyph: wallpapers.theme.icons.refresh
+                                                        label: qsTr("Refresh")
+                                                        onTapped: wallpapers.refreshSubjectStatus()
+                                                    }
+                                                }
+
+                                                // Fallback Notice Banner (visible if GPU fell back to CPU/lightweight model)
+                                                Rectangle {
+                                                    visible: wallpapers.subjectFallbackNotice !== ""
+                                                    Layout.fillWidth: true
+                                                    implicitHeight: fbNoticeTxt.implicitHeight + 12
+                                                    radius: 8
+                                                    color: Qt.alpha("#F59E0B", 0.14)
+                                                    border.width: 1
+                                                    border.color: Qt.alpha("#F59E0B", 0.50)
+                                                    Text {
+                                                        id: fbNoticeTxt
+                                                        anchors.fill: parent; anchors.margins: 6
+                                                        wrapMode: Text.WordWrap
+                                                        text: qsTr("⚠ %1").arg(wallpapers.subjectFallbackNotice)
+                                                        color: wallpapers.dark ? "#FDE68A" : "#92400E"
+                                                        font: wallpapers.settings.popupMicroFont
+                                                    }
+                                                }
+
+                                                // Compute Device Override
+                                                ColumnLayout {
+                                                    Layout.fillWidth: true; spacing: 5
+                                                    Text {
+                                                        text: {
+                                                            const adps = wallpapers.subjectAdapters || []
+                                                            if (adps.length > 0)
+                                                                return qsTr("Compute device (%1)").arg(adps.map(a => `${a.name} ${a.vramMB}MB`).join(" · "))
+                                                            return qsTr("Compute device (Auto prefers iGPU on battery for hybrid laptops)")
+                                                        }
+                                                        color: wallpapers.settings.secondaryTextColor
+                                                        font: wallpapers.settings.popupMicroFont
+                                                        elide: Text.ElideRight; Layout.fillWidth: true
+                                                    }
+                                                    Flow {
+                                                        Layout.fillWidth: true; spacing: 6
+                                                        Repeater {
+                                                            model: [
+                                                                { id: "auto", label: qsTr("Auto (Battery-Smart)") },
+                                                                { id: "dgpu", label: qsTr("Dedicated GPU") },
+                                                                { id: "igpu", label: qsTr("Integrated GPU") },
+                                                                { id: "cpu", label: qsTr("CPU Only") }
+                                                            ]
+                                                            delegate: Rectangle {
+                                                                id: devOpt; required property var modelData
+                                                                readonly property bool on: wallpapers.subjectDevicePref === modelData.id
+                                                                height: 26; width: devOptTxt.implicitWidth + 16; radius: 7
+                                                                color: on ? wallpapers.settings.accentColor : devOptH.containsMouse ? wallpapers.settings.hoverColor : wallpapers.settings.cardColor
+                                                                border.width: on ? 0 : 1; border.color: wallpapers.settings.cardBorderColor
+                                                                Text { id: devOptTxt; anchors.centerIn: parent; text: devOpt.modelData.label; color: devOpt.on ? wallpapers.settings.textOnAccentColor : wallpapers.settings.textColor; font: wallpapers.settings.popupMicroFont }
+                                                                MouseArea {
+                                                                    id: devOptH; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                                                    onClicked: wallpapers.updateSubjectConfig({ devicePref: devOpt.modelData.id })
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
+                                                // Battery Guard Toggle
+                                                RowLayout {
+                                                    Layout.fillWidth: true; spacing: 10
+                                                    ColumnLayout {
+                                                        Layout.fillWidth: true; spacing: 1
+                                                        Text { text: qsTr("Pause background prewarm on battery"); color: wallpapers.settings.textColor; font: wallpapers.settings.popupSmallFont }
+                                                        Text { text: qsTr("Skips speculative neighbor AI cutouts on battery; active clicks still animate normally."); color: wallpapers.settings.tertiaryTextColor; font: wallpapers.settings.popupMicroFont; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                                                    }
+                                                    AccentSwitch {
+                                                        checked: wallpapers.subjectPauseOnBattery
+                                                        onToggled: v => wallpapers.updateSubjectConfig({ pausePrewarmOnBattery: v })
+                                                    }
+                                                }
+
+                                                // Configurable Subject Cache Cap
+                                                RowLayout {
+                                                    Layout.fillWidth: true; spacing: 8
+                                                    Text { Layout.fillWidth: true; text: qsTr("Subject cache limit"); color: wallpapers.settings.secondaryTextColor; font: wallpapers.settings.popupSmallFont }
+                                                    Row {
+                                                        spacing: 5
+                                                        Repeater {
+                                                            model: [
+                                                                { items: 64, mb: 64, label: "64 · 64 MB" },
+                                                                { items: 128, mb: 128, label: "128 · 128 MB" },
+                                                                { items: 256, mb: 256, label: "256 · 256 MB" },
+                                                                { items: 512, mb: 512, label: "512 · 512 MB" }
+                                                            ]
+                                                            delegate: Rectangle {
+                                                                id: capOpt; required property var modelData
+                                                                readonly property bool on: wallpapers.subjectCacheMaxItems === modelData.items && wallpapers.subjectCacheMaxMB === modelData.mb
+                                                                height: 26; width: capOptTxt.implicitWidth + 14; radius: 7
+                                                                color: on ? wallpapers.settings.accentColor : capOptH.containsMouse ? wallpapers.settings.hoverColor : wallpapers.settings.cardColor
+                                                                border.width: on ? 0 : 1; border.color: wallpapers.settings.cardBorderColor
+                                                                Text { id: capOptTxt; anchors.centerIn: parent; text: capOpt.modelData.label; color: capOpt.on ? wallpapers.settings.textOnAccentColor : wallpapers.settings.textColor; font: wallpapers.settings.popupMicroFont }
+                                                                MouseArea {
+                                                                    id: capOptH; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                                                    onClicked: wallpapers.updateSubjectConfig({ cacheMaxItems: capOpt.modelData.items, cacheMaxMB: capOpt.modelData.mb })
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
+                                                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: wallpapers.settings.dividerColor }
+
+                                                // Bulk Prepare Library Row + Live Progress Bar
+                                                RowLayout {
+                                                    Layout.fillWidth: true; spacing: 8
+                                                    ColumnLayout {
+                                                        Layout.fillWidth: true; spacing: 2
+                                                        Text { text: qsTr("Bulk Prepare Library"); color: wallpapers.settings.textColor; font: wallpapers.settings.popupSmallFont }
+                                                        Text {
+                                                            Layout.fillWidth: true; elide: Text.ElideRight
+                                                            text: {
+                                                                const b = wallpapers.subjectBulkState || {}
+                                                                if (b.running)
+                                                                    return qsTr("%1/%2 · %3 new · %4 cached · %5").arg(b.done || 0).arg(b.total || 0).arg(b.prepared || 0).arg(b.cached || 0).arg(b.currentTitle || "")
+                                                                if ((b.done || 0) > 0) {
+                                                                    const sr = b.skipReasons || {}
+                                                                    return qsTr("Last run: %1 new · %2 cached · %3 skipped (%4 battery, %5 flat)").arg(b.prepared || 0).arg(b.cached || 0).arg(b.skipped || 0).arg(sr.battery || 0).arg(sr.flat_no_subject || 0)
+                                                                }
+                                                                return qsTr("Pre-compute subject masks & sketches for Gallery + Wallpaper Engine so every click starts in <15ms.")
+                                                            }
+                                                            color: wallpapers.settings.tertiaryTextColor
+                                                            font: wallpapers.settings.popupMicroFont
+                                                        }
+                                                    }
+
+                                                    ActionPill {
+                                                        visible: !(wallpapers.subjectBulkState && wallpapers.subjectBulkState.running)
+                                                        primary: true
+                                                        implicitHeight: 28
+                                                        label: qsTr("Prepare Library")
+                                                        onTapped: wallpapers.startBulkPrepareLibrary(false)
+                                                    }
+
+                                                    ActionPill {
+                                                        visible: !(wallpapers.subjectBulkState && wallpapers.subjectBulkState.running) && wallpapers.subjectOnBattery && wallpapers.subjectPauseOnBattery
+                                                        implicitHeight: 28
+                                                        subtle: true
+                                                        label: qsTr("Run on Battery")
+                                                        onTapped: wallpapers.startBulkPrepareLibrary(true)
+                                                    }
+
+                                                    ActionPill {
+                                                        visible: !!(wallpapers.subjectBulkState && wallpapers.subjectBulkState.running)
+                                                        implicitHeight: 28
+                                                        label: qsTr("Cancel")
+                                                        onTapped: wallpapers.cancelBulkPrepareLibrary()
+                                                    }
+                                                }
+
+                                                Rectangle {
+                                                    visible: !!(wallpapers.subjectBulkState && wallpapers.subjectBulkState.running)
+                                                    Layout.fillWidth: true
+                                                    Layout.preferredHeight: 6
+                                                    radius: 3
+                                                    color: wallpapers.dark ? Qt.alpha("#FFFFFF", 0.10) : Qt.alpha("#000000", 0.10)
+                                                    Rectangle {
+                                                        anchors.left: parent.left; anchors.top: parent.top; anchors.bottom: parent.bottom
+                                                        radius: 3
+                                                        width: parent.width * Math.max(0.02, Math.min(1.0, (wallpapers.subjectBulkState.total > 0) ? (wallpapers.subjectBulkState.done / wallpapers.subjectBulkState.total) : 0))
+                                                        color: wallpapers.settings.accentColor
+                                                        Behavior on width { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        // Categorized cards for ALL 65 skwd-wall & skwd-paper transitions
                                         Repeater {
                                             model: wallpapers.transitionGroups
 
@@ -20561,6 +22137,21 @@ Item {
                         mediaCtrl.pwActiveTag = tag
                         mediaCtrl.pwFetchPosts(0, false)
                     }
+                    onCropRequested: (rawUrl, suggestedName, referer) => {
+                        cropModal.openRemote(rawUrl, suggestedName, referer)
+                    }
+                }
+
+                // ── CROP & SAVE COPY MODAL (Gallery / Wallhaven / Danbooru / Pawchive) ──
+                CropModal {
+                    id: cropModal
+                    anchors.fill: parent
+                    anchors.margins: 1
+                    z: 35
+                    wallpapers: wallpapers
+                    mediaCtrl: mediaCtrl
+                    onCloseRequested: keyScope.forceActiveFocus()
+                    onCropSaved: () => library.refresh()
                 }
 
                 // ── GLOBAL MOUSE BACK (XButton1) & FORWARD (XButton2) HANDLER ──
@@ -20656,6 +22247,29 @@ Item {
                             onChosen: {
                                 ctxMenu.close()
                                 window.applyItem(ctxMenu.item, -1)
+                            }
+                        }
+
+                        CtxRow {
+                            visible: ctxMenu.item.kind === "we" && wallpapers.isDependencyMissing(ctxMenu.item)
+                            label: qsTr("Subscribe Missing Dependency (#%1)").arg(ctxMenu.item.dependency || "")
+                            glyph: wallpapers.theme.icons.download
+                            onChosen: {
+                                const dep = String(ctxMenu.item.dependency || "")
+                                ctxMenu.close()
+                                if (dep !== "")
+                                    wallpapers.subscribeWeWorkshop(dep, false)
+                            }
+                        }
+
+                        CtxRow {
+                            visible: ctxMenu.item.kind === "static" || ctxMenu.item.kind === "wallhaven"
+                            label: qsTr("Crop & Save Copy…")
+                            glyph: wallpapers.theme.icons.wallpaper
+                            onChosen: {
+                                const it = ctxMenu.item
+                                ctxMenu.close()
+                                window.openCropForItem(it)
                             }
                         }
 
