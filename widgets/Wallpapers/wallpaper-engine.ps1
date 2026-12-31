@@ -36,6 +36,7 @@ param(
     [switch]$Close,
     [string]$GetProperties = "",
     [string]$ApplyProperties = "",
+    [string]$Project = "",
     [string]$Control = "",
     [switch]$GetGlobalSettings,
     [string]$SetGlobalSettings = "",
@@ -540,7 +541,11 @@ function Get-WeUserConfigEntry($Cfg) {
     $curEntry = $null
     if ($env:USERNAME -and $Cfg.PSObject.Properties[$env:USERNAME]) {
         $curEntry = $Cfg.($env:USERNAME)
-        if (Test-WeProfileHasSelected $curEntry) {
+        # Wallpaper Engine keys config.json by Windows username: if the current
+        # user's profile has a valid general.user section, always use it (even
+        # when its selectedwallpapers is empty under static intent) rather than
+        # falling through to another Windows user's stale profile.
+        if ($curEntry -and $curEntry.general -and $curEntry.general.user) {
             return $curEntry
         }
     }
@@ -560,6 +565,28 @@ function Get-WeUserConfigEntry($Cfg) {
         }
     }
     return $null
+}
+
+function Get-WeUserConfigKey($Cfg) {
+    if (-not $Cfg) { return "" }
+    if ($env:USERNAME -and $Cfg.PSObject.Properties[$env:USERNAME]) {
+        $cur = $Cfg.($env:USERNAME)
+        if ($cur -and $cur.general -and $cur.general.user) { return [string]$env:USERNAME }
+    }
+    foreach ($prop in $Cfg.PSObject.Properties) {
+        if ($prop.Name -eq '?installdirectory') { continue }
+        if ($prop.Value -and $prop.Value.general -and (Test-WeProfileHasSelected $prop.Value)) {
+            return [string]$prop.Name
+        }
+    }
+    if ($env:USERNAME -and $Cfg.PSObject.Properties[$env:USERNAME] -and $Cfg.($env:USERNAME).general) {
+        return [string]$env:USERNAME
+    }
+    foreach ($prop in $Cfg.PSObject.Properties) {
+        if ($prop.Name -eq '?installdirectory') { continue }
+        if ($prop.Value -and $prop.Value.general) { return [string]$prop.Name }
+    }
+    return ""
 }
 
 function Test-WeBrowseTransitionDisabled([string]$TransVal) {
@@ -716,58 +743,140 @@ function Get-GlobalSettingsObj([string]$ConfigPath, $ParsedConfig = $null) {
     return $defaults
 }
 
-function Set-WeAutostartValue([string]$ConfigPath, [bool]$Value) {
-    if (-not $ConfigPath -or -not (Test-Path -LiteralPath $ConfigPath)) { return $false }
+function Save-WeConfigJson($Cfg, [string]$ConfigPath) {
+    if (-not $Cfg -or -not $ConfigPath) { return $false }
+    $tmpCfg = "$ConfigPath.$PID.tmp"
     try {
-        Copy-Item -LiteralPath $ConfigPath -Destination ($ConfigPath + ".yasb.bak") -Force
-        $raw = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8)
-        $cfg = $raw | ConvertFrom-Json
+        if (Test-Path -LiteralPath $ConfigPath) {
+            Copy-Item -LiteralPath $ConfigPath -Destination ($ConfigPath + ".yasb.bak") -Force
+        }
+        # Depth 100 preserves deeply nested wproperties/playlists (observed depth >= 8)
+        $outJson = $Cfg | ConvertTo-Json -Depth 100
+        if (-not $outJson -or $outJson.Length -lt 2) { return $false }
+        [System.IO.File]::WriteAllText($tmpCfg, $outJson, [System.Text.UTF8Encoding]::new($false))
+        Move-Item -LiteralPath $tmpCfg -Destination $ConfigPath -Force -ErrorAction Stop
+        return $true
+    } catch {
+        return $false
+    } finally {
+        if (Test-Path -LiteralPath $tmpCfg) {
+            Remove-Item -LiteralPath $tmpCfg -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Test-WeConfigHasSelectedWallpapers([string]$ConfigPath, $ParsedConfig = $null) {
+    if (-not $ParsedConfig -and (-not $ConfigPath -or -not (Test-Path -LiteralPath $ConfigPath))) { return $false }
+    try {
+        $cfg = if ($null -ne $ParsedConfig) { $ParsedConfig } else { ([System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json) }
         $userEntry = Get-WeUserConfigEntry $cfg
-        if (-not $userEntry -or -not $userEntry.general -or -not $userEntry.general.user) { return $false }
-        $u = $userEntry.general.user
-        if ($u.PSObject.Properties["autostart"]) {
-            $u.autostart = $Value
-        } else {
-            $u | Add-Member -NotePropertyName autostart -NotePropertyValue $Value -Force
-        }
-        $outJson = $cfg | ConvertTo-Json -Depth 16
-        $tmpCfg = "$ConfigPath.$PID.tmp"
-        try {
-            [System.IO.File]::WriteAllText($tmpCfg, $outJson, [System.Text.UTF8Encoding]::new($false))
-            Move-Item -LiteralPath $tmpCfg -Destination $ConfigPath -Force -ErrorAction Stop
-            return $true
-        } finally {
-            if (Test-Path -LiteralPath $tmpCfg) {
-                Remove-Item -LiteralPath $tmpCfg -Force -ErrorAction SilentlyContinue
-            }
-        }
+        return (Test-WeProfileHasSelected $userEntry)
     } catch {
         return $false
     }
 }
 
+function Set-WeAutostartValue([string]$ConfigPath, [bool]$Value, [switch]$ClearSelected) {
+    if (-not $ConfigPath -or -not (Test-Path -LiteralPath $ConfigPath)) { return $false }
+    try {
+        $raw = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8)
+        $cfg = $raw | ConvertFrom-Json
+        $userEntry = Get-WeUserConfigEntry $cfg
+        if (-not $userEntry -or -not $userEntry.general -or -not $userEntry.general.user) { return $false }
+        $u = $userEntry.general.user
+        Set-JsonProp $u "autostart" $Value
+        if ($ClearSelected) {
+            if (-not $userEntry.general.PSObject.Properties["wallpaperconfig"] -or $null -eq $userEntry.general.wallpaperconfig) {
+                Set-JsonProp $userEntry.general "wallpaperconfig" ([PSCustomObject]@{ selectedwallpapers = ([PSCustomObject]@{}) })
+            } else {
+                Set-JsonProp $userEntry.general.wallpaperconfig "selectedwallpapers" ([PSCustomObject]@{})
+            }
+        }
+        return (Save-WeConfigJson $cfg $ConfigPath)
+    } catch {
+        return $false
+    }
+}
+
+function Test-IsLastIntentWe {
+    try {
+        $intentFile = Join-Path $env:LOCALAPPDATA "YASB\data\Wallpapers\last_wallpaper_intent.json"
+        if (Test-Path -LiteralPath $intentFile) {
+            $intentObj = [System.IO.File]::ReadAllText($intentFile, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+            if ($intentObj -and $intentObj.kind -eq "we") { return $true }
+        }
+    } catch {}
+    return $false
+}
+
 function Stop-WeProcess {
-    # Graceful only: WM_CLOSE + bounded poll for a clean exit (WE flushes
-    # its config and clears faultyShutdown). Never force-kills — a force
-    # kill marks WE faulty and the service relaunches it in -safe mode,
-    # which is exactly the boot "crash" state this must avoid. Returns
-    # $true when WE is gone (or was never running).
+    # Graceful only: post WM_CLOSE to WPEEventWindow (WPETrayWindow ignores
+    # WM_CLOSE and tray-only WE has MainWindowHandle == 0). WE exits cleanly,
+    # flushes config.json, and resets HKCU\Software\WallpaperEngine\faultyShutdown
+    # to 0 so the service does not relaunch it in -safe mode. Never force-kills.
     $procs = @(Get-Process -Name "wallpaper64", "wallpaper32" -ErrorAction SilentlyContinue)
     if ($procs.Count -eq 0) { return $true }
-    $sentClose = $false
-    foreach ($proc in $procs) {
+
+    # Fast path (~30ms): native we-steam-bridge.exe exit-we
+    $fastBridge = Join-Path $env:LOCALAPPDATA "YASB\data\Wallpapers\we-steam-bridge.exe"
+    if (Test-Path -LiteralPath $fastBridge) {
         try {
-            if ($proc.CloseMainWindow()) { $sentClose = $true }
+            $out = & $fastBridge exit-we --timeout 3500 2>$null
+            if ($out) {
+                $res = ($out -join "`n") | ConvertFrom-Json
+                if ($res -and $res.ok -and [bool]$res.exited) { return $true }
+            }
         } catch {}
-    }
-    # Tray-only WE has MainWindowHandle == 0 so CloseMainWindow() returns $false;
-    # avoid burning 2.6s waiting for a message that was never delivered.
-    if (-not $sentClose) { return $false }
-    for ($i = 0; $i -lt 13; $i++) {
         if (-not (Get-Process -Name "wallpaper64", "wallpaper32" -ErrorAction SilentlyContinue)) { return $true }
-        Start-Sleep -Milliseconds 200
     }
-    return $false
+
+    if (-not ("YasbWpeCloser" -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class YasbWpeCloser {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr FindWindowW(string lpClassName, string lpWindowName);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+    public static bool PostEventWindowClose() {
+        IntPtr h = FindWindowW("WPEEventWindow", null);
+        if (h == IntPtr.Zero) return false;
+        return PostMessageW(h, 0x0010U, IntPtr.Zero, IntPtr.Zero);
+    }
+}
+"@ -ErrorAction SilentlyContinue
+    }
+
+    $sentClose = $false
+    try {
+        if ("YasbWpeCloser" -as [type]) {
+            $sentClose = [bool][YasbWpeCloser]::PostEventWindowClose()
+        }
+    } catch {}
+    if (-not $sentClose) {
+        foreach ($proc in $procs) {
+            try {
+                if ($proc.CloseMainWindow()) { $sentClose = $true }
+            } catch {}
+        }
+    }
+    for ($i = 0; $i -lt 35; $i++) {
+        if (-not (Get-Process -Name "wallpaper64", "wallpaper32" -ErrorAction SilentlyContinue)) {
+            Start-Sleep -Milliseconds 120
+            return $true
+        }
+        if ((-not $sentClose -or $i -eq 9 -or $i -eq 18) -and ("YasbWpeCloser" -as [type])) {
+            try {
+                if ([YasbWpeCloser]::PostEventWindowClose()) { $sentClose = $true }
+            } catch {}
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    return [bool](-not (Get-Process -Name "wallpaper64", "wallpaper32" -ErrorAction SilentlyContinue))
 }
 
 function Reset-WeFaultyShutdown {
@@ -805,11 +914,15 @@ function Get-ActiveWeFromConfig([string]$ConfigPath, $ParsedConfig = $null) {
     try {
         $cfg = if ($null -ne $ParsedConfig) { $ParsedConfig } else { ([System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json) }
         $userEntry = Get-WeUserConfigEntry $cfg
-        $sel = if ($userEntry) { $userEntry.general.wallpaperconfig.selectedwallpapers } else { $null }
-        if (-not $sel -or -not ($sel.PSObject.Properties | Where-Object { $_.Value -and $_.Value.file })) {
+        $sel = if ($userEntry -and $userEntry.general -and $userEntry.general.wallpaperconfig) {
+            $userEntry.general.wallpaperconfig.selectedwallpapers
+        } else { $null }
+        if (-not $userEntry) {
             foreach ($prop in $cfg.PSObject.Properties) {
                 if ($prop.Name -eq '?installdirectory') { continue }
-                $candSel = $prop.Value.general.wallpaperconfig.selectedwallpapers
+                $candSel = if ($prop.Value -and $prop.Value.general -and $prop.Value.general.wallpaperconfig) {
+                    $prop.Value.general.wallpaperconfig.selectedwallpapers
+                } else { $null }
                 if ($candSel -and ($candSel.PSObject.Properties | Where-Object { $_.Value -and $_.Value.file })) {
                     $sel = $candSel
                     break
@@ -1117,45 +1230,91 @@ if ($SetAutostart -ne "") {
         return
     }
     $desired = ($SetAutostart -ieq "true" -or $SetAutostart -ieq "1")
-    # Never stop/kill WE if the user switched back to a live wallpaper while this command was queued!
-    if (-not $desired) {
-        try {
-            $intentFile = Join-Path $env:LOCALAPPDATA "YASB\data\Wallpapers\last_wallpaper_intent.json"
-            if (Test-Path -LiteralPath $intentFile) {
-                $intentObj = [System.IO.File]::ReadAllText($intentFile, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
-                if ($intentObj -and $intentObj.kind -eq "we") {
-                    Write-Output (ConvertTo-AsciiJson @{ ok = $true; skipped = $true; reason = "intent_is_we" })
-                    return
-                }
-            }
-        } catch {}
+    # Never stop WE or clear selectedwallpapers if the user switched back to a live wallpaper!
+    if (-not $desired -and (Test-IsLastIntentWe)) {
+        Write-Output (ConvertTo-AsciiJson @{ ok = $true; skipped = $true; reason = "intent_is_we" })
+        return
     }
     $wasRunning = [bool](Get-Process -Name "wallpaper64", "wallpaper32" -ErrorAction SilentlyContinue)
     $current = Normalize-BoolVal ((Get-GlobalSettingsObj $we.ConfigPath).autostart) $true
-    if ($current -eq $desired) {
-        if (-not $desired -and $wasRunning) {
-            & $we.Exe -control stop 2>$null
+    $hasSelectedBefore = Test-WeConfigHasSelectedWallpapers $we.ConfigPath
+
+    if (-not $desired) {
+        if (-not $wasRunning -and $current -eq $false -and -not $hasSelectedBefore) {
+            Write-Output (ConvertTo-AsciiJson @{
+                ok                    = $true
+                changed               = $false
+                autostart             = $false
+                exited                = $true
+                running               = $false
+                clearedSelected       = $false
+                hasSelectedWallpapers = $false
+                settings              = (Get-GlobalSettingsObj $we.ConfigPath)
+            })
+            return
         }
+        $exitedCleanly = $true
+        if ($wasRunning) {
+            if (Test-IsLastIntentWe) {
+                Write-Output (ConvertTo-AsciiJson @{ ok = $true; skipped = $true; reason = "intent_is_we" })
+                return
+            }
+            # Clean WPEEventWindow WM_CLOSE exit (faultyShutdown=0, no -safe relaunch).
+            # Exiting BEFORE editing config.json ensures WE flushes first and never
+            # overwrites our cleared selectedwallpapers on exit/shutdown.
+            $exitedCleanly = Stop-WeProcess
+            if (-not $exitedCleanly) {
+                & $we.Exe -control stop 2>$null
+                Start-Sleep -Milliseconds 200
+                $exitedCleanly = Stop-WeProcess
+            }
+        }
+        if (Test-IsLastIntentWe) {
+            Write-Output (ConvertTo-AsciiJson @{ ok = $true; skipped = $true; reason = "intent_is_we" })
+            return
+        }
+        # Re-read after WE exits (WE may have flushed selectedwallpapers on exit)
+        $hasSelectedNow = Test-WeConfigHasSelectedWallpapers $we.ConfigPath
+        $currentNow = Normalize-BoolVal ((Get-GlobalSettingsObj $we.ConfigPath).autostart) $true
+        $needCfgWrite = ($currentNow -ne $false) -or $hasSelectedNow
+        $cfgUpdated = $true
+        if ($needCfgWrite) {
+            $cfgUpdated = Set-WeAutostartValue $we.ConfigPath $false -ClearSelected
+            if (-not $cfgUpdated) {
+                Write-Output (ConvertTo-AsciiJson @{ ok = $false; error = "Failed to update Wallpaper Engine config.json" })
+                return
+            }
+        }
+        $stillRunning = [bool](Get-Process -Name "wallpaper64", "wallpaper32" -ErrorAction SilentlyContinue)
+        $hasSelectedAfter = Test-WeConfigHasSelectedWallpapers $we.ConfigPath
         Write-Output (ConvertTo-AsciiJson @{
-            ok        = $true
-            changed   = $false
-            autostart = $desired
-            settings  = (Get-GlobalSettingsObj $we.ConfigPath)
+            ok                    = $true
+            changed               = ($needCfgWrite -or ($wasRunning -and -not $stillRunning))
+            autostart             = $false
+            relaunched            = $false
+            exited                = $exitedCleanly
+            running               = $stillRunning
+            clearedSelected       = ($hasSelectedNow -and -not $hasSelectedAfter)
+            hasSelectedWallpapers = $hasSelectedAfter
+            settings              = (Get-GlobalSettingsObj $we.ConfigPath)
         })
         return
     }
-    $wasActive = if ($desired -and $wasRunning) { Test-WeDesktopWindowActive } else { $false }
+
+    if ($current -eq $desired) {
+        Write-Output (ConvertTo-AsciiJson @{
+            ok                    = $true
+            changed               = $false
+            autostart             = $desired
+            running               = $wasRunning
+            hasSelectedWallpapers = $hasSelectedBefore
+            settings              = (Get-GlobalSettingsObj $we.ConfigPath)
+        })
+        return
+    }
+    $wasActive = if ($wasRunning) { Test-WeDesktopWindowActive } else { $false }
     $exitedCleanly = $true
-    if ($wasRunning -and -not $desired) {
-        # Static intent: graceful exit only, never force (a force-kill
-        # marks WE faulty -> windowless -safe relaunch next boot). Edit
-        # best-effort either way: the boot fast-stop is the real
-        # protection, this flag is belt-and-suspenders.
-        $exitedCleanly = Stop-WeProcess
-        if (-not $exitedCleanly) {
-            & $we.Exe -control stop 2>$null
-        }
-    } elseif ($wasRunning) {
+    if ($wasRunning) {
         $exitedCleanly = Restart-WeProcess
     }
     if (-not (Set-WeAutostartValue $we.ConfigPath $desired)) {
@@ -1163,8 +1322,8 @@ if ($SetAutostart -ne "") {
         return
     }
     $relaunched = $false
-    if ($desired -and $wasRunning) {
-        Start-Process -FilePath $we.Exe -WindowStyle Hidden
+    if ($wasRunning) {
+        Start-Process -FilePath $we.Exe -ArgumentList "-silent" -WindowStyle Hidden
         for ($i = 0; $i -lt 25; $i++) {
             Start-Sleep -Milliseconds 200
             if (Test-WeTrayWindow) { break }
@@ -1176,12 +1335,14 @@ if ($SetAutostart -ne "") {
         $relaunched = $true
     }
     Write-Output (ConvertTo-AsciiJson @{
-        ok         = $true
-        changed    = $true
-        autostart  = $desired
-        relaunched = $relaunched
-        exited     = $exitedCleanly
-        settings   = (Get-GlobalSettingsObj $we.ConfigPath)
+        ok                    = $true
+        changed               = $true
+        autostart             = $desired
+        relaunched            = $relaunched
+        exited                = $exitedCleanly
+        running               = [bool](Get-Process -Name "wallpaper64", "wallpaper32" -ErrorAction SilentlyContinue)
+        hasSelectedWallpapers = (Test-WeConfigHasSelectedWallpapers $we.ConfigPath)
+        settings              = (Get-GlobalSettingsObj $we.ConfigPath)
     })
     return
 }
@@ -1309,10 +1470,9 @@ if ($SetGlobalSettings) {
             [void](Merge-YasbAppRules $u)
         }
 
-        $outJson = $cfg | ConvertTo-Json -Depth 16
-        $tmpCfg = "$($we.ConfigPath).$PID.tmp"
-        [System.IO.File]::WriteAllText($tmpCfg, $outJson, [System.Text.UTF8Encoding]::new($false))
-        Move-Item -LiteralPath $tmpCfg -Destination $we.ConfigPath -Force
+        if (-not (Save-WeConfigJson $cfg $we.ConfigPath)) {
+            throw "Failed to write Wallpaper Engine config.json"
+        }
     } catch {
         Write-Output (ConvertTo-AsciiJson @{ ok = $false; error = $_.Exception.Message })
         return
@@ -1320,7 +1480,7 @@ if ($SetGlobalSettings) {
 
     # Relaunch Wallpaper Engine cleanly if it was running before
     if ($wasRunning) {
-        Start-Process -FilePath $we.Exe -WindowStyle Hidden
+        Start-Process -FilePath $we.Exe -ArgumentList "-silent" -WindowStyle Hidden
         for ($i = 0; $i -lt 25; $i++) {
             Start-Sleep -Milliseconds 200
             if (Test-WeTrayWindow) { break }
@@ -1469,10 +1629,9 @@ if ($OptimizeForMatter) {
         }
 
         if ($applied.Count -gt 0) {
-            $outJson = $cfg | ConvertTo-Json -Depth 16
-            $tmpCfg = "$($we.ConfigPath).$PID.tmp"
-            [System.IO.File]::WriteAllText($tmpCfg, $outJson, [System.Text.UTF8Encoding]::new($false))
-            Move-Item -LiteralPath $tmpCfg -Destination $we.ConfigPath -Force
+            if (-not (Save-WeConfigJson $cfg $we.ConfigPath)) {
+                throw "Failed to write Wallpaper Engine config.json"
+            }
         }
     } catch {
         Write-Output (ConvertTo-AsciiJson @{
@@ -1484,7 +1643,7 @@ if ($OptimizeForMatter) {
     }
 
     if ($wasRunning) {
-        Start-Process -FilePath $we.Exe -WindowStyle Hidden
+        Start-Process -FilePath $we.Exe -ArgumentList "-silent" -WindowStyle Hidden
         for ($i = 0; $i -lt 25; $i++) {
             Start-Sleep -Milliseconds 200
             if (Test-WeTrayWindow) { break }
@@ -1799,6 +1958,10 @@ if ($ApplyProperties) {
         Write-Output (ConvertTo-AsciiJson @{ ok = $false; error = "Wallpaper Engine is not running" })
         return
     }
+    if (-not (Test-WeDesktopWindowActive)) {
+        Write-Output (ConvertTo-AsciiJson @{ ok = $true; skipped = $true; reason = "not_active" })
+        return
+    }
 
     $cleanJson = Decode-JsonArg $ApplyProperties
     # Validate and re-serialize strict double-quoted JSON before passing to wallpaper64.exe
@@ -1813,12 +1976,78 @@ if ($ApplyProperties) {
         return
     }
 
-    # Wallpaper Engine scans GetCommandLineW literally between RAW~( and )~END (no backslash-escaping!)
-    $rawArgs = "-control applyProperties -properties RAW~($cleanJson)~END"
-    if ($Monitor -ge 0) {
-        $rawArgs += " -monitor $Monitor"
+    $targetMonitors = $null
+    if ($Project -ne "") {
+        $projNorm = Normalize-FullPath $Project
+        $targetDir = if ($projNorm -and ((Test-Path -LiteralPath $projNorm -PathType Leaf) -or $projNorm -like "*.json")) {
+            (Split-Path -Parent $projNorm).TrimEnd('\', '/').ToLowerInvariant()
+        } elseif ($projNorm) {
+            $projNorm.TrimEnd('\', '/').ToLowerInvariant()
+        } else { "" }
+        if (-not $targetDir) {
+            Write-Output (ConvertTo-AsciiJson @{ ok = $true; skipped = $true; reason = "target_not_active" })
+            return
+        }
+        $activeInfo = Get-ActiveWeFromConfig $we.ConfigPath
+        $dirMatches = {
+            param([string]$cand)
+            if (-not $cand) { return $false }
+            $c = $cand.TrimEnd('\', '/').ToLowerInvariant()
+            return ($c -eq $targetDir -or $c.StartsWith("$targetDir\"))
+        }
+        if ($Monitor -ge 0) {
+            $mKey = "Monitor$Monitor"
+            $matched = if ($activeInfo.Monitors -and $activeInfo.Monitors.ContainsKey($mKey)) {
+                & $dirMatches ([string]$activeInfo.Monitors[$mKey])
+            } else {
+                & $dirMatches ([string]$activeInfo.ActiveDir)
+            }
+            if (-not $matched) {
+                Write-Output (ConvertTo-AsciiJson @{ ok = $true; skipped = $true; reason = "target_not_active" })
+                return
+            }
+        } else {
+            $matchedMons = New-Object System.Collections.Generic.List[int]
+            $totalMons = 0
+            if ($activeInfo.Monitors -and $activeInfo.Monitors.Count -gt 0) {
+                foreach ($kv in $activeInfo.Monitors.GetEnumerator()) {
+                    if ($kv.Key -match '^Monitor(\d+)$') {
+                        $totalMons++
+                        if (& $dirMatches ([string]$kv.Value)) {
+                            $matchedMons.Add([int]$Matches[1])
+                        }
+                    }
+                }
+            }
+            if ($totalMons -gt 0) {
+                if ($matchedMons.Count -eq 0) {
+                    Write-Output (ConvertTo-AsciiJson @{ ok = $true; skipped = $true; reason = "target_not_active" })
+                    return
+                }
+                if ($matchedMons.Count -lt $totalMons) {
+                    $targetMonitors = @($matchedMons | Sort-Object)
+                }
+            } elseif (-not (& $dirMatches ([string]$activeInfo.ActiveDir))) {
+                Write-Output (ConvertTo-AsciiJson @{ ok = $true; skipped = $true; reason = "target_not_active" })
+                return
+            }
+        }
     }
-    $ok = Invoke-WeExeRaw $we.Exe $rawArgs
+
+    # Wallpaper Engine scans GetCommandLineW literally between RAW~( and )~END (no backslash-escaping!)
+    $ok = $true
+    if ($null -ne $targetMonitors -and $targetMonitors.Count -gt 0) {
+        foreach ($mIdx in $targetMonitors) {
+            $rawArgs = "-control applyProperties -properties RAW~($cleanJson)~END -monitor $mIdx"
+            if (-not (Invoke-WeExeRaw $we.Exe $rawArgs)) { $ok = $false }
+        }
+    } else {
+        $rawArgs = "-control applyProperties -properties RAW~($cleanJson)~END"
+        if ($Monitor -ge 0) {
+            $rawArgs += " -monitor $Monitor"
+        }
+        $ok = Invoke-WeExeRaw $we.Exe $rawArgs
+    }
     Write-Output (ConvertTo-AsciiJson @{
         ok      = $ok
         applied = $cleanJson
@@ -1831,10 +2060,11 @@ if ($Close) {
     $closed = $false
     $stillActive = $false
     if ($we.Installed -and $we.Running) {
-        $closed = $true
         if ($Monitor -ge 0) {
+            $closed = $true
             & $we.Exe -control closeWallpaper -monitor "$Monitor" 2>$null
-        } else {
+        } elseif (Test-WeDesktopWindowActive) {
+            $closed = $true
             # Use -control stop when clearing all monitors so WE does not reclaim
             # the desktop when Windows broadcasts WM_SETTINGCHANGE (SPI_SETDESKWALLPAPER).
             # A still-loading WE at boot ignores early stop calls as "reentrant", so
@@ -1917,6 +2147,8 @@ public static class YasbStaticWallpaper {
     }
     $closeOut = @{
         ok             = $true
+        installed      = $we.Installed
+        running        = [bool](Get-Process -Name "wallpaper64", "wallpaper32" -ErrorAction SilentlyContinue)
         closed         = $closed
         stillActive    = $stillActive
         staticOk       = $staticOk
@@ -1950,7 +2182,7 @@ if ($Apply) {
             if ($weProcNow -and $weProcNow.CommandLine -match "-safe") {
                 if ((Restart-WeProcess)) {
                     Reset-WeFaultyShutdown
-                    Start-Process -FilePath $we.Exe -WindowStyle Hidden
+                    Start-Process -FilePath $we.Exe -ArgumentList "-silent" -WindowStyle Hidden
                     for ($i = 0; $i -lt 30; $i++) {
                         Start-Sleep -Milliseconds 200
                         if (Test-WeTrayWindow) { break }
@@ -1962,14 +2194,17 @@ if ($Apply) {
     }
 
     # Ensure Wallpaper Engine is running before sending -control openWallpaper
+    $autostartFlippedOn = $false
     if (-not $we.Running) {
         try {
             $curAuto = Normalize-BoolVal ((Get-GlobalSettingsObj $we.ConfigPath).autostart) $true
             if (-not $curAuto) {
-                [void](Set-WeAutostartValue $we.ConfigPath $true)
+                if (Set-WeAutostartValue $we.ConfigPath $true) {
+                    $autostartFlippedOn = $true
+                }
             }
         } catch {}
-        Start-Process -FilePath $we.Exe -WindowStyle Hidden
+        Start-Process -FilePath $we.Exe -ArgumentList "-silent" -WindowStyle Hidden
         for ($i = 0; $i -lt 30; $i++) {
             Start-Sleep -Milliseconds 200
             if (Test-WeTrayWindow) { break }
@@ -2216,6 +2451,9 @@ if ($Apply) {
         previewPath       = $previewToUse
         liveSnapPath      = $liveSnapPath
         matugenRan        = $matugenRan
+    }
+    if ($autostartFlippedOn) {
+        $applyOut["autostart"] = $true
     }
     if ($null -ne $applyDesktopLayout) {
         $applyOut["desktopLayout"] = $applyDesktopLayout
@@ -2522,25 +2760,30 @@ if (Test-Path -LiteralPath $defaultDir) {
     }
 }
 
+$weConfigUserKey = Get-WeUserConfigKey $parsedWeCfg
+$hasSelectedWallpapers = Test-WeConfigHasSelectedWallpapers $we.ConfigPath $parsedWeCfg
+
 Write-Output (ConvertTo-AsciiJson @{
-    installed           = $true
-    running             = $we.Running
-    active              = $activeWindow
-    steamRunning        = $steamRunning
-    weDir               = $we.Dir
-    exePath             = $we.Exe
-    configPath          = $we.ConfigPath
-    steamBridgePath     = $bridgeExe
-    staticWallpaperPath = $staticRegWp
-    desktopLayout       = $desktopLayout
-    workshopCachePath   = $subInfo.WorkshopCachePath
-    subscriptionsPath = $subInfo.SubscriptionsPath
-    activeDir         = if ($activeWindow) { $activeInfo.ActiveDir } else { "" }
-    activeProjectPath = if ($activeWindow) { $activeInfo.ActiveProjectPath } else { "" }
-    activePreviewPath = if ($activeWindow) { $activeInfo.ActivePreviewPath } else { "" }
-    activeTitle       = if ($activeWindow) { $activeInfo.ActiveTitle } else { "" }
-    workshopCount     = $workshopCount
-    defaultCount      = $defaultCount
-    globalSettings    = $globalSettings
-    items             = $items.ToArray()
+    installed             = $true
+    running               = $we.Running
+    active                = $activeWindow
+    steamRunning          = $steamRunning
+    weDir                 = $we.Dir
+    exePath               = $we.Exe
+    configPath            = $we.ConfigPath
+    configUser            = $weConfigUserKey
+    hasSelectedWallpapers = $hasSelectedWallpapers
+    steamBridgePath       = $bridgeExe
+    staticWallpaperPath   = $staticRegWp
+    desktopLayout         = $desktopLayout
+    workshopCachePath     = $subInfo.WorkshopCachePath
+    subscriptionsPath     = $subInfo.SubscriptionsPath
+    activeDir             = if ($activeWindow) { $activeInfo.ActiveDir } else { "" }
+    activeProjectPath     = if ($activeWindow) { $activeInfo.ActiveProjectPath } else { "" }
+    activePreviewPath     = if ($activeWindow) { $activeInfo.ActivePreviewPath } else { "" }
+    activeTitle           = if ($activeWindow) { $activeInfo.ActiveTitle } else { "" }
+    workshopCount         = $workshopCount
+    defaultCount          = $defaultCount
+    globalSettings        = $globalSettings
+    items                 = $items.ToArray()
 })

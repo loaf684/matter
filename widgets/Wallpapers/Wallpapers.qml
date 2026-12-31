@@ -220,6 +220,8 @@ Item {
     property string weExePath: ""
     property string weSteamBridgePath: ""
     property string weConfigPath: ""
+    property string weConfigUser: ""
+    property bool weConfigHasSelected: false
     property string weWorkshopCachePath: ""
     property string weSubscriptionsPath: ""
     property string weActiveProjectPath: ""
@@ -308,6 +310,7 @@ Item {
     property var wePropsValues: ({})
     property int wePropsRev: 0
     property var wePendingPropsPatch: ({})
+    property string wePendingPropsProjectPath: ""
     property var wePropsOverrides: ({})
     property string wePropsLoadedFor: ""
     property string wePropsPendingPath: ""
@@ -1366,18 +1369,32 @@ Item {
     // boot. Re-assert the static wallpaper (or let Windows' TranscodedWallpaper
     // show through when the static came from a temporary download) while
     // preserving intentKind === "static" so future retries/boots stay protected.
+    function needsWeStaticCleanup(): bool {
+        return weInstalled && (weRunning || weActive || weConfigHasSelected || weGlobalSettings.autostart !== false)
+    }
+
+    function stopWeLiveWallpaper() {
+        const fallbackStatic = (settledStaticImagePath !== "" && FileStore.exists(settledStaticImagePath))
+            ? settledStaticImagePath
+            : ((lastAppliedImagePath !== "" && FileStore.exists(lastAppliedImagePath)) ? lastAppliedImagePath : "")
+        saveLastIntent("static", fallbackStatic)
+        if (!closeWeWallpaper(-1, true, true, "", 0) && needsWeStaticCleanup())
+            setWeAutostart(false)
+    }
+
     function enforceStaticIntentAtBoot() {
         if (intentKind !== "static")
             return
         const hasFile = intentWallpaperPath !== "" && FileStore.exists(intentWallpaperPath)
         if (!hasFile && intentWallpaperPath !== "")
             saveLastIntent("static", "")
-        if (weActive || weRunning) {
+        if (weActive) {
             closeWeWallpaper(-1, false, true, hasFile ? intentWallpaperPath : "", 0)
         } else {
             if (hasFile)
                 setStaticStraight(intentWallpaperPath)
-            setWeAutostart(false)
+            if (weRunning || weConfigHasSelected || weGlobalSettings.autostart !== false)
+                setWeAutostart(false)
         }
     }
 
@@ -3587,7 +3604,7 @@ Item {
             settledStaticImagePath = filePath
             stateRev++
         }
-        if (needAutostartOff && weGlobalSettings.autostart !== false)
+        if (needAutostartOff && weInstalled && intentKind === "static")
             setWeAutostart(false)
         if (runHooks && filePath !== "")
             handleStaticWallpaperHooks(filePath)
@@ -3674,6 +3691,7 @@ Item {
         const normCache = normalizePath(whCacheDir) + "\\"
         const isTemp = normFile.startsWith(normCache)
         const needWeClose = weActive || weCloseProc.running || (weRunning && intentKind === "we")
+        const needWeCleanup = needsWeStaticCleanup()
 
         // Preferred async off-main-thread path for all-monitors static wallpapers:
         // avoids Qt MainThread stalls on large 5K PNGs, auto-converts CMYK JPEGs (zero COMError!),
@@ -3690,7 +3708,7 @@ Item {
                     if (desktopPickerVisible)
                         desktopPicker.dismiss()
                 }
-                const startedWeClose = closeWeWallpaper(screen, false, weGlobalSettings.autostart !== false, filePath, commitToken)
+                const startedWeClose = closeWeWallpaper(screen, false, true, filePath, commitToken)
                 if (startedWeClose)
                     return true
             }
@@ -3704,7 +3722,7 @@ Item {
                     if (desktopPickerVisible)
                         desktopPicker.dismiss()
                 }
-                runAsyncStaticSet(filePath, isTemp, false, weGlobalSettings.autostart !== false, commitToken, fromOverlay ? -1 : 0, 0)
+                runAsyncStaticSet(filePath, isTemp, false, needWeCleanup, commitToken, fromOverlay ? -1 : 0, 0)
                 return true
             }
         }
@@ -3722,8 +3740,8 @@ Item {
                 saveLastIntent("static", isTemp ? "" : filePath)
                 stateRev++
                 if (needWeClose) {
-                    startedWeClose = closeWeWallpaper(screen, false, weGlobalSettings.autostart !== false, filePath, commitToken)
-                } else if (weGlobalSettings.autostart !== false) {
+                    startedWeClose = closeWeWallpaper(screen, false, true, filePath, commitToken)
+                } else if (needWeCleanup) {
                     setWeAutostart(false)
                 }
             } else if (needWeClose) {
@@ -4117,6 +4135,7 @@ Item {
             return
         }
         paletteSyncTimer.stop()
+        clearPendingWePropsPatch()
         const gen = bumpStaticSetGen()
         staticSetProc.queuedPath = ""
         staticSetProc.queuedToken = 0
@@ -4252,6 +4271,8 @@ Item {
     }
 
     function closeWeWallpaper(screen: int, syncAfter: bool, autostartOffAfter: bool, staticAfterClose: string, commitToken: int): bool {
+        if (screen < 0)
+            clearPendingWePropsPatch()
         if (weApplyProc.running) {
             // Preempt any in-flight apply-we settle wait and queue close right after it exits
             bumpStaticSetGen()
@@ -5168,10 +5189,12 @@ Item {
             return
         weSendControlRaw(wePaused ? "pause" : "play", true)
         weSendControlRaw(weMuted ? "mute" : "unmute", true)
-        if (restorePath !== "" && restorePath === weActiveProjectPath) {
+        if (restorePath !== "" && isWeProjectActiveOnDesktop(restorePath)) {
             const ov = wePropsOverrides[normalizePath(restorePath)]
             if (ov && Object.keys(ov).length > 0) {
-                wePendingPropsPatch = Object.assign({}, ov, wePendingPropsPatch)
+                const sameTarget = normalizePath(wePendingPropsProjectPath) === normalizePath(restorePath)
+                wePendingPropsProjectPath = restorePath
+                wePendingPropsPatch = sameTarget ? Object.assign({}, ov, wePendingPropsPatch) : Object.assign({}, ov)
                 flushWePendingProperties()
             }
         }
@@ -5416,6 +5439,42 @@ Item {
         } catch (e) {}
     }
 
+    function isWeProjectActiveOnDesktop(projectPath: string): bool {
+        if (!weInstalled || !weActive || weActiveProjectPath === "")
+            return false
+        if (weApplyProc.running || weCloseProc.running || intentKind === "static")
+            return false
+        const p = normalizePath(projectPath)
+        return p !== "" && p === normalizePath(weActiveProjectPath)
+    }
+
+    function clearPendingWePropsPatch() {
+        wePropsApplyTimer.stop()
+        weReapplyOverridesTimer.stop()
+        weReapplyOverridesTimer.pendingOverrides = null
+        weReapplyOverridesTimer.pendingProjectPath = ""
+        wePendingPropsPatch = ({})
+        wePendingPropsProjectPath = ""
+    }
+
+    function queueWeLivePropsPatch(projectPath: string, patch: var, immediate: bool) {
+        if (!patch || Object.keys(patch).length === 0)
+            return
+        if (!isWeProjectActiveOnDesktop(projectPath))
+            return
+        const normTarget = normalizePath(projectPath)
+        if (wePendingPropsProjectPath !== "" && normalizePath(wePendingPropsProjectPath) !== normTarget)
+            wePendingPropsPatch = ({})
+        wePendingPropsProjectPath = projectPath
+        wePendingPropsPatch = Object.assign({}, wePendingPropsPatch, patch)
+        if (immediate) {
+            wePropsApplyTimer.stop()
+            flushWePendingProperties()
+        } else {
+            wePropsApplyTimer.restart()
+        }
+    }
+
     function weUpdateProperty(key: string, val: var, immediate: bool) {
         if (!key)
             return
@@ -5436,16 +5495,11 @@ Item {
             saveWePropsOverrides()
         }
 
-        const nextPatch = Object.assign({}, wePendingPropsPatch)
-        nextPatch[key] = cleanVal
-        wePendingPropsPatch = nextPatch
-
-        if (immediate) {
-            wePropsApplyTimer.stop()
-            flushWePendingProperties()
-        } else {
-            wePropsApplyTimer.restart()
-        }
+        // Only push live to Wallpaper Engine when this wallpaper is the currently active desktop wallpaper;
+        // WE's `-control applyProperties` always mutates the active desktop wallpaper.
+        const singlePatch = {}
+        singlePatch[key] = cleanVal
+        queueWeLivePropsPatch(wePropsProjectPath, singlePatch, immediate)
     }
 
     function toBase64Utf8(str: string): string {
@@ -5471,14 +5525,25 @@ Item {
         const keys = Object.keys(wePendingPropsPatch || {})
         if (keys.length === 0)
             return
+        const targetProj = wePendingPropsProjectPath
+        if (!isWeProjectActiveOnDesktop(targetProj)) {
+            wePendingPropsPatch = ({})
+            wePendingPropsProjectPath = ""
+            return
+        }
         if (wePropsApplyProc.running) {
             wePropsApplyTimer.restart()
             return
         }
         const payload = "b64:" + toBase64Utf8(JSON.stringify(wePendingPropsPatch))
         wePendingPropsPatch = ({})
+        wePendingPropsProjectPath = ""
         if (weSteamBridgePath !== "" && weExePath !== "" && FileStore.exists(weSteamBridgePath)) {
-            wePropsApplyProc.command = [weSteamBridgePath, "--we-exe", weExePath, "apply-props", payload]
+            const args = [weSteamBridgePath, "--we-exe", weExePath]
+            if (weDir !== "")
+                args.push("--we-dir", weDir)
+            args.push("--project", targetProj, "apply-props", payload)
+            wePropsApplyProc.command = args
             wePropsApplyProc.run()
             return
         }
@@ -5487,7 +5552,7 @@ Item {
             return
         wePropsApplyProc.command = [
             "powershell", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
-            "-File", script, "-ApplyProperties", payload
+            "-File", script, "-ApplyProperties", payload, "-Project", targetProj
         ]
         wePropsApplyProc.run()
     }
@@ -5506,15 +5571,28 @@ Item {
         wePropsValues = nextVals
         wePropsRev++
         const projKey = normalizePath(wePropsProjectPath)
-        if (projKey !== "" && wePropsOverrides[projKey]) {
-            const nextOv = Object.assign({}, wePropsOverrides)
-            delete nextOv[projKey]
-            wePropsOverrides = nextOv
-            saveWePropsOverrides()
+        const isLive = isWeProjectActiveOnDesktop(wePropsProjectPath)
+        if (isLive) {
+            if (projKey !== "" && wePropsOverrides[projKey]) {
+                const nextOv = Object.assign({}, wePropsOverrides)
+                delete nextOv[projKey]
+                wePropsOverrides = nextOv
+                saveWePropsOverrides()
+            }
+            queueWeLivePropsPatch(wePropsProjectPath, patch, true)
+            showToast(qsTr("Reset wallpaper settings to defaults"))
+        } else {
+            // Non-active wallpaper: persist default values as overrides so reopening
+            // settings or later applying this wallpaper restores defaults without
+            // mutating the currently active desktop wallpaper.
+            if (projKey !== "" && Object.keys(patch).length > 0) {
+                const nextOv = Object.assign({}, wePropsOverrides)
+                nextOv[projKey] = patch
+                wePropsOverrides = nextOv
+                saveWePropsOverrides()
+            }
+            showToast(qsTr("Reset saved wallpaper settings to defaults"))
         }
-        wePendingPropsPatch = Object.assign({}, wePendingPropsPatch, patch)
-        flushWePendingProperties()
-        showToast(qsTr("Reset wallpaper settings to defaults"))
     }
 
     function weSaveGlobalSettings(patch: var) {
@@ -5551,8 +5629,33 @@ Item {
     function extractWeSelectedFile(rawConfig: string): string {
         if (!rawConfig)
             return ""
-        const m = rawConfig.match(/"selectedwallpapers"\s*:\s*\{[\s\S]*?"file"\s*:\s*"([^"]+)"/)
-        return m ? m[1] : ""
+        try {
+            const cfg = JSON.parse(rawConfig)
+            if (!cfg || typeof cfg !== "object")
+                return ""
+            const readFromProfile = prof => {
+                const sel = prof && prof.general && prof.general.wallpaperconfig && prof.general.wallpaperconfig.selectedwallpapers
+                if (!sel || typeof sel !== "object")
+                    return ""
+                if (sel.Monitor0 && sel.Monitor0.file)
+                    return String(sel.Monitor0.file)
+                for (const mk in sel) {
+                    if (sel[mk] && sel[mk].file)
+                        return String(sel[mk].file)
+                }
+                return ""
+            }
+            if (weConfigUser !== "" && cfg[weConfigUser] && cfg[weConfigUser].general)
+                return readFromProfile(cfg[weConfigUser])
+            for (const k in cfg) {
+                if (k === "?installdirectory")
+                    continue
+                const f = readFromProfile(cfg[k])
+                if (f !== "")
+                    return f
+            }
+        } catch (e) {}
+        return ""
     }
 
     function readWeSubscriptionSig(): string {
@@ -6635,6 +6738,10 @@ Item {
             wallpapers.weExePath = d.exePath || ""
             wallpapers.weSteamBridgePath = d.steamBridgePath || ""
             wallpapers.weConfigPath = d.configPath || ""
+            if (d.configUser)
+                wallpapers.weConfigUser = String(d.configUser)
+            if (!switchInFlight && typeof d.hasSelectedWallpapers === "boolean")
+                wallpapers.weConfigHasSelected = d.hasSelectedWallpapers
             wallpapers.weWorkshopCachePath = d.workshopCachePath || ""
             wallpapers.weSubscriptionsPath = d.subscriptionsPath || ""
             wallpapers.weWorkshopCount = d.workshopCount || 0
@@ -6708,6 +6815,13 @@ Item {
                     wallpapers.scheduleWeRestore()
                 }
             } else if (wallpapers.weInstalled && !wallpapers.weBootSettled && wallpapers.weBootScanRetries < wallpapers.bootMaxRetries()) {
+                // Static intent with idle WE in tray or stale selectedwallpapers/autostart:
+                // cleanly exit WE via WPEEventWindow and clear selectedwallpapers right away
+                // so future boots stay zero-flash and WE does not idle in memory.
+                if (!switchInFlight && wallpapers.intentKind === "static"
+                    && (wallpapers.weRunning || wallpapers.weConfigHasSelected || wallpapers.weGlobalSettings.autostart !== false)) {
+                    wallpapers.setWeAutostart(false)
+                }
                 wallpapers.weBootScanRetries++
                 weBootRescanTimer.restart()
             } else if (!wallpapers.weBootSettled) {
@@ -6730,8 +6844,10 @@ Item {
                             wallpapers.saveLastIntent("static", "")
                     }
                 }
-                if (wallpapers.intentKind === "static" && wallpapers.weRunning)
+                if (wallpapers.intentKind === "static"
+                    && (wallpapers.weRunning || wallpapers.weConfigHasSelected || wallpapers.weGlobalSettings.autostart !== false)) {
                     wallpapers.enforceStaticIntentAtBoot()
+                }
             }
             // Downloads-panel "Apply" on a just-finished download whose scan
             // was stale: consume the queued auto-apply once the item appears
@@ -6908,6 +7024,9 @@ Item {
             } else if (d && d.ok && !wallpapers.pendingWeClose) {
                 wallpapers.weRunning = true
                 wallpapers.weActive = true
+                wallpapers.weConfigHasSelected = true
+                if (typeof d.autostart === "boolean")
+                    wallpapers.weGlobalSettings = Object.assign({}, wallpapers.weGlobalSettings, { autostart: d.autostart })
                 const bestFrame = (d.liveSnapPath && FileStore.exists(d.liveSnapPath))
                     ? d.liveSnapPath
                     : (d.previewPath || "")
@@ -6941,6 +7060,7 @@ Item {
                     const ov = wallpapers.wePropsOverrides[wallpapers.normalizePath(d.activeProjectPath)]
                     if (ov && Object.keys(ov).length > 0) {
                         weReapplyOverridesTimer.pendingOverrides = ov
+                        weReapplyOverridesTimer.pendingProjectPath = d.activeProjectPath
                         weReapplyOverridesTimer.restart()
                     }
                 }
@@ -7013,7 +7133,7 @@ Item {
             console.warn("wallpaper-engine.ps1 -Close", weCloseProc.error)
             if (autostartOffAfter) {
                 autostartOffAfter = false
-                if (wallpapers.intentKind === "static" && wallpapers.weGlobalSettings.autostart !== false)
+                if (wallpapers.intentKind === "static")
                     wallpapers.setWeAutostart(false)
             }
             if (queuedP !== "" && FileStore.exists(queuedP)) {
@@ -7050,6 +7170,10 @@ Item {
             staticAfterCloseIsTemp = false
             staticAfterCloseToken = 0
             const d = weCloseProc.data
+            if (d && typeof d.installed === "boolean")
+                wallpapers.weInstalled = d.installed
+            if (d && typeof d.running === "boolean")
+                wallpapers.weRunning = d.running
             if (d && d.desktopLayout && typeof d.desktopLayout === "object")
                 wallpapers.desktopWallpaperLayout = d.desktopLayout
             const stillUp = !!(d && d.stillActive)
@@ -7108,7 +7232,7 @@ Item {
                 wallpapers.syncCurrentPalette(false)
             if (autostartOffAfter) {
                 autostartOffAfter = false
-                if (wallpapers.intentKind === "static" && wallpapers.weGlobalSettings.autostart !== false)
+                if (wallpapers.intentKind === "static" && (d ? d.installed !== false : wallpapers.weInstalled))
                     wallpapers.setWeAutostart(false)
             }
             if (stillUp && wallpapers.intentKind === "static" && wallpapers.weBootScanRetries < wallpapers.bootMaxRetries()) {
@@ -7136,10 +7260,27 @@ Item {
         }
         onFinished: {
             const d = weAutostartProc.data
-            if (d && d.ok && d.settings && typeof d.settings.autostart !== "undefined")
-                wallpapers.weGlobalSettings = Object.assign({}, wallpapers.weGlobalSettings, { autostart: !!d.settings.autostart })
-            else if (d && !d.ok)
+            if (d && d.ok) {
+                if (d.settings && typeof d.settings.autostart !== "undefined")
+                    wallpapers.weGlobalSettings = Object.assign({}, wallpapers.weGlobalSettings, { autostart: !!d.settings.autostart })
+                if (!weApplyProc.running && !wallpapers.pendingWeApply) {
+                    if (typeof d.running === "boolean") {
+                        wallpapers.weRunning = d.running
+                        if (!d.running && wallpapers.intentKind === "static") {
+                            wallpapers.weActive = false
+                            wallpapers.weActiveProjectPath = ""
+                            wallpapers.weActivePreviewPath = ""
+                            wallpapers.stateRev++
+                        }
+                    }
+                    if (typeof d.hasSelectedWallpapers === "boolean")
+                        wallpapers.weConfigHasSelected = d.hasSelectedWallpapers
+                    if (d.clearedSelected)
+                        wallpapers.lastSeenWeFile = ""
+                }
+            } else if (d && !d.ok) {
                 console.warn("wallpaper-engine.ps1 -SetAutostart", d.error || "failed")
+            }
             if (wallpapers.pendingWeApply) {
                 const next = wallpapers.pendingWeApply
                 wallpapers.pendingWeApply = null
@@ -7183,13 +7324,21 @@ Item {
         id: weReapplyOverridesTimer
 
         property var pendingOverrides: null
+        property string pendingProjectPath: ""
 
         interval: 600
         onTriggered: {
-            if (!pendingOverrides)
-                return
-            wallpapers.wePendingPropsPatch = Object.assign({}, pendingOverrides, wallpapers.wePendingPropsPatch)
+            const ov = pendingOverrides
+            const targetProj = pendingProjectPath
             pendingOverrides = null
+            pendingProjectPath = ""
+            if (!ov || targetProj === "" || !wallpapers.isWeProjectActiveOnDesktop(targetProj))
+                return
+            const sameTarget = wallpapers.normalizePath(wallpapers.wePendingPropsProjectPath) === wallpapers.normalizePath(targetProj)
+            wallpapers.wePendingPropsProjectPath = targetProj
+            wallpapers.wePendingPropsPatch = sameTarget
+                ? Object.assign({}, ov, wallpapers.wePendingPropsPatch)
+                : Object.assign({}, ov)
             wallpapers.flushWePendingProperties()
         }
     }
@@ -14887,7 +15036,7 @@ Item {
                                                 activeColor: wallpapers.theme.colors.critical
                                                 glyph: wallpapers.theme.icons.stop
                                                 tip: qsTr("Stop live wallpaper")
-                                                onTapped: wallpapers.closeWeWallpaper(-1, true, false, "", 0)
+                                                onTapped: wallpapers.stopWeLiveWallpaper()
                                             }
 
                                             ToolIconButton {
@@ -19017,7 +19166,7 @@ Item {
                                                         implicitHeight: 28
                                                         label: qsTr("Stop Live")
                                                         glyph: wallpapers.theme.icons.stop
-                                                        onTapped: wallpapers.closeWeWallpaper(-1, true, false, "", 0)
+                                                        onTapped: wallpapers.stopWeLiveWallpaper()
                                                     }
 
                                                     ActionPill {

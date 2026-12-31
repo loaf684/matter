@@ -1317,11 +1317,115 @@ namespace WeSteamBridge
             return false;
         }
 
-        private static void RunApplyProps(string weExe, string rawPayload, int monitor)
+        private static void RunExitWe(int timeoutMs)
+        {
+            int capMs = Math.Max(500, Math.Min(15000, timeoutMs > 0 ? timeoutMs : 3500));
+            if (!HasAnyProcessNamed("wallpaper64", "wallpaper32"))
+            {
+                Console.WriteLine("{\"ok\":true,\"wasRunning\":false,\"exited\":true,\"sentClose\":false}");
+                return;
+            }
+
+            bool sentClose = false;
+            bool exited = false;
+            bool muxOk;
+            Mutex mux = AcquireWeControlMutex(2500, out muxOk);
+            try
+            {
+                IntPtr evHwnd = FindWindowW("WPEEventWindow", null);
+                if (evHwnd != IntPtr.Zero && IsWindow(evHwnd))
+                {
+                    if (PostMessageW(evHwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero))
+                        sentClose = true;
+                }
+                else
+                {
+                    foreach (string pname in new[] { "wallpaper64", "wallpaper32" })
+                    {
+                        try
+                        {
+                            foreach (Process p in Process.GetProcessesByName(pname))
+                            {
+                                try { if (p.CloseMainWindow()) sentClose = true; } catch { }
+                                try { p.Dispose(); } catch { }
+                            }
+                        }
+                        catch { }
+                    }
+                }
+
+                var sw = Stopwatch.StartNew();
+                long lastPostMs = sentClose ? 0 : -1000;
+                while (sw.ElapsedMilliseconds < capMs)
+                {
+                    if (!HasAnyProcessNamed("wallpaper64", "wallpaper32"))
+                    {
+                        exited = true;
+                        break;
+                    }
+                    if (!sentClose || (sw.ElapsedMilliseconds - lastPostMs >= 900))
+                    {
+                        IntPtr retryHwnd = FindWindowW("WPEEventWindow", null);
+                        if (retryHwnd != IntPtr.Zero && IsWindow(retryHwnd))
+                        {
+                            if (PostMessageW(retryHwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero))
+                            {
+                                sentClose = true;
+                                lastPostMs = sw.ElapsedMilliseconds;
+                            }
+                        }
+                    }
+                    Thread.Sleep(50);
+                }
+                if (!exited && !HasAnyProcessNamed("wallpaper64", "wallpaper32"))
+                    exited = true;
+                if (exited)
+                    Thread.Sleep(120);
+            }
+            finally
+            {
+                ReleaseWeControlMutex(mux, muxOk);
+            }
+
+            Console.WriteLine(
+                "{\"ok\":true,\"wasRunning\":true,\"exited\":" + (exited ? "true" : "false") +
+                ",\"sentClose\":" + (sentClose ? "true" : "false") + "}");
+        }
+
+        private static string NormalizeProjectDirLower(string rawPath)
+        {
+            if (string.IsNullOrEmpty(rawPath)) return "";
+            try
+            {
+                string trimmed = rawPath.Trim().Replace('/', '\\');
+                string full = Path.GetFullPath(trimmed);
+                if (File.Exists(full) || full.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                    full = Path.GetDirectoryName(full) ?? "";
+                return full.TrimEnd('\\', '/').ToLowerInvariant();
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        private static bool DirMatchesTargetLower(string dirLower, string targetDirLower)
+        {
+            if (string.IsNullOrEmpty(dirLower) || string.IsNullOrEmpty(targetDirLower)) return false;
+            return string.Equals(dirLower, targetDirLower, StringComparison.Ordinal)
+                || dirLower.StartsWith(targetDirLower + "\\", StringComparison.Ordinal);
+        }
+
+        private static void RunApplyProps(string weExe, string weDir, string rawPayload, int monitor, string expectedProjectPath)
         {
             if (!IsWeProcessRunning(true))
             {
                 WriteError("Wallpaper Engine is not running");
+                return;
+            }
+            if (!IsWpeDesktopActive())
+            {
+                Console.WriteLine("{\"ok\":true,\"skipped\":true,\"reason\":\"not_active\"}");
                 return;
             }
             string json = DecodeB64OrRaw(rawPayload);
@@ -1333,9 +1437,95 @@ namespace WeSteamBridge
             json = json.Replace("\r", " ").Replace("\n", " ");
             if (json.IndexOf(")~END", StringComparison.Ordinal) >= 0)
                 json = json.Replace(")~END", "\\u0029~END");
-            string rawArgs = "-control applyProperties -properties RAW~(" + json + ")~END";
-            if (monitor >= 0) rawArgs += " -monitor " + monitor.ToString(CultureInfo.InvariantCulture);
-            bool ok = InvokeWeExe(weExe, rawArgs);
+
+            List<int> targetMonitors = null;
+            if (!string.IsNullOrEmpty(expectedProjectPath))
+            {
+                string targetDirLower = NormalizeProjectDirLower(expectedProjectPath);
+                if (string.IsNullOrEmpty(targetDirLower))
+                {
+                    Console.WriteLine("{\"ok\":true,\"skipped\":true,\"reason\":\"target_not_active\"}");
+                    return;
+                }
+                string cfgDir = "";
+                try
+                {
+                    if (!string.IsNullOrEmpty(weExe))
+                        cfgDir = Path.GetDirectoryName(weExe) ?? "";
+                }
+                catch { }
+                if (string.IsNullOrEmpty(cfgDir) || !File.Exists(Path.Combine(cfgDir, "config.json")))
+                    cfgDir = weDir ?? "";
+                string cfgPath = !string.IsNullOrEmpty(cfgDir) ? Path.Combine(cfgDir, "config.json") : "";
+
+                Dictionary<int, string> monDirs;
+                List<string> activeDirs;
+                bool cfgOk;
+                ReadWeSelectedMonitorDirs(cfgPath, out monDirs, out activeDirs, out cfgOk);
+                if (!cfgOk || activeDirs.Count == 0)
+                {
+                    Console.WriteLine("{\"ok\":true,\"skipped\":true,\"reason\":\"target_not_active\"}");
+                    return;
+                }
+                if (monitor >= 0)
+                {
+                    string monDir;
+                    bool matched = monDirs.TryGetValue(monitor, out monDir)
+                        ? DirMatchesTargetLower(monDir, targetDirLower)
+                        : SelectedDirsMatchTarget(activeDirs, targetDirLower);
+                    if (!matched)
+                    {
+                        Console.WriteLine("{\"ok\":true,\"skipped\":true,\"reason\":\"target_not_active\"}");
+                        return;
+                    }
+                }
+                else
+                {
+                    var matchedMons = new List<int>();
+                    foreach (var kv in monDirs)
+                    {
+                        if (DirMatchesTargetLower(kv.Value, targetDirLower))
+                            matchedMons.Add(kv.Key);
+                    }
+                    if (monDirs.Count > 0)
+                    {
+                        if (matchedMons.Count == 0)
+                        {
+                            Console.WriteLine("{\"ok\":true,\"skipped\":true,\"reason\":\"target_not_active\"}");
+                            return;
+                        }
+                        if (matchedMons.Count < monDirs.Count)
+                        {
+                            matchedMons.Sort();
+                            targetMonitors = matchedMons;
+                        }
+                    }
+                    else if (!SelectedDirsMatchTarget(activeDirs, targetDirLower))
+                    {
+                        Console.WriteLine("{\"ok\":true,\"skipped\":true,\"reason\":\"target_not_active\"}");
+                        return;
+                    }
+                }
+            }
+
+            bool ok = true;
+            if (targetMonitors != null && targetMonitors.Count > 0)
+            {
+                for (int i = 0; i < targetMonitors.Count; i++)
+                {
+                    string rawArgs = "-control applyProperties -properties RAW~(" + json + ")~END -monitor "
+                        + targetMonitors[i].ToString(CultureInfo.InvariantCulture);
+                    if (!InvokeWeExe(weExe, rawArgs))
+                        ok = false;
+                }
+            }
+            else
+            {
+                string rawArgs = "-control applyProperties -properties RAW~(" + json + ")~END";
+                if (monitor >= 0) rawArgs += " -monitor " + monitor.ToString(CultureInfo.InvariantCulture);
+                ok = InvokeWeExe(weExe, rawArgs);
+            }
+
             var sb = new StringBuilder();
             sb.Append("{\"ok\":").Append(ok ? "true" : "false").Append(",\"applied\":");
             AppendJsonString(sb, json);
@@ -1486,6 +1676,18 @@ namespace WeSteamBridge
 
         private static bool TryReadSelectedDirs(string s, int profileStart, int profileEnd, out List<string> dirsLower)
         {
+            Dictionary<int, string> ignored;
+            return TryReadSelectedMonitorDirs(s, profileStart, profileEnd, out ignored, out dirsLower);
+        }
+
+        private static bool TryReadSelectedMonitorDirs(
+            string s,
+            int profileStart,
+            int profileEnd,
+            out Dictionary<int, string> monDirsLower,
+            out List<string> dirsLower)
+        {
+            monDirsLower = new Dictionary<int, string>();
             dirsLower = new List<string>();
             int gs, ge, wcs, wce, ss, se;
             if (!TryFindJsonMember(s, profileStart, profileEnd, "general", out gs, out ge)) return false;
@@ -1517,8 +1719,17 @@ namespace WeSteamBridge
                         if (!string.IsNullOrEmpty(dir))
                         {
                             string dl = dir.TrimEnd('\\', '/').ToLowerInvariant();
-                            if (!string.IsNullOrEmpty(dl) && !dirsLower.Contains(dl))
-                                dirsLower.Add(dl);
+                            if (!string.IsNullOrEmpty(dl))
+                            {
+                                if (!dirsLower.Contains(dl))
+                                    dirsLower.Add(dl);
+                                if (!string.IsNullOrEmpty(mk) && mk.StartsWith("Monitor", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    int mIdx;
+                                    if (int.TryParse(mk.Substring(7), NumberStyles.Integer, CultureInfo.InvariantCulture, out mIdx) && mIdx >= 0)
+                                        monDirsLower[mIdx] = dl;
+                                }
+                            }
                         }
                     }
                     catch { }
@@ -1576,8 +1787,30 @@ namespace WeSteamBridge
             return true;
         }
 
+        private static void ReadWeSelectedMonitorDirs(
+            string cfgPath,
+            out Dictionary<int, string> selectedMonitorDirsLower,
+            out List<string> selectedDirsLower,
+            out bool readOk)
+        {
+            int ignoredFade;
+            ReadWeConfigStateCore(cfgPath, out selectedMonitorDirsLower, out selectedDirsLower, out ignoredFade, out readOk);
+        }
+
         private static void ReadWeConfigState(string cfgPath, out List<string> selectedDirsLower, out int fadeMs, out bool readOk)
         {
+            Dictionary<int, string> ignoredMon;
+            ReadWeConfigStateCore(cfgPath, out ignoredMon, out selectedDirsLower, out fadeMs, out readOk);
+        }
+
+        private static void ReadWeConfigStateCore(
+            string cfgPath,
+            out Dictionary<int, string> selectedMonitorDirsLower,
+            out List<string> selectedDirsLower,
+            out int fadeMs,
+            out bool readOk)
+        {
+            selectedMonitorDirsLower = new Dictionary<int, string>();
             selectedDirsLower = new List<string>();
             fadeMs = 0;
             readOk = false;
@@ -1601,10 +1834,12 @@ namespace WeSteamBridge
             string curUser = Environment.UserName ?? "";
             int prefStart = 0, prefEnd = 0;
             bool hasPref = false;
+            bool hasCurUser = false;
             bool prefHasSelected = false;
             int ownerStart = 0, ownerEnd = 0;
             bool hasOwner = false;
             List<string> ownerDirs = null;
+            Dictionary<int, string> ownerMonDirs = null;
 
             while (i < limit)
             {
@@ -1620,15 +1855,19 @@ namespace WeSteamBridge
                 if (!string.Equals(key, "?installdirectory", StringComparison.OrdinalIgnoreCase) && vs < ve && s[vs] == '{')
                 {
                     bool isCurUser = !string.IsNullOrEmpty(curUser) && string.Equals(key, curUser, StringComparison.OrdinalIgnoreCase);
+                    Dictionary<int, string> monDirs;
                     List<string> dirs;
-                    bool hasSel = TryReadSelectedDirs(s, vs, ve, out dirs);
+                    bool hasSel = TryReadSelectedMonitorDirs(s, vs, ve, out monDirs, out dirs);
                     if (isCurUser)
                     {
-                        prefStart = vs; prefEnd = ve; hasPref = true;
-                        if (hasSel)
+                        int gs, ge;
+                        bool hasGen = TryFindJsonMember(s, vs, ve, "general", out gs, out ge);
+                        if (hasGen)
                         {
+                            prefStart = vs; prefEnd = ve; hasPref = true; hasCurUser = true;
+                            selectedMonitorDirsLower = monDirs;
                             selectedDirsLower = dirs;
-                            prefHasSelected = true;
+                            prefHasSelected = hasSel;
                         }
                     }
                     else if (!hasPref)
@@ -1641,19 +1880,30 @@ namespace WeSteamBridge
                     }
                     if (hasSel && !hasOwner)
                     {
-                        ownerStart = vs; ownerEnd = ve; ownerDirs = dirs; hasOwner = true;
+                        ownerStart = vs; ownerEnd = ve; ownerDirs = dirs; ownerMonDirs = monDirs; hasOwner = true;
                     }
                 }
                 i = ve;
             }
-            if (selectedDirsLower.Count == 0 && ownerDirs != null) selectedDirsLower = ownerDirs;
+            if (!hasCurUser && selectedDirsLower.Count == 0 && ownerDirs != null)
+            {
+                selectedDirsLower = ownerDirs;
+                if (ownerMonDirs != null) selectedMonitorDirsLower = ownerMonDirs;
+            }
             bool hasTrans = false;
-            if (hasPref && prefHasSelected)
+            if (hasCurUser)
+            {
                 TryReadBrowseFadeMs(s, prefStart, prefEnd, out hasTrans, out fadeMs);
-            if (!hasTrans && hasOwner)
-                TryReadBrowseFadeMs(s, ownerStart, ownerEnd, out hasTrans, out fadeMs);
-            if (!hasTrans && hasPref && !prefHasSelected)
-                TryReadBrowseFadeMs(s, prefStart, prefEnd, out hasTrans, out fadeMs);
+            }
+            else
+            {
+                if (hasPref && prefHasSelected)
+                    TryReadBrowseFadeMs(s, prefStart, prefEnd, out hasTrans, out fadeMs);
+                if (!hasTrans && hasOwner)
+                    TryReadBrowseFadeMs(s, ownerStart, ownerEnd, out hasTrans, out fadeMs);
+                if (!hasTrans && hasPref && !prefHasSelected)
+                    TryReadBrowseFadeMs(s, prefStart, prefEnd, out hasTrans, out fadeMs);
+            }
             readOk = true;
         }
 
@@ -6369,6 +6619,8 @@ namespace WeSteamBridge
             string stateFileArg = "";
             int parentPidArg = -1;
             int maxDimArg = 2560;
+            string projectArg = "";
+            int timeoutMsArg = 3500;
             List<string> reqTags = new List<string>();
             List<string> reqGroups = new List<string>();
             List<string> exclTags = new List<string>();
@@ -6396,6 +6648,8 @@ namespace WeSteamBridge
                 else if (a == "--state-file" && i + 1 < args.Length) stateFileArg = args[++i];
                 else if (a == "--parent-pid" && i + 1 < args.Length) int.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out parentPidArg);
                 else if (a == "--max-dim" && i + 1 < args.Length) int.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out maxDimArg);
+                else if (a == "--project" && i + 1 < args.Length) projectArg = args[++i];
+                else if (a == "--timeout" && i + 1 < args.Length) int.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out timeoutMsArg);
                 else if (a == "--sort" && i + 1 < args.Length) sort = args[++i].ToLowerInvariant();
                 else if (a == "--page" && i + 1 < args.Length) uint.TryParse(args[++i], out page);
                 else if (a == "--trend-days" && i + 1 < args.Length) uint.TryParse(args[++i], out trendDays);
@@ -6432,6 +6686,11 @@ namespace WeSteamBridge
             if (cmd == "probe-active")
             {
                 RunProbeActive();
+                return 0;
+            }
+            if (cmd == "exit-we")
+            {
+                RunExitWe(timeoutMsArg);
                 return 0;
             }
             if (cmd == "desktop-layout")
@@ -6473,7 +6732,7 @@ namespace WeSteamBridge
             }
             if (cmd == "apply-props")
             {
-                RunApplyProps(weExe, positional.Count > 0 ? positional[0] : "", monitor);
+                RunApplyProps(weExe, weDir, positional.Count > 0 ? positional[0] : "", monitor, projectArg);
                 return 0;
             }
             if (cmd == "control")
