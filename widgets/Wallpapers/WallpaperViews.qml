@@ -118,10 +118,6 @@ Item {
         scrollResumeTimer.restart()
     }
 
-    function animTierForDist(dist: real): int {
-        return Math.min(6, Math.floor(Math.abs(dist) + 0.45) + 1)
-    }
-
     onAnimPausedChanged: {
         if (animPaused) {
             animWaveTimer.stop()
@@ -1192,9 +1188,8 @@ Item {
                 readonly property real focusAmt: views.focusWeight(relPos)
                 readonly property bool isCenter: virtualIdx === radialStage.targetScrollIdx
                 readonly property bool allowHiRes: !views.animPaused && Math.abs(relPos) < 0.30
-                readonly property bool onScreen: valid && Math.abs(relPos) <= 4.55
                 readonly property string aSrc: itemData ? views.itemAnimUrl(itemData) : ""
-                readonly property bool isGif: onScreen && aSrc !== ""
+                readonly property bool isGif: valid && isCenter && aSrc !== ""
                 readonly property bool isCur: itemData ? views.itemIsCurrent(itemData) : false
                 readonly property bool isHovered: valid && radialStage._hoveredValid && virtualIdx === radialStage.hoveredVirtualIdx
                 property real hoverAmt: isHovered ? 1.0 : 0.0
@@ -1301,10 +1296,10 @@ Item {
                     }
                 }
 
-                // Live animated WebP playback across ALL 9 visible radial wedges (staggered ring activation after open/scroll; drops FBOs while scrolling/hidden!)
+                // Live animated WebP playback on focused center wedge only (drops FBOs while scrolling/hidden!)
                 Loader {
                     id: wAnimLoader
-                    readonly property int tier: views.animTierForDist(wedge.relPos)
+                    readonly property int tier: 1
                     readonly property bool stageOn: views.activeVisible && radialStage.visible && wedge.isGif && wedge.aSrc !== ""
                     readonly property bool waveHit: !views.animPaused && views.animWave >= tier
                     property bool animMounted: false
@@ -1319,7 +1314,6 @@ Item {
 
                         property string latchedSrc: ""
                         readonly property bool waveReady: !views.animPaused && views.animWave >= wAnimLoader.tier
-                        readonly property bool hiFbo: Math.abs(wedge.relPos) < 0.6
                         function syncSrc() {
                             if (waveReady && latchedSrc !== wedge.aSrc)
                                 latchedSrc = wedge.aSrc
@@ -1343,7 +1337,7 @@ Item {
                             visible: false
                             layer.enabled: wAnimRoot.animActive
                             layer.smooth: true
-                            layer.textureSize: wAnimRoot.hiFbo ? Qt.size(1280, 720) : Qt.size(960, 540)
+                            layer.textureSize: Qt.size(1280, 720)
                             AnimatedImage {
                                 id: wAnimImg
                                 property bool hasAnimated: false
@@ -1364,7 +1358,7 @@ Item {
                             visible: false
                             layer.enabled: wAnimRoot.animActive
                             layer.smooth: true
-                            layer.textureSize: wAnimRoot.hiFbo ? Qt.size(1280, 720) : Qt.size(960, 540)
+                            layer.textureSize: Qt.size(1280, 720)
                             Shape {
                                 anchors.fill: parent
                                 preferredRendererType: Shape.CurveRenderer

@@ -862,8 +862,9 @@ def is_valid_anim_webp(path: str) -> bool:
             if int(getattr(im, "n_frames", 1)) < 2:
                 return False
             w, h = im.size
-            # Reject legacy blurry 640x360 WebPs so they auto-upgrade to crisp 1280x720 HD
-            if max(w, h) < 960 or min(w, h) < 360 or (w * h) < 500_000:
+            # Reject legacy blurry 640x360 WebPs (230k px) while allowing HD portrait (720x1280),
+            # square (720x720), ultrawide (1280x360), and native 480p-portrait (480x854) videos.
+            if max(w, h) < 700 or min(w, h) < 280 or (w * h) < 300_000:
                 return False
             im.seek(0)
             rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
@@ -1402,7 +1403,10 @@ def _save_seamless_anim_webp(
 def _scale_anim_dims(w: int, h: int, max_w: int = ANIM_OUT_W, max_h: int = ANIM_OUT_H):
     if w <= 0 or h <= 0:
         return (ANIM_OUT_W, ANIM_OUT_H)
-    sc = min(float(max_w) / float(w), float(max_h) / float(h), 1.0)
+    long_lim = max(int(max_w), int(max_h))
+    short_lim = min(int(max_w), int(max_h))
+    lim_w, lim_h = (short_lim, long_lim) if h > w else (long_lim, short_lim)
+    sc = min(float(lim_w) / float(w), float(lim_h) / float(h), 1.0)
     nw = max(160, int(round(w * sc)) & ~1)
     nh = max(120, int(round(h * sc)) & ~1)
     return (nw, nh)
