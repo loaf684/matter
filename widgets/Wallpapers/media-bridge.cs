@@ -191,6 +191,9 @@ namespace MediaBridge
         [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
         private static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
 
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
         [DllImport("mfplat.dll")]
         private static extern int MFStartup(int version, int flags);
 
@@ -4094,10 +4097,86 @@ namespace MediaBridge
             }
         }
 
+        private sealed class NoActivateVideoSurface : Panel
+        {
+            public Action OnVideoClick;
+            public Action OnVideoRefresh;
+            public Action<bool> OnMouseNav;
+
+            public NoActivateVideoSurface()
+            {
+                Dock = DockStyle.Fill;
+                BackColor = Color.FromArgb(6, 8, 14);
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint, true);
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                if (m.Msg == 0x0021) // WM_MOUSEACTIVATE
+                {
+                    m.Result = (IntPtr)3; // MA_NOACTIVATE
+                    return;
+                }
+                if (m.Msg == 0x020B || m.Msg == 0x020D) // WM_XBUTTONDOWN | WM_XBUTTONDBLCLK
+                {
+                    m.Result = (IntPtr)1;
+                    return;
+                }
+                if (m.Msg == 0x020C) // WM_XBUTTONUP
+                {
+                    int xb = (int)(((long)m.WParam >> 16) & 0xFFFF);
+                    if ((xb == 1 || xb == 2) && OnMouseNav != null) OnMouseNav(xb == 2);
+                    m.Result = (IntPtr)1;
+                    return;
+                }
+                if (m.Msg == 0x0319) // WM_APPCOMMAND
+                {
+                    int cmd = (int)(((long)m.LParam >> 16) & 0x0FFF);
+                    if ((cmd == 1 || cmd == 2) && OnMouseNav != null)
+                    {
+                        OnMouseNav(cmd == 2);
+                        m.Result = (IntPtr)1;
+                        return;
+                    }
+                }
+                if (m.Msg == 0x0202) // WM_LBUTTONUP
+                {
+                    if (OnVideoClick != null) OnVideoClick();
+                }
+                base.WndProc(ref m);
+                if (m.Msg == 0x0005 || m.Msg == 0x000F) // WM_SIZE | WM_PAINT
+                {
+                    if (OnVideoRefresh != null) OnVideoRefresh();
+                }
+            }
+        }
+
+        private sealed class VideoNavMessageFilter : IMessageFilter
+        {
+            private readonly Action<bool> _onNav;
+            public VideoNavMessageFilter(Action<bool> onNav) { _onNav = onNav; }
+
+            public bool PreFilterMessage(ref Message m)
+            {
+                if (m.Msg == 0x020B || m.Msg == 0x020D) // WM_XBUTTONDOWN | WM_XBUTTONDBLCLK
+                    return true;
+                if (m.Msg == 0x020C) // WM_XBUTTONUP (catches HostForm + VideoSurface + any internal EVR child HWND)
+                {
+                    int xb = (int)(((long)m.WParam >> 16) & 0xFFFF);
+                    if ((xb == 1 || xb == 2) && _onNav != null)
+                        _onNav(xb == 2);
+                    return true;
+                }
+                return false;
+            }
+        }
+
         private sealed class NoActivateVideoForm : Form
         {
             public Action OnVideoClick;
             public Action OnVideoRefresh;
+            public Action<bool> OnMouseNav;
+            private NoActivateVideoSurface _surface;
 
             public NoActivateVideoForm()
             {
@@ -4106,6 +4185,30 @@ namespace MediaBridge
                 StartPosition = FormStartPosition.Manual;
                 BackColor = Color.FromArgb(6, 8, 14);
                 SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint, true);
+            }
+
+            public void DestroyVideoSurface()
+            {
+                if (_surface != null)
+                {
+                    var old = _surface;
+                    _surface = null;
+                    try { Controls.Remove(old); } catch { }
+                    try { old.Dispose(); } catch { }
+                }
+                try { Invalidate(true); Update(); } catch { }
+            }
+
+            public IntPtr RecreateVideoSurface()
+            {
+                DestroyVideoSurface();
+                var panel = new NoActivateVideoSurface();
+                panel.OnVideoClick = () => { if (OnVideoClick != null) OnVideoClick(); };
+                panel.OnVideoRefresh = () => { if (OnVideoRefresh != null) OnVideoRefresh(); };
+                panel.OnMouseNav = fwd => { if (OnMouseNav != null) OnMouseNav(fwd); };
+                Controls.Add(panel);
+                _surface = panel;
+                return panel.Handle;
             }
 
             protected override bool ShowWithoutActivation { get { return true; } }
@@ -4126,6 +4229,28 @@ namespace MediaBridge
                 {
                     m.Result = (IntPtr)3; // MA_NOACTIVATE — never steal focus from MatterMediaBrowser!
                     return;
+                }
+                if (m.Msg == 0x020B || m.Msg == 0x020D) // WM_XBUTTONDOWN | WM_XBUTTONDBLCLK
+                {
+                    m.Result = (IntPtr)1;
+                    return;
+                }
+                if (m.Msg == 0x020C) // WM_XBUTTONUP
+                {
+                    int xb = (int)(((long)m.WParam >> 16) & 0xFFFF);
+                    if ((xb == 1 || xb == 2) && OnMouseNav != null) OnMouseNav(xb == 2);
+                    m.Result = (IntPtr)1;
+                    return;
+                }
+                if (m.Msg == 0x0319) // WM_APPCOMMAND
+                {
+                    int cmd = (int)(((long)m.LParam >> 16) & 0x0FFF);
+                    if ((cmd == 1 || cmd == 2) && OnMouseNav != null)
+                    {
+                        OnMouseNav(cmd == 2);
+                        m.Result = (IntPtr)1;
+                        return;
+                    }
                 }
                 if (m.Msg == 0x0202) // WM_LBUTTONUP
                 {
@@ -4176,6 +4301,23 @@ namespace MediaBridge
             private static RECT LastOwnerRect;
             private static double RelX = 0.05, RelY = 0.08, RelW = 0.60, RelH = 0.72;
             private static bool VisibleOnScreen = false;
+            private static long LastNavForwardTick = 0;
+
+            private static void ForwardMouseNavToOwner(bool isForward)
+            {
+                long now = Environment.TickCount;
+                if (Math.Abs(now - LastNavForwardTick) < 120)
+                    return;
+                LastNavForwardTick = now;
+                IntPtr hOwner = OwnerHwnd;
+                if (hOwner == IntPtr.Zero || !IsWindow(hOwner))
+                    hOwner = FindWindowW(null, OwnerTitle);
+                if (hOwner == IntPtr.Zero || !IsWindow(hOwner))
+                    return;
+                IntPtr vk = (IntPtr)(isForward ? 0xA7 : 0xA6); // VK_BROWSER_FORWARD / VK_BROWSER_BACK
+                PostMessageW(hOwner, 0x0100, vk, (IntPtr)0x00000001); // WM_KEYDOWN
+                PostMessageW(hOwner, 0x0101, vk, (IntPtr)unchecked((int)0xC0000001)); // WM_KEYUP
+            }
 
             private static void EnsureStaStarted()
             {
@@ -4214,10 +4356,14 @@ namespace MediaBridge
                     }
                     catch { }
 
+                    var navFilter = new VideoNavMessageFilter(fwd => { try { ForwardMouseNavToOwner(fwd); } catch { } });
+                    Application.AddMessageFilter(navFilter);
+
                     var form = new NoActivateVideoForm();
                     IntPtr dummy = form.Handle; // force HWND creation on this STA thread before publishing
                     form.OnVideoClick = () => { try { ExecuteCommandOnSta("toggle", 0); } catch { } };
                     form.OnVideoRefresh = () => { if (Player != null) try { Player.UpdateVideo(); } catch { } };
+                    form.OnMouseNav = fwd => { try { ForwardMouseNavToOwner(fwd); } catch { } };
 
                     var timer = new System.Windows.Forms.Timer();
                     timer.Interval = 120;
@@ -4297,13 +4443,20 @@ namespace MediaBridge
                     try { Marshal.ReleaseComObject(Player); } catch { }
                     Player = null;
                 }
+                if (HostForm != null && !HostForm.IsDisposed)
+                {
+                    HostForm.DestroyVideoSurface();
+                }
             }
 
             private static void HideFormOnSta()
             {
                 VisibleOnScreen = false;
                 if (HostForm != null && !HostForm.IsDisposed)
+                {
                     ShowWindow(HostForm.Handle, 0); // SW_HIDE
+                    HostForm.DestroyVideoSurface();
+                }
             }
 
             private static bool PositionOverOwnerOnSta(bool showIfReady)
@@ -4430,8 +4583,10 @@ namespace MediaBridge
 
                 try
                 {
+                    // Fresh child HWND per playback completely destroys any previous EVR/DWM frame surface
+                    IntPtr targetHwnd = audioOnly ? HostForm.Handle : HostForm.RecreateVideoSurface();
                     IMFPMediaPlayer p;
-                    int hr = MFPCreateMediaPlayer(null, false, 0, IntPtr.Zero, HostForm.Handle, out p);
+                    int hr = MFPCreateMediaPlayer(null, false, 0, IntPtr.Zero, targetHwnd, out p);
                     if (hr != 0 || p == null)
                     {
                         if (reportErrors)
@@ -4481,8 +4636,9 @@ namespace MediaBridge
 
                     if (!audioOnly)
                     {
-                        PositionOverOwnerOnSta(true);
                         Player.Play();
+                        Player.UpdateVideo();
+                        PositionOverOwnerOnSta(true);
                         Player.UpdateVideo();
                     }
                     else
@@ -4518,6 +4674,7 @@ namespace MediaBridge
                 HideFormOnSta();
                 lock (Sync)
                 {
+                    ActiveLocalPath = "";
                     ExpectedPlaying = false;
                     State = "stopped";
                     PosSec = 0;

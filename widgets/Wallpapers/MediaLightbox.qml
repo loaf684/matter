@@ -153,6 +153,10 @@ Rectangle {
 
     readonly property bool isPlayableMedia: isVideo || isAudio
 
+    readonly property bool isPendingPwVideo: source === "pawchive" && pwPost !== null
+        && pwMediaList.length === 0 && media.pwDetailLoading
+        && ((pwPost.videoCount || 0) > 0 || (pwPost.audioCount || 0) > 0)
+
     readonly property bool isNonVisualFile: source === "pawchive" && curPwMedia !== null
         && curPwMedia.kind !== "image" && curPwMedia.kind !== "gif"
         && curPwMedia.kind !== "video" && curPwMedia.kind !== "audio"
@@ -429,6 +433,14 @@ Rectangle {
     onMediaIndexChanged: {
         justDownloadedUrl = ""
         justAppliedUrl = ""
+        if (open) {
+            if (!isPlayableMedia || activeRawVideoUrl === "")
+                stopVideo()
+            else if (activeVideoUrlSent !== activeRawVideoUrl || activeVideoAudioOnly !== isAudio) {
+                stopVideo()
+                videoStartTimer.restart()
+            }
+        }
     }
     onPwPostChanged: {
         const nextKey = pwPost ? String(pwPost.key || "") : ""
@@ -441,8 +453,15 @@ Rectangle {
             justDownloadedUrl = ""
             justDownloadedBatchKey = ""
             justAppliedUrl = ""
+            // Stop previous video immediately so the old frame never lingers while the new post loads
+            stopVideo()
         }
-        if (open) videoStartTimer.restart()
+        if (open) {
+            if (isPlayableMedia && activeRawVideoUrl !== "" && activeVideoUrlSent !== activeRawVideoUrl)
+                videoStartTimer.restart()
+            else if (!isPlayableMedia && !isPendingPwVideo)
+                stopVideo()
+        }
     }
     onDbPostChanged: {
         const nextId = dbPost ? String(dbPost.id || "") : ""
@@ -454,13 +473,11 @@ Rectangle {
             showFavGroupPicker = false
             justDownloadedUrl = ""
             justAppliedUrl = ""
-            if (open) {
-                if (!isPlayableMedia || activeRawVideoUrl === "")
-                    stopVideo()
-                else
-                    videoStartTimer.restart()
-            }
+            stopVideo()
+            if (open && isPlayableMedia && activeRawVideoUrl !== "")
+                videoStartTimer.restart()
         } else if (open && isPlayableMedia && activeRawVideoUrl !== "" && activeVideoUrlSent !== activeRawVideoUrl) {
+            stopVideo()
             videoStartTimer.restart()
         }
     }
@@ -471,15 +488,21 @@ Rectangle {
         if (open) {
             lastPwPostKey = pwPost ? String(pwPost.key || "") : ""
             lastDbPostId = dbPost ? String(dbPost.id || "") : ""
-            mediaIndex = 0
+            if (mediaIndex < 0 || mediaIndex >= Math.max(1, pwMediaList.length))
+                mediaIndex = 0
             zoomLevel = 1.0
             zoomFlick.contentX = 0
             zoomFlick.contentY = 0
             showFavGroupPicker = false
+            stopVideo()
             videoStartTimer.restart()
         } else {
+            lastPwPostKey = ""
             lastDbPostId = ""
+            mediaIndex = 0
             stopVideo()
+            if (media && typeof media.cancelDetailFetch === "function")
+                media.cancelDetailFetch()
         }
     }
     Component.onDestruction: stopVideo()
@@ -514,10 +537,10 @@ Rectangle {
         navigatePost(delta)
     }
 
-    // Consume background clicks cleanly
+    // Consume background clicks cleanly (never swallow Back/Forward mouse buttons!)
     MouseArea {
         anchors.fill: parent
-        acceptedButtons: Qt.AllButtons
+        acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
         onClicked: {}
     }
 
@@ -741,32 +764,39 @@ Rectangle {
                                 height: Math.max(40, Math.round(Math.max(40, zoomFlick.height - 20) * (box.isPlayableMedia ? 1.0 : box.zoomLevel)))
 
                                 // Progressive instant thumbnail preview while full-res image/video buffers or behind audio card
+                                // Opacity is gated on Image.Ready so QtQuick never paints the previous post's stale pixmap while loading!
                                 Image {
-                                    anchors.fill: parent
-                                    visible: box.open && box.activeThumbUrl !== "" && !box.isNonVisualFile
+                                    id: thumbImg
+                                    readonly property bool wantShow: box.open && box.activeThumbUrl !== "" && !box.isNonVisualFile
                                         && (box.isAudio
                                             ? true
-                                            : (box.isVideo
+                                            : ((box.isVideo || box.isPendingPwVideo)
                                                 ? (box.videoState !== "playing" && box.videoState !== "paused")
                                                 : (box.isGif ? !(gifLoader.item && gifLoader.item.status === AnimatedImage.Ready) : mainImg.status !== Image.Ready)))
-                                    source: visible ? box.activeThumbUrl : ""
+                                    anchors.fill: parent
+                                    visible: wantShow
+                                    source: wantShow ? box.activeThumbUrl : ""
                                     fillMode: Image.PreserveAspectFit
                                     smooth: true
                                     asynchronous: true
                                     cache: true
-                                    opacity: box.isAudio ? 0.25 : (((!box.isPlayableMedia && mainImg.status === Image.Error) || (box.isPlayableMedia && box.videoState === "error")) ? 0.45 : 1.0)
+                                    opacity: status === Image.Ready
+                                        ? (box.isAudio ? 0.25 : (((!box.isPlayableMedia && mainImg.status === Image.Error) || (box.isPlayableMedia && box.videoState === "error")) ? 0.45 : 1.0))
+                                        : 0.0
                                 }
 
-                                // Static / High-Res Image
+                                // Static / High-Res Image (opacity gated on Image.Ready so switching posts never flashes previous image!)
                                 Image {
                                     id: mainImg
+                                    readonly property bool wantShow: box.open && box.activeImageUrl !== "" && !box.isGif && !box.isPlayableMedia && !box.isPendingPwVideo && !box.isNonVisualFile
                                     anchors.fill: parent
-                                    visible: box.open && box.activeImageUrl !== "" && !box.isGif && !box.isPlayableMedia && !box.isNonVisualFile
-                                    source: visible ? box.activeImageUrl : ""
+                                    visible: wantShow
+                                    source: wantShow ? box.activeImageUrl : ""
                                     fillMode: Image.PreserveAspectFit
                                     smooth: true
                                     asynchronous: true
                                     cache: true
+                                    opacity: status === Image.Ready ? 1.0 : 0.0
                                 }
 
                                 // Animated GIF
@@ -826,7 +856,7 @@ Rectangle {
 
                             // Video streaming / buffering progress overlay (shown over poster thumbnail while connecting)
                             Rectangle {
-                                visible: box.isVideo && box.activeRawVideoUrl !== "" && box.videoState === "loading"
+                                visible: (box.isVideo && box.activeRawVideoUrl !== "" && box.videoState === "loading") || box.isPendingPwVideo
                                 anchors.centerIn: parent
                                 width: Math.max(220, vidBufCol.implicitWidth + 32)
                                 height: vidBufCol.implicitHeight + 24

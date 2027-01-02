@@ -334,6 +334,7 @@ Write-Step "Preparing Wallpapers native helpers & Wallpaper Engine settings"
 
 $weScript = Join-Path $InstallDir "widgets\Wallpapers\wallpaper-engine.ps1"
 $mediaBridgeScript = Join-Path $InstallDir "widgets\Wallpapers\ensure-bridge.ps1"
+$nativePickerBuildScript = Join-Path $InstallDir "widgets\Wallpapers\native-picker\build.ps1"
 
 if (Test-Path -LiteralPath $weScript) {
     $prevEap = $ErrorActionPreference
@@ -370,6 +371,26 @@ if (Test-Path -LiteralPath $mediaBridgeScript) {
         }
     } catch {
         Write-Warn "Could not pre-compile media-bridge.exe: $($_.Exception.Message)"
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
+if (Test-Path -LiteralPath $nativePickerBuildScript) {
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        $npOut = (& powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File $nativePickerBuildScript 2>$null) -join "`n"
+        if ($npOut) {
+            $npObj = $npOut | ConvertFrom-Json
+            if ($npObj -and $npObj.ok) {
+                Write-Ok "Native D3D11 Wallpaper Picker ready: $($npObj.exePath)"
+            } else {
+                Write-Warn "Could not pre-compile matter-picker.exe (will use QML fallback until Visual Studio C++ Build Tools are installed)."
+            }
+        }
+    } catch {
+        Write-Warn "Could not pre-compile matter-picker.exe: $($_.Exception.Message)"
     } finally {
         $ErrorActionPreference = $prevEap
     }

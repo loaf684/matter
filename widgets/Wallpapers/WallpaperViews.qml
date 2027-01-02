@@ -75,6 +75,8 @@ Item {
             return Math.abs(safeIndex - sandyStage.scrollPos) > 0.012
         if (viewMode === "collection")
             return Math.abs(safeIndex - collectionStage.scrollPos) > 0.012
+        if (viewMode === "orbit")
+            return Math.abs(orbitStage.targetScrollIdx - orbitStage.scrollPos) > 0.012
         return false
     }
 
@@ -193,6 +195,8 @@ Item {
             return Math.min(height - 64, Math.round(sandyStage.stripBottomY + 2))
         if (viewMode === "collection")
             return Math.min(height - 64, Math.round(collectionStage.stackBottomY + 8))
+        if (viewMode === "orbit")
+            return Math.min(height - 64, Math.round(orbitStage.orbitBottomY))
         return height - 76
     }
 
@@ -331,6 +335,9 @@ Item {
         if (viewMode === "radial" && totalCount > 1) {
             next = ((next % totalCount) + totalCount) % totalCount
             radialStage.stepVirtualBy(delta)
+        } else if (viewMode === "orbit" && totalCount > 1) {
+            next = ((next % totalCount) + totalCount) % totalCount
+            orbitStage.stepVirtualBy(delta)
         } else {
             next = Math.max(0, Math.min(totalCount - 1, next))
         }
@@ -985,32 +992,6 @@ Item {
             }
         }
 
-        Rectangle {
-            z: 100
-            visible: views.safeIndex > 0
-            anchors.left: parent.left; anchors.leftMargin: 22; anchors.verticalCenter: parent.verticalCenter
-            width: 36; height: 48; radius: 12
-            color: cPrevH.containsMouse ? Qt.alpha("#FFFFFF", 0.22) : Qt.alpha("#0B0D14", 0.74)
-            border.width: 1; border.color: Qt.alpha("#FFFFFF", cPrevH.containsMouse ? 0.36 : 0.18)
-            scale: cPrevH.containsMouse ? 1.06 : 1.0
-            Behavior on color { ColorAnimation { duration: 140 } }
-            Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
-            Text { anchors.centerIn: parent; text: views.wallpapers.theme.icons.chevronLeft; color: "#FFFFFF"; font.family: views.wallpapers.theme.iconFontFamily; font.pixelSize: 18 + views.wallpapers.theme.iconSizeAdjust }
-            MouseArea { id: cPrevH; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: views.stepBy(-1) }
-        }
-        Rectangle {
-            z: 100
-            visible: views.safeIndex >= 0 && views.safeIndex < views.totalCount - 1
-            anchors.right: parent.right; anchors.rightMargin: 22; anchors.verticalCenter: parent.verticalCenter
-            width: 36; height: 48; radius: 12
-            color: cNextH.containsMouse ? Qt.alpha("#FFFFFF", 0.22) : Qt.alpha("#0B0D14", 0.74)
-            border.width: 1; border.color: Qt.alpha("#FFFFFF", cNextH.containsMouse ? 0.36 : 0.18)
-            scale: cNextH.containsMouse ? 1.06 : 1.0
-            Behavior on color { ColorAnimation { duration: 140 } }
-            Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
-            Text { anchors.centerIn: parent; text: views.wallpapers.theme.icons.chevronRight; color: "#FFFFFF"; font.family: views.wallpapers.theme.iconFontFamily; font.pixelSize: 18 + views.wallpapers.theme.iconSizeAdjust }
-            MouseArea { id: cNextH; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: views.stepBy(1) }
-        }
     }
 
     // ════════════════════════════════════════════════════════════════════════
@@ -2913,32 +2894,6 @@ Item {
             }
         }
 
-        Rectangle {
-            z: 120
-            visible: views.safeIndex > 0
-            anchors.left: parent.left; anchors.leftMargin: 22; anchors.verticalCenter: parent.verticalCenter
-            width: 36; height: 48; radius: 12
-            color: dPrevH.containsMouse ? Qt.alpha("#FFFFFF", 0.22) : Qt.alpha("#0B0D14", 0.74)
-            border.width: 1; border.color: Qt.alpha("#FFFFFF", dPrevH.containsMouse ? 0.36 : 0.18)
-            scale: dPrevH.containsMouse ? 1.06 : 1.0
-            Behavior on color { ColorAnimation { duration: 140 } }
-            Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
-            Text { anchors.centerIn: parent; text: views.wallpapers.theme.icons.chevronLeft; color: "#FFFFFF"; font.family: views.wallpapers.theme.iconFontFamily; font.pixelSize: 18 + views.wallpapers.theme.iconSizeAdjust }
-            MouseArea { id: dPrevH; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: views.stepBy(-1) }
-        }
-        Rectangle {
-            z: 120
-            visible: views.safeIndex >= 0 && views.safeIndex < views.totalCount - 1
-            anchors.right: parent.right; anchors.rightMargin: 22; anchors.verticalCenter: parent.verticalCenter
-            width: 36; height: 48; radius: 12
-            color: dNextH.containsMouse ? Qt.alpha("#FFFFFF", 0.22) : Qt.alpha("#0B0D14", 0.74)
-            border.width: 1; border.color: Qt.alpha("#FFFFFF", dNextH.containsMouse ? 0.36 : 0.18)
-            scale: dNextH.containsMouse ? 1.06 : 1.0
-            Behavior on color { ColorAnimation { duration: 140 } }
-            Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
-            Text { anchors.centerIn: parent; text: views.wallpapers.theme.icons.chevronRight; color: "#FFFFFF"; font.family: views.wallpapers.theme.iconFontFamily; font.pixelSize: 18 + views.wallpapers.theme.iconSizeAdjust }
-            MouseArea { id: dNextH; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: views.stepBy(1) }
-        }
     }
 
     // ════════════════════════════════════════════════════════════════════════
@@ -3211,32 +3166,6 @@ Item {
             }
         }
 
-        Rectangle {
-            z: 200
-            visible: views.safeIndex > 0
-            anchors.left: parent.left; anchors.leftMargin: 22; anchors.verticalCenter: parent.verticalCenter
-            width: 36; height: 48; radius: 12
-            color: hPrevH.containsMouse ? Qt.alpha("#FFFFFF", 0.22) : Qt.alpha("#0B0D14", 0.74)
-            border.width: 1; border.color: Qt.alpha("#FFFFFF", hPrevH.containsMouse ? 0.36 : 0.18)
-            scale: hPrevH.containsMouse ? 1.06 : 1.0
-            Behavior on color { ColorAnimation { duration: 140 } }
-            Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
-            Text { anchors.centerIn: parent; text: views.wallpapers.theme.icons.chevronLeft; color: "#FFFFFF"; font.family: views.wallpapers.theme.iconFontFamily; font.pixelSize: 18 + views.wallpapers.theme.iconSizeAdjust }
-            MouseArea { id: hPrevH; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: views.stepBy(-1) }
-        }
-        Rectangle {
-            z: 200
-            visible: views.safeIndex >= 0 && views.safeIndex < views.totalCount - 1
-            anchors.right: parent.right; anchors.rightMargin: 22; anchors.verticalCenter: parent.verticalCenter
-            width: 36; height: 48; radius: 12
-            color: hNextH.containsMouse ? Qt.alpha("#FFFFFF", 0.22) : Qt.alpha("#0B0D14", 0.74)
-            border.width: 1; border.color: Qt.alpha("#FFFFFF", hNextH.containsMouse ? 0.36 : 0.18)
-            scale: hNextH.containsMouse ? 1.06 : 1.0
-            Behavior on color { ColorAnimation { duration: 140 } }
-            Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
-            Text { anchors.centerIn: parent; text: views.wallpapers.theme.icons.chevronRight; color: "#FFFFFF"; font.family: views.wallpapers.theme.iconFontFamily; font.pixelSize: 18 + views.wallpapers.theme.iconSizeAdjust }
-            MouseArea { id: hNextH; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: views.stepBy(1) }
-        }
     }
 
     // ════════════════════════════════════════════════════════════════════════
@@ -3816,6 +3745,172 @@ Item {
                             views.activateItem(colCard.itemData)
                         else
                             views.selectIndex(colCard.itemIdx)
+                    }
+                }
+            }
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // 12) 3D ORBITAL RING (INFINITE CYLINDRICAL 3D RING WITH POINTER TILT)
+    // ═══════════════════════════════════════════════════════════════════════════
+    Item {
+        id: orbitStage
+        anchors.fill: parent
+        visible: views.viewMode === "orbit" && views.totalCount > 0 && views.stageMounted
+
+        readonly property int poolSize: Math.min(11, Math.max(0, views.totalCount))
+        readonly property int ringSlots: Math.max(5, Math.min(11, views.totalCount))
+        property int targetScrollIdx: 0
+        property real scrollPos: 0
+        property bool _snapScroll: true
+        readonly property int centerIdx: Math.round(scrollPos)
+
+        Behavior on scrollPos {
+            enabled: !orbitStage._snapScroll && orbitStage.visible && views.activeVisible
+            SpringAnimation { spring: 4.8; damping: 0.42; epsilon: 0.002 }
+        }
+
+        function stepVirtualBy(delta: int) {
+            targetScrollIdx += delta
+            scrollPos = targetScrollIdx
+        }
+
+        function syncToSafe(immediate: bool) {
+            const n = views.totalCount
+            if (n <= 0) return
+            const safe = Math.max(0, Math.min(n - 1, views.safeIndex))
+            if (immediate || !visible || !views.activeVisible) {
+                _snapScroll = true
+                targetScrollIdx = safe
+                scrollPos = safe
+                _snapScroll = false
+                return
+            }
+            const curMod = ((targetScrollIdx % n) + n) % n
+            if (curMod === safe) return
+            const posMod = ((scrollPos % n) + n) % n
+            let diff = safe - posMod
+            if (diff > n * 0.5) diff -= n
+            else if (diff < -n * 0.5) diff += n
+            targetScrollIdx = Math.round(scrollPos + diff)
+            scrollPos = targetScrollIdx
+        }
+
+        onVisibleChanged: if (visible) syncToSafe(true)
+        Connections {
+            target: views
+            function onSafeIndexChanged() { orbitStage.syncToSafe(false) }
+            function onItemsChanged() { orbitStage.syncToSafe(true) }
+        }
+
+        readonly property real rawCardH: Math.max(210, Math.min(380, Math.round(height * 0.38)))
+        readonly property real cardW: Math.min(Math.round(width * 0.42), Math.round(rawCardH * 16 / 9))
+        readonly property real cardH: Math.round(cardW * 9 / 16)
+        readonly property real rx: Math.min(width * 0.38, cardW * 1.42)
+        readonly property real ry: Math.max(64, Math.min(136, height * 0.135))
+        readonly property real centerY: height * 0.455
+        readonly property real orbitBottomY: Math.min(height - 64, Math.round(centerY + ry + cardH * 0.50))
+
+        MouseArea { anchors.fill: parent; acceptedButtons: Qt.LeftButton | Qt.RightButton; onClicked: views.backgroundClicked() }
+        WheelHandler {
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+            onWheel: event => views.handleWheel(event, 1)
+        }
+
+        Repeater {
+            model: orbitStage.visible ? orbitStage.poolSize : 0
+
+            delegate: Item {
+                id: orbCard
+                required property int index
+
+                readonly property int vIdx: {
+                    const c = orbitStage.centerIdx
+                    const P = Math.max(1, orbitStage.poolSize)
+                    const half = Math.floor(P / 2)
+                    const cm = ((c % P) + P) % P
+                    let d = ((index - cm) % P + P) % P
+                    if (d > half) d -= P
+                    return c + d
+                }
+                readonly property int itemIdx: views.totalCount > 0 ? (((vIdx % views.totalCount) + views.totalCount) % views.totalCount) : -1
+                readonly property real relPos: vIdx - orbitStage.scrollPos
+                readonly property bool valid: itemIdx >= 0 && itemIdx < views.totalCount
+                readonly property var itemData: valid ? views.items[itemIdx] : null
+                readonly property real focusAmt: views.focusWeight(relPos)
+                readonly property bool isCenter: itemIdx === views.safeIndex && Math.abs(relPos) < 0.65
+                readonly property real theta: relPos * (2.0 * Math.PI / orbitStage.ringSlots)
+                readonly property real sTh: Math.sin(theta)
+                readonly property real cTh: Math.cos(theta)
+                readonly property real depth01: (cTh + 1.0) * 0.5
+                property real hoverAmt: orbHover.containsMouse ? 1.0 : 0.0
+                Behavior on hoverAmt { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+                readonly property bool isCur: itemData ? views.itemIsCurrent(itemData) : false
+
+                width: orbitStage.cardW
+                height: orbitStage.cardH
+                x: orbitStage.width * 0.5 + sTh * orbitStage.rx - width * 0.5
+                y: orbitStage.centerY + (cTh - 0.12) * orbitStage.ry - focusAmt * 20.0 - hoverAmt * 14.0 * (1.0 - focusAmt) - height * 0.5
+                z: Math.round(100 + cTh * 60 + focusAmt * 30 + (orbHover.containsMouse ? 10 : 0))
+                scale: (0.54 + 0.46 * depth01) * (1.0 + 0.09 * focusAmt) * (1.0 + 0.04 * hoverAmt * (1.0 - focusAmt))
+                opacity: valid ? (0.28 + 0.72 * Math.pow(depth01, 0.75)) : 0.0
+                visible: valid && opacity > 0.01
+
+                transform: [
+                    Rotation {
+                        origin.x: orbCard.width * 0.5; origin.y: orbCard.height * 0.5
+                        axis { x: 0; y: 1; z: 0 }
+                        angle: -orbCard.sTh * 56.0 * (1.0 - 0.28 * orbCard.focusAmt)
+                    },
+                    Rotation {
+                        origin.x: orbCard.width * 0.5; origin.y: orbCard.height * 0.5
+                        axis { x: 0; y: 0; z: 1 }
+                        angle: -orbCard.sTh * 4.2 * (1.0 - orbCard.focusAmt)
+                    }
+                ]
+
+                RoundedCardMedia {
+                    anchors.fill: parent
+                    itemData: orbCard.itemData
+                    focused: orbCard.isCenter
+                    allowHiRes: !views.animPaused && Math.abs(orbCard.relPos) < 0.35
+                    allowAnim: orbCard.valid && (orbCard.isCenter || (Math.abs(orbCard.relPos) <= 1.25 && orbCard.cTh > 0.2 && views.animWave >= 2))
+                    activeStage: orbitStage.visible
+                    animTier: orbCard.isCenter ? 1 : 2
+                    radius: views.sliceRoundCorners ? 16 : 0
+                    decodeW: 960; decodeH: 540
+                    dimOpacity: Math.max(0.0, (1.0 - orbCard.focusAmt) * (0.42 * (1.0 - orbCard.depth01) + 0.14 - 0.18 * orbCard.hoverAmt))
+                    borderWidth: 1.0 + 1.5 * orbCard.focusAmt + 0.4 * orbCard.hoverAmt * (1.0 - orbCard.focusAmt)
+                    borderColor: orbCard.focusAmt > 0.55
+                        ? (orbCard.isCur ? views.wallpapers.settings.accentColor : Qt.alpha("#FFFFFF", 0.94))
+                        : (orbHover.containsMouse ? Qt.alpha("#FFFFFF", 0.72) : Qt.alpha("#FFFFFF", 0.22 * (0.4 + 0.6 * orbCard.depth01)))
+                }
+
+                MouseArea {
+                    id: orbHover
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    acceptedButtons: Qt.LeftButton | Qt.RightButton
+                    cursorShape: Qt.PointingHandCursor
+                    onEntered: if (orbCard.valid && orbCard.itemIdx >= 0) views.hoverIndex(orbCard.itemIdx)
+                    onClicked: mouse => {
+                        if (!orbCard.valid || !orbCard.itemData) return
+                        if (mouse.button === Qt.RightButton) {
+                            orbitStage.targetScrollIdx = orbCard.vIdx
+                            orbitStage.scrollPos = orbCard.vIdx
+                            views.selectIndex(orbCard.itemIdx)
+                            const pt = mapToGlobal(mouse.x, mouse.y)
+                            views.openContextMenu(orbCard.itemData, pt.x, pt.y)
+                            return
+                        }
+                        if (orbCard.isCenter)
+                            views.activateItem(orbCard.itemData)
+                        else {
+                            orbitStage.targetScrollIdx = orbCard.vIdx
+                            orbitStage.scrollPos = orbCard.vIdx
+                            views.selectIndex(orbCard.itemIdx)
+                        }
                     }
                 }
             }

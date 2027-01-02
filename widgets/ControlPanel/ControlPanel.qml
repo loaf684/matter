@@ -1554,7 +1554,7 @@ Item {
 
                             Label {
                                 anchors.verticalCenter: parent.verticalCenter
-                                text: qsTr("Wallpapers")
+                                text: qsTr("Media Hub")
                                 color: panel.settings.textColor
                                 font: panel.settings.popupSmallFont
                             }

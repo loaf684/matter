@@ -459,13 +459,16 @@ function Get-WeHdPreviewInfo([string]$ProjectDir) {
         $cdir = Join-Path $env:LOCALAPPDATA "YASB\data\Wallpapers\we_hd_previews"
         $ext = Join-Path $cdir ($key + "_ext.jpg")
         $anim = Join-Path $cdir ($key + "_anim.webp")
+        $clip = Join-Path $cdir ($key + "_clip.mp4")
         $none = Join-Path $cdir ($key + "_anim.none")
         $extItem = if (Test-Path -LiteralPath $ext) { Get-Item -LiteralPath $ext -ErrorAction SilentlyContinue } else { $null }
         $animItem = if (Test-Path -LiteralPath $anim) { Get-Item -LiteralPath $anim -ErrorAction SilentlyContinue } else { $null }
+        $clipItem = if (Test-Path -LiteralPath $clip) { Get-Item -LiteralPath $clip -ErrorAction SilentlyContinue } else { $null }
         $hasExt = [bool]($extItem -and $extItem.Length -gt 5000)
         $hasAnim = [bool]($animItem -and $animItem.Length -gt 6000)
+        $hasClip = [bool]($clipItem -and $clipItem.Length -gt 16384)
         $hasNone = Test-Path -LiteralPath $none
-        if ($hasExt -or $hasAnim -or $hasNone) {
+        if ($hasExt -or $hasAnim -or $hasClip -or $hasNone) {
             $epoch = [datetime]"1970-01-01T00:00:00Z"
             $revMs = [int64]0
             if ($hasExt) {
@@ -476,12 +479,17 @@ function Get-WeHdPreviewInfo([string]$ProjectDir) {
                 $ms = [int64]($animItem.LastWriteTimeUtc - $epoch).TotalMilliseconds
                 if ($ms -gt $revMs) { $revMs = $ms }
             }
+            if ($hasClip) {
+                $ms = [int64]($clipItem.LastWriteTimeUtc - $epoch).TotalMilliseconds
+                if ($ms -gt $revMs) { $revMs = $ms }
+            }
             return @{
                 Path          = if ($hasExt) { $ext } else { "" }
                 AnimPath      = if ($hasAnim) { $anim } else { "" }
+                ClipPath      = if ($hasClip) { $clip } else { "" }
                 HasAnimMarker = $hasNone
                 PreviewRev    = $revMs
-                Quality       = if ($hasAnim) { "anim" } elseif ($hasExt) { "still" } else { "" }
+                Quality       = if ($hasAnim) { "anim" } elseif ($hasClip) { "clip" } elseif ($hasExt) { "still" } else { "" }
             }
         }
     } catch {}
@@ -1093,8 +1101,30 @@ function Read-WeProject([string]$ProjectDir, [string]$SourceKind, $WorkshopRoots
     if (-not $previewPath) { return $null }
     $gifPreviewPath = if ($rawPreview -and $rawPreview.ToLowerInvariant().EndsWith(".gif")) { $rawPreview } else { "" }
     $animPreviewPath = if ($hdInfo -and $hdInfo.AnimPath) { $hdInfo.AnimPath } else { "" }
+    $clipPreviewPath = if ($hdInfo -and $hdInfo.ClipPath) { $hdInfo.ClipPath } else { "" }
     $hasAnimMarker = [bool]($hdInfo -and $hdInfo.HasAnimMarker)
+
+    $fileRel = if ($meta.file) { ([string]$meta.file).Trim() } else { "" }
+    $isVideoProj = ($rawType -eq "video") -or ($fileRel -match '\.(mp4|webm|mkv|mov|avi|wmv)$')
+    $videoPath = ""
+    if ($isVideoProj) {
+        if ($fileRel) {
+            $vCand = Join-Path $ProjectDir ($fileRel -replace '/', '\')
+            if (Test-Path -LiteralPath $vCand) { $videoPath = Normalize-FullPath $vCand }
+        }
+        if (-not $videoPath) {
+            $bestVid = Get-ChildItem -LiteralPath $ProjectDir -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Extension -match '^\.(mp4|webm|mkv|mov|avi|wmv)$' } |
+                Sort-Object Length -Descending |
+                Select-Object -First 1
+            if ($bestVid) { $videoPath = Normalize-FullPath $bestVid.FullName }
+        }
+    } elseif ($clipPreviewPath) {
+        $videoPath = $clipPreviewPath
+    }
+
     $previewQuality = if ($hdInfo -and $hdInfo.Quality) { $hdInfo.Quality } elseif ($previewPath.ToLowerInvariant().EndsWith(".gif")) { "gif" } else { "original" }
+    $needsClipPreview = ($SourceKind -ne "default") -and (-not $isVideoProj) -and ($clipPreviewPath -eq "") -and (-not $hasAnimMarker)
     $needsHdPreview = ($SourceKind -ne "default") -and ((-not ($hdInfo -and $hdInfo.Path)) -or (($animPreviewPath -eq "") -and (-not $hasAnimMarker)))
 
     $tags = @()
@@ -1155,10 +1185,13 @@ function Read-WeProject([string]$ProjectDir, [string]$SourceKind, $WorkshopRoots
         builtin                 = ($SourceKind -eq "default")
         previewPath             = $previewPath
         animPreviewPath         = $animPreviewPath
+        clipPreviewPath         = $clipPreviewPath
+        videoPath               = $videoPath
         gifPreviewPath          = $gifPreviewPath
         previewQuality          = $previewQuality
         previewRev              = $previewRev
         needsHdPreview          = $needsHdPreview
+        needsClipPreview        = $needsClipPreview
         previewIsGif            = ($animPreviewPath -ne "")
         workshopId              = $wsId
         dependency              = $depId

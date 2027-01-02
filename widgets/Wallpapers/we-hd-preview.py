@@ -88,6 +88,104 @@ def gallery_thumb_dir() -> str:
     return d
 
 
+def _resolve_native_picker_exe(hint: str = "") -> str:
+    if hint and os.path.isfile(hint):
+        return hint
+    local = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    cand = os.path.join(local, "YASB", "data", "Wallpapers", "matter-picker.exe")
+    if os.path.isfile(cand):
+        return cand
+    return ""
+
+
+def is_valid_clip_mp4(path: str) -> bool:
+    if not path or not os.path.isfile(path):
+        return False
+    try:
+        if os.path.getsize(path) < 16384:
+            return False
+        with open(path, "rb") as f:
+            hdr = f.read(16)
+        return len(hdr) >= 12 and hdr[4:8] == b"ftyp"
+    except Exception:
+        return False
+
+
+def _sample_clip_probes160(clip_path: str) -> list:
+    """Sample 3 representative 160x90 float32 RGB probes from an authoritative WGC _clip.mp4."""
+    out = []
+    if not is_valid_clip_mp4(clip_path):
+        return out
+    cap = cv2.VideoCapture(clip_path)
+    if not cap.isOpened():
+        return out
+    try:
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        indices = [int(total * r) for r in (0.18, 0.50, 0.80)] if total >= 15 else [0]
+        seen = set()
+        for idx in indices:
+            idx = max(0, min(max(0, total - 1), idx)) if total > 0 else 0
+            if idx in seen:
+                continue
+            seen.add(idx)
+            if idx > 0:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+            ok, bgr = cap.read()
+            if ok and bgr is not None and bgr.size > 0:
+                sm = cv2.resize(bgr, (160, 90), interpolation=cv2.INTER_AREA)
+                out.append(cv2.cvtColor(sm, cv2.COLOR_BGR2RGB).astype(np.float32))
+    finally:
+        cap.release()
+    return out
+
+
+def is_still_stale_vs_clip(ext_path: str, clip_path: str) -> bool:
+    """Return True if _ext.jpg is older than the authoritative WGC _clip.mp4 or visually diverges from it."""
+    if not is_valid_clip_mp4(clip_path):
+        return False
+    if not ext_path or not os.path.isfile(ext_path):
+        return True
+    try:
+        if os.path.getmtime(ext_path) + 2.0 < os.path.getmtime(clip_path):
+            return True
+        clip_probes = _sample_clip_probes160(clip_path)
+        if not clip_probes:
+            return False
+        buf = np.fromfile(ext_path, dtype=np.uint8)
+        bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR) if buf.size > 0 else None
+        if bgr is None or bgr.size == 0:
+            return True
+        ep = cv2.cvtColor(cv2.resize(bgr, (160, 90), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB).astype(np.float32)
+        min_mad = min(float(np.mean(np.abs(ep - cp))) for cp in clip_probes)
+        return min_mad > 20.0
+    except Exception:
+        return True
+
+
+def is_anim_stale_vs_clip(anim_path: str, clip_path: str) -> bool:
+    """Return True if _anim.webp is older than the authoritative WGC _clip.mp4 or visually diverges from it."""
+    if not is_valid_clip_mp4(clip_path):
+        return False
+    if not anim_path or not os.path.isfile(anim_path):
+        return True
+    try:
+        if os.path.getmtime(anim_path) + 2.0 < os.path.getmtime(clip_path):
+            return True
+        clip_probes = _sample_clip_probes160(clip_path)
+        if not clip_probes:
+            return False
+        with Image.open(anim_path) as im:
+            nf = int(getattr(im, "n_frames", 1))
+            if nf < 2:
+                return True
+            im.seek(min(nf - 1, max(0, nf // 2)))
+            ap = np.asarray(im.convert("RGB").resize((160, 90), Image.Resampling.BILINEAR), dtype=np.float32)
+        min_mad = min(float(np.mean(np.abs(ap - cp))) for cp in clip_probes)
+        return min_mad > 20.0
+    except Exception:
+        return True
+
+
 def prune_orphaned_by_keys(
     d: str,
     valid_keys: set,
@@ -135,14 +233,23 @@ def prune_orphaned_by_keys(
             if validate_we and low.endswith("_ext.jpg"):
                 prefix_k = fn.split("_", 1)[0].lower()
                 sib_anim = os.path.join(d, prefix_k + "_anim.webp")
+                sib_clip = os.path.join(d, prefix_k + "_clip.mp4")
                 vdir = valid_dir_by_key.get(prefix_k, "") if valid_dir_by_key else ""
                 is_vid = _is_video_project_dir(vdir) if vdir else False
                 is_native = bool(vdir) and (not is_vid)
+                has_sib_clip = is_valid_clip_mp4(sib_clip)
                 has_sib_anim = os.path.isfile(sib_anim)
+                if is_native and has_sib_clip and is_still_stale_vs_clip(fp, sib_clip):
+                    try:
+                        bgr_fix = extract_video_hd_still(sib_clip)
+                        if bgr_fix is not None:
+                            save_jpeg_atomic(fp, bgr_fix, is_bgr=True, max_dim=1920, quality=92)
+                    except OSError:
+                        pass
                 bad_still = (
                     (not is_valid_still_jpg(fp))
                     or is_still_poisoned(fp, sib_anim if has_sib_anim else "", is_video=is_vid)
-                    or (is_native and has_sib_anim and is_native_still_glitched(fp, sib_anim))
+                    or (is_native and not has_sib_clip and has_sib_anim and is_native_still_glitched(fp, sib_anim))
                 )
                 if bad_still:
                     try:
@@ -155,10 +262,30 @@ def prune_orphaned_by_keys(
                         pass
             if validate_we and low.endswith("_anim.webp"):
                 prefix_k = fn.split("_", 1)[0].lower()
+                sib_clip = os.path.join(d, prefix_k + "_clip.mp4")
+                sib_ext = os.path.join(d, prefix_k + "_ext.jpg")
                 vdir = valid_dir_by_key.get(prefix_k, "") if valid_dir_by_key else ""
                 is_native = bool(vdir) and (not _is_video_project_dir(vdir))
-                bad_anim = (not is_valid_anim_webp(fp)) or (is_native and is_native_anim_glitched(fp))
+                has_sib_clip = is_valid_clip_mp4(sib_clip)
+                if is_native and has_sib_clip and is_anim_stale_vs_clip(fp, sib_clip):
+                    try:
+                        extract_video_anim_webp(sib_clip, fp, ext_path=sib_ext, need_still=is_still_stale_vs_clip(sib_ext, sib_clip))
+                    except OSError:
+                        pass
+                bad_anim = (not is_valid_anim_webp(fp)) or (is_native and not has_sib_clip and is_native_anim_glitched(fp))
                 if bad_anim:
+                    try:
+                        os.remove(fp)
+                        removed += 1
+                        if vdir and pruned_valid_dirs is not None and vdir not in pruned_valid_dirs:
+                            pruned_valid_dirs.append(vdir)
+                        continue
+                    except OSError:
+                        pass
+            if validate_we and low.endswith("_clip.mp4"):
+                prefix_k = fn.split("_", 1)[0].lower()
+                vdir = valid_dir_by_key.get(prefix_k, "") if valid_dir_by_key else ""
+                if not is_valid_clip_mp4(fp):
                     try:
                         os.remove(fp)
                         removed += 1
@@ -181,7 +308,7 @@ def prune_orphaned_by_keys(
             except OSError:
                 continue
             total_bytes += sz
-            prio = 0 if (low.endswith("_hd.jpg") or low.endswith("_anim.webp")) else 1
+            prio = 0 if (low.endswith("_hd.jpg") or low.endswith("_anim.webp") or low.endswith("_clip.mp4")) else 1
             entries.append((prio, mt, sz, fp))
         if max_bytes > 0 and total_bytes > max_bytes:
             entries.sort(key=lambda x: (x[0], x[1]))
@@ -695,6 +822,7 @@ def extract_scene_image(project_dir: str):
                 ch = max(1, int(round(proj_h * scale)))
                 canvas = Image.new("RGBA", (cw, ch), (10, 12, 18, 255))
                 drawn_any = False
+                skipped_puppet = False
 
                 for obj in scene.get("objects") or []:
                     if not isinstance(obj, dict):
@@ -713,6 +841,7 @@ def extract_scene_image(project_dir: str):
                     except Exception:
                         continue
                     if mjson.get("puppet"):
+                        skipped_puppet = True
                         continue
                     mat_ref = mjson.get("material")
                     if not mat_ref:
@@ -771,7 +900,8 @@ def extract_scene_image(project_dir: str):
                     canvas.alpha_composite(layer_im, (px, py))
                     drawn_any = True
 
-                if drawn_any:
+                # Never emit a half-assembled scene when rigged puppet layers (characters/hair) were skipped
+                if drawn_any and not skipped_puppet:
                     return canvas.convert("RGB")
         except Exception:
             pass
@@ -2322,6 +2452,147 @@ def run_native_anim_batch(project_dirs: list, we_exe: str = "", force: bool = Fa
     return results
 
 
+def run_native_wgc_clip_batch(
+    project_dirs: list,
+    we_exe: str = "",
+    picker_exe: str = "",
+    force: bool = False,
+) -> dict:
+    """
+    Record zero-delay 1080p@30fps bf=0, refs=1 H.264 MP4 clips (`<key>_clip.mp4`) + HD stills (`<key>_ext.jpg`)
+    via matter-picker.exe's Windows.Graphics.Capture + Media Foundation pipeline, then derive `<key>_anim.webp`
+    directly from each recorded clip without reopening Wallpaper Engine.
+    """
+    p_exe = _resolve_native_picker_exe(picker_exe)
+    if not p_exe:
+        return {}
+    clean_dirs = [norm_dir(d) for d in (project_dirs or []) if d and os.path.isfile(os.path.join(norm_dir(d), "project.json"))]
+    if not clean_dirs:
+        return {}
+
+    cdir = cache_dir()
+    results = {}
+    to_record = []
+    for pdir in clean_dirs:
+        pj = os.path.join(pdir, "project.json")
+        try:
+            with open(pj, "r", encoding="utf-8", errors="replace") as f:
+                meta = json.load(f)
+        except Exception:
+            meta = {}
+        key = we_cache_key(pdir)
+        ext_path = os.path.join(cdir, key + "_ext.jpg")
+        anim_path = os.path.join(cdir, key + "_anim.webp")
+        clip_path = os.path.join(cdir, key + "_clip.mp4")
+        none_path = os.path.join(cdir, key + "_anim.none")
+        if has_missing_dependency(pdir, meta):
+            _write_anim_none_marker(none_path)
+            if is_valid_still_jpg(ext_path):
+                results[pdir.lower()] = {"ok": True, "dir": pdir, "path": ext_path, "animPath": "", "videoPath": "", "quality": "still", "cached": True}
+            continue
+        if (not force) and is_valid_clip_mp4(clip_path):
+            has_still = is_valid_still_jpg(ext_path) and not is_still_stale_vs_clip(ext_path, clip_path)
+            has_anim = is_valid_anim_webp(anim_path) and not is_anim_stale_vs_clip(anim_path, clip_path)
+            if not has_anim:
+                ok_a, saved_s = extract_video_anim_webp(clip_path, anim_path, ext_path=ext_path, need_still=not has_still)
+                if ok_a:
+                    has_anim = True
+                if saved_s:
+                    has_still = True
+            if not has_still:
+                bgr = extract_video_hd_still(clip_path)
+                if bgr is not None:
+                    dims = save_jpeg_atomic(ext_path, bgr, is_bgr=True, max_dim=1920, quality=92)
+                    has_still = bool(dims and is_valid_still_jpg(ext_path))
+            results[pdir.lower()] = {
+                "ok": True,
+                "dir": pdir,
+                "path": ext_path if has_still else "",
+                "animPath": anim_path if has_anim else "",
+                "videoPath": clip_path,
+                "quality": "anim" if has_anim else "clip",
+                "cached": True,
+            }
+            continue
+        to_record.append(pdir)
+
+    if not to_record:
+        return results
+
+    cmd = [
+        p_exe,
+        "--record-we-batch", "|".join(to_record),
+        "--width", "1920",
+        "--height", "1080",
+        "--fps", "30",
+        "--duration", "4.5",
+    ]
+    if we_exe:
+        cmd.extend(["--we-exe", we_exe])
+    if force:
+        cmd.append("--force")
+
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=max(45, 22 * len(to_record)),
+            creationflags=creationflags,
+        )
+        raw = (proc.stdout or "").strip()
+        if not raw:
+            return results
+        last_line = raw.splitlines()[-1].strip()
+        data = json.loads(last_line)
+    except Exception:
+        return results
+
+    for item in (data.get("results") or []):
+        if not isinstance(item, dict) or not item.get("ok"):
+            continue
+        pdir = norm_dir(str(item.get("dir") or ""))
+        if not pdir:
+            continue
+        key = we_cache_key(pdir)
+        ext_path = os.path.join(cdir, key + "_ext.jpg")
+        anim_path = os.path.join(cdir, key + "_anim.webp")
+        clip_path = str(item.get("mp4Path") or os.path.join(cdir, key + "_clip.mp4"))
+        none_path = os.path.join(cdir, key + "_anim.none")
+        if not is_valid_clip_mp4(clip_path):
+            continue
+        if os.path.isfile(none_path):
+            try:
+                os.remove(none_path)
+            except Exception:
+                pass
+        has_still = is_valid_still_jpg(ext_path) and not is_still_stale_vs_clip(ext_path, clip_path)
+        # Always rebuild _anim.webp from freshly recorded WGC _clip.mp4 (or when stale/divergent)
+        has_anim = (not force) and bool(item.get("cached", False)) and is_valid_anim_webp(anim_path) and not is_anim_stale_vs_clip(anim_path, clip_path)
+        if not has_anim:
+            ok_a, saved_s = extract_video_anim_webp(clip_path, anim_path, ext_path=ext_path, need_still=not has_still)
+            if ok_a:
+                has_anim = True
+            if saved_s:
+                has_still = True
+        if not has_still:
+            bgr = extract_video_hd_still(clip_path)
+            if bgr is not None:
+                dims = save_jpeg_atomic(ext_path, bgr, is_bgr=True, max_dim=1920, quality=92)
+                has_still = bool(dims and is_valid_still_jpg(ext_path))
+        results[pdir.lower()] = {
+            "ok": True,
+            "dir": pdir,
+            "path": ext_path if has_still else "",
+            "animPath": anim_path if has_anim else "",
+            "videoPath": clip_path,
+            "quality": "anim" if has_anim else "clip",
+            "cached": bool(item.get("cached", False)),
+        }
+    return results
+
+
 def _default_bridge_exe() -> str:
     local = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
     cand = os.path.join(local, "YASB", "data", "Wallpapers", "we-steam-bridge.exe")
@@ -2431,7 +2702,7 @@ def extract_folder_image_asset(project_dir: str):
     return best_im
 
 
-def extract_one_project(project_dir: str, force: bool = False, allow_native_snap: bool = False, we_exe: str = "", bridge_path: str = "") -> dict:
+def extract_one_project(project_dir: str, force: bool = False, allow_native_snap: bool = False, we_exe: str = "", bridge_path: str = "", picker_exe: str = "") -> dict:
     """
     Build both crisp HD still (`<key>_ext.jpg`) AND seamless animated preview (`<key>_anim.webp`):
       - Missing-dependency preset -> keep still image + `_anim.none` marker (zero WE launch)
@@ -2453,7 +2724,9 @@ def extract_one_project(project_dir: str, force: bool = False, allow_native_snap
     cdir = cache_dir()
     ext_path = os.path.join(cdir, key + "_ext.jpg")
     anim_path = os.path.join(cdir, key + "_anim.webp")
+    clip_path = os.path.join(cdir, key + "_clip.mp4")
     none_path = os.path.join(cdir, key + "_anim.none")
+    resolved_picker = _resolve_native_picker_exe(picker_exe)
 
     legacy_meta = os.path.join(cdir, key + "_meta.json")
     if os.path.isfile(legacy_meta):
@@ -2503,15 +2776,53 @@ def extract_one_project(project_dir: str, force: bool = False, allow_native_snap
         except Exception:
             pass
 
+    has_clip = (not force) and is_valid_clip_mp4(clip_path) and os.path.getmtime(clip_path) >= pmt
     has_none = (not force) and os.path.isfile(none_path) and os.path.getmtime(none_path) >= pmt
 
-    if has_still and (has_anim or has_none):
+    # When an authoritative WGC _clip.mp4 already exists for a native Scene/Web item,
+    # heal any stale/divergent PrintWindow _ext.jpg or _anim.webp directly from it without reopening WE!
+    if is_native and has_clip:
+        still_bad = (not has_still) or is_still_stale_vs_clip(ext_path, clip_path)
+        anim_bad = (not has_anim) or is_anim_stale_vs_clip(anim_path, clip_path)
+        if anim_bad:
+            ok_a, saved_s = extract_video_anim_webp(clip_path, anim_path, ext_path=ext_path, need_still=still_bad)
+            if ok_a:
+                has_anim = True
+            if saved_s:
+                has_still = True
+                still_bad = False
+        if still_bad:
+            bgr = extract_video_hd_still(clip_path)
+            if bgr is not None:
+                dims = save_jpeg_atomic(ext_path, bgr, is_bgr=True, max_dim=1920, quality=92)
+                if dims and is_valid_still_jpg(ext_path):
+                    has_still = True
+
+    # Resolve direct video file path for WE video wallpapers (no re-encoding needed for D3D11VA!)
+    direct_vid_path = ""
+    if is_video:
+        cand_v = os.path.join(pdir, frel.replace("/", "\\")) if frel else ""
+        if cand_v and os.path.isfile(cand_v):
+            direct_vid_path = cand_v
+        else:
+            best_sz = 0
+            for fn in os.listdir(pdir):
+                if fn.lower().endswith(_VIDEO_EXTS):
+                    cand = os.path.join(pdir, fn)
+                    sz = os.path.getsize(cand)
+                    if sz > best_sz:
+                        best_sz = sz
+                        direct_vid_path = cand
+
+    need_clip_for_native = is_native and bool(resolved_picker) and (not has_clip) and (not has_none)
+    if has_still and (has_anim or has_none) and (not need_clip_for_native):
         return {
             "ok": True,
             "dir": pdir,
             "path": ext_path,
             "animPath": anim_path if has_anim else "",
-            "quality": "anim" if has_anim else "still",
+            "videoPath": direct_vid_path if is_video else (clip_path if has_clip else ""),
+            "quality": "anim" if has_anim else ("clip" if has_clip else "still"),
             "cached": True,
         }
 
@@ -2576,11 +2887,17 @@ def extract_one_project(project_dir: str, force: bool = False, allow_native_snap
                 "dir": pdir,
                 "path": ext_path if has_still else "",
                 "animPath": anim_path if has_anim else "",
+                "videoPath": vid_path or direct_vid_path,
                 "quality": "anim" if has_anim else "still",
                 "cached": False,
             }
 
     if allow_native_snap:
+        if resolved_picker:
+            wgc_cap = run_native_wgc_clip_batch([pdir], we_exe=we_exe, picker_exe=resolved_picker, force=force)
+            whit = wgc_cap.get(pdir.lower())
+            if whit and whit.get("ok"):
+                return whit
         captured = run_native_anim_batch([pdir], we_exe=we_exe, force=force)
         hit = captured.get(pdir.lower())
         if hit and hit.get("ok"):
@@ -2692,6 +3009,7 @@ def main():
     parser.add_argument("--extract", default="", help="Single WE project directory to extract static unfocused still for")
     parser.add_argument("--we-exe", default="", help="Wallpaper Engine executable path for native offscreen web/scene still snap")
     parser.add_argument("--bridge", default="", help="Path to we-steam-bridge.exe")
+    parser.add_argument("--picker-exe", default="", help="Path to matter-picker.exe for WGC 1080p bf=0 refs=1 MP4 clip recording")
     parser.add_argument("--gallery-thumbs", default="", help="Path to newline-separated list file of local Gallery images to cache fast/HD JPEG thumbnails for")
     parser.add_argument("--prune-gallery", action="store_true", help="Remove orphaned gallery_thumbs not present in the --gallery-thumbs list")
     parser.add_argument("--prune-we", default="", help="Pipe-separated list of ALL currently installed WE project dirs to prune orphaned we_hd_previews")
@@ -2725,7 +3043,7 @@ def main():
             pruned = prune_orphaned_by_keys(
                 cache_dir(),
                 valid_keys,
-                max_bytes=360 * 1024 * 1024,
+                max_bytes=720 * 1024 * 1024,
                 validate_we=True,
                 valid_dir_by_key=valid_dir_by_key,
                 pruned_valid_dirs=pruned_valid_dirs,
@@ -2734,21 +3052,21 @@ def main():
             has_more = False
             for pdir in pruned_valid_dirs:
                 if _is_video_project_dir(pdir):
-                    r = extract_one_project(pdir, force=False, allow_native_snap=False, we_exe=args.we_exe, bridge_path=args.bridge)
+                    r = extract_one_project(pdir, force=False, allow_native_snap=False, we_exe=args.we_exe, bridge_path=args.bridge, picker_exe=args.picker_exe)
                     if r.get("ok"):
                         results[norm_dir(r["dir"]).lower()] = r
                 else:
                     has_more = True
             res = {"ok": True, "pruned": pruned, "count": len(results), "hasMore": has_more, "results": results}
         elif args.extract:
-            res = extract_one_project(args.extract, force=args.force, allow_native_snap=True, we_exe=args.we_exe, bridge_path=args.bridge)
+            res = extract_one_project(args.extract, force=args.force, allow_native_snap=True, we_exe=args.we_exe, bridge_path=args.bridge, picker_exe=args.picker_exe)
         elif args.batch:
             dirs = [d.strip() for d in args.batch.split("|") if d.strip()]
             results = {}
             need_native = []
             dir_order = {norm_dir(d).lower(): idx for idx, d in enumerate(dirs)}
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-                futs = {ex.submit(extract_one_project, d, args.force, False, args.we_exe, args.bridge): d for d in dirs}
+                futs = {ex.submit(extract_one_project, d, args.force, False, args.we_exe, args.bridge, args.picker_exe): d for d in dirs}
                 for fut in concurrent.futures.as_completed(futs):
                     r = fut.result()
                     if r.get("ok"):
@@ -2765,9 +3083,17 @@ def main():
                     remaining = len(need_native) - len(batch_native)
                 else:
                     batch_native = need_native
-                captured = run_native_anim_batch(batch_native, we_exe=args.we_exe, force=args.force)
-                for k, v in captured.items():
-                    results[k] = v
+                wgc_fallback = batch_native
+                resolved_picker = _resolve_native_picker_exe(args.picker_exe)
+                if resolved_picker:
+                    wgc_cap = run_native_wgc_clip_batch(batch_native, we_exe=args.we_exe, picker_exe=resolved_picker, force=args.force)
+                    for k, v in wgc_cap.items():
+                        results[k] = v
+                    wgc_fallback = [d for d in batch_native if norm_dir(d).lower() not in results]
+                if wgc_fallback:
+                    captured = run_native_anim_batch(wgc_fallback, we_exe=args.we_exe, force=args.force)
+                    for k, v in captured.items():
+                        results[k] = v
                 # Fallback to static scene.pkg extraction for any non-web item missing its still if WE wasn't running
                 for d in batch_native:
                     dk = norm_dir(d).lower()
@@ -2798,7 +3124,7 @@ def main():
             pruned = prune_orphaned_by_keys(
                 cache_dir(),
                 valid_keys,
-                max_bytes=360 * 1024 * 1024,
+                max_bytes=720 * 1024 * 1024,
                 validate_we=True,
                 valid_dir_by_key=valid_dir_by_key,
                 pruned_valid_dirs=pruned_valid_dirs,
@@ -2808,7 +3134,7 @@ def main():
                 if dk in results:
                     continue
                 if _is_video_project_dir(pdir):
-                    r = extract_one_project(pdir, force=False, allow_native_snap=False, we_exe=args.we_exe, bridge_path=args.bridge)
+                    r = extract_one_project(pdir, force=False, allow_native_snap=False, we_exe=args.we_exe, bridge_path=args.bridge, picker_exe=args.picker_exe)
                     if r.get("ok"):
                         results[dk] = r
                 else:

@@ -93,7 +93,26 @@ Item {
     property Gallery opened: null
     readonly property bool galleryVisible: opened !== null && opened.visible && !opened.closing
     property DesktopPickerWindow desktopPicker: null
-    readonly property bool desktopPickerVisible: desktopPicker !== null && desktopPicker.visible && !desktopPicker.closing
+    // Native D3D11 + DirectComposition + Media Foundation D3D11VA Desktop Picker daemon (falls back to QML if unavailable)
+    property bool useNativeDesktopPicker: true
+    property string nativePickerExePath: ""
+    property int nativePickerPort: 0
+    property string nativePickerToken: ""
+    property bool nativePickerReady: false
+    property bool nativePickerHwVideo: false
+    property bool nativePickerVisible: false
+    property bool nativePickerShowPending: false
+    property double nativePickerLastShowMs: 0
+    property bool nativePickerStarting: false
+    property bool nativePickerBuilding: false
+    property bool nativePickerBuildTried: false
+    property double nativePickerEventSeq: 0
+    property bool nativePickerPolling: false
+    property int nativePickerPollErrs: 0
+    property var nativePickerLastItems: []
+    property bool nativeWeApplyBusy: false
+    readonly property bool weApplyBusy: weApplyProc.running || nativeWeApplyBusy
+    readonly property bool desktopPickerVisible: nativePickerVisible || (desktopPicker !== null && desktopPicker.visible && !desktopPicker.closing)
     property EdgeTrigger edgeTrigger: null
 
     // Persisted local state (favorites across all sources, folders, hidden, styles, Wallhaven settings)
@@ -116,8 +135,8 @@ Item {
     property string lastRandomTransition: ""
     property var randomTransitionBag: []
     property string randomTransitionBagKey: ""
-    readonly property var validViewModes: ["slices", "carousel", "radial", "hex", "wall", "mosaic", "coverflow", "depth", "hand", "sandy", "collection"]
-    property string viewMode: "slices" // Desktop preview style: "slices" | "carousel" | "radial" | "hex" | "wall" | "mosaic" | "coverflow" | "depth" | "hand" | "sandy" | "collection"
+    readonly property var validViewModes: ["slices", "carousel", "radial", "hex", "wall", "mosaic", "coverflow", "depth", "hand", "sandy", "collection", "orbit"]
+    property string viewMode: "slices" // Desktop preview style: "slices" | "carousel" | "radial" | "hex" | "wall" | "mosaic" | "coverflow" | "depth" | "hand" | "sandy" | "collection" | "orbit"
     property var desktopSources: ["gallery", "we", "favorites", "wallhaven", "we_workshop"]
     readonly property var desktopSourceOptions: ["gallery", "we", "favorites", "wallhaven", "we_workshop"]
     property int sliceSkew: 28
@@ -775,6 +794,8 @@ Item {
     function showToast(msg: string) {
         whStatusToast = msg
         toastClearTimer.restart()
+        if (nativePickerVisible)
+            scheduleNativePickerUpdate()
     }
 
     // ── Persistence: Favorites, Folders, Hidden, Wallhaven Config ──
@@ -1094,6 +1115,8 @@ Item {
                 includeWeDefaults = parsed.includeWeDefaults
             if (typeof parsed.closePreviewOnApply === "boolean")
                 closePreviewOnApply = parsed.closePreviewOnApply
+            if (typeof parsed.useNativeDesktopPicker === "boolean")
+                useNativeDesktopPicker = parsed.useNativeDesktopPicker
             if (typeof parsed.transition === "string")
                 activeTransition = parsed.transition
             if (typeof parsed.transitionDuration === "number")
@@ -1167,12 +1190,8 @@ Item {
         } catch (e) {}
     }
 
-    readonly property var builtinLayoutPresets: [
-        { id: "preset_sleek_slices", name: qsTr("Sleek Slices"), builtin: true, viewMode: "slices", slicePreset: "M", sliceSkew: 28, sliceRoundCorners: true, hexRadius: 108, hexArc: true, desktopSources: null },
-        { id: "preset_sandy_stage", name: qsTr("Sandy Hero"), builtin: true, viewMode: "sandy", slicePreset: "L", sliceSkew: 24, sliceRoundCorners: true, hexRadius: 108, hexArc: true, desktopSources: null },
-        { id: "preset_arc_hex", name: qsTr("Arc Honeycomb"), builtin: true, viewMode: "hex", slicePreset: "M", sliceSkew: 28, sliceRoundCorners: true, hexRadius: 112, hexArc: true, desktopSources: null },
-        { id: "preset_card_hand", name: qsTr("Card Hand"), builtin: true, viewMode: "hand", slicePreset: "M", sliceSkew: 28, sliceRoundCorners: true, hexRadius: 108, hexArc: true, desktopSources: null }
-    ]
+    // Keep presets strictly for user-saved custom layouts so built-in View Styles never appear twice
+    readonly property var builtinLayoutPresets: []
 
     function allLayoutPresets(): var {
         void layoutPresetsRev
@@ -1381,6 +1400,7 @@ Item {
             removed: removedFolders,
             includeWeDefaults: includeWeDefaults,
             closePreviewOnApply: closePreviewOnApply,
+            useNativeDesktopPicker: useNativeDesktopPicker,
             transition: activeTransition,
             transitionDuration: activeTransitionDuration,
             randomTransitionGroups: randomTransitionGroups,
@@ -3797,7 +3817,7 @@ Item {
             newOrigHeight: (m && m.height) ? Number(m.height) : 0,
             oldOrigWidth: (oldCached && oldCached.width) ? Number(oldCached.width) : 0,
             oldOrigHeight: (oldCached && oldCached.height) ? Number(oldCached.height) : 0,
-            waitForCommit: !!job.waitForCommit,
+            waitForCommit: !!job.waitForCommit && !job.commitAlreadyDone,
             isLiveCommit: !!job.isAnimated,
             liveReveal: !!job.liveReveal,
             commitToken: job.commitToken || 0
@@ -3923,11 +3943,11 @@ Item {
             transitionOverlay.stopNow()
 
         // Check actual window visibility (even if .closing === true!) so a fading picker NEVER leaks into ImageGrab!
-        const pickerVis = desktopPicker !== null && desktopPicker.visible
+        const pickerVis = nativePickerVisible || (desktopPicker !== null && desktopPicker.visible)
         const galVis = opened !== null && opened.visible
         const wasOpen = pickerVis || galVis
         if (pickerVis)
-            desktopPicker.dismissImmediate()
+            dismissDesktopPicker(true)
         if (galVis)
             opened.dismissImmediate()
 
@@ -4149,6 +4169,44 @@ Item {
             if (typeof onDone === "function")
                 onDone(false)
         }
+        // Fastest path (~12-22ms, zero process spawn): resident C++ Win32 /capture-desktop inside matter-picker.exe
+        if (nativePickerReady && nativePickerPort > 0 && nativePickerToken !== "") {
+            let settledNat = false
+            const guardNat = subjectXhrTimerComp.createObject(wallpapers, { interval: 900 })
+            const finishNat = (okVal, allowFallback) => {
+                if (settledNat) return
+                settledNat = true
+                if (guardNat) { guardNat.stop(); guardNat.destroy() }
+                if (okVal) {
+                    if (typeof onDone === "function") onDone(true)
+                } else if (allowFallback) {
+                    runCliFallback()
+                } else if (typeof onDone === "function") {
+                    onDone(false)
+                }
+            }
+            if (guardNat) {
+                guardNat.timedOut.connect(() => finishNat(false, true))
+                guardNat.start()
+            }
+            const xhr = new XMLHttpRequest()
+            xhr.open("POST", "http://127.0.0.1:" + nativePickerPort + "/capture-desktop")
+            xhr.setRequestHeader("Content-Type", "application/json")
+            xhr.setRequestHeader("X-Matter-Token", nativePickerToken)
+            xhr.onreadystatechange = function() {
+                if (xhr.readyState !== XMLHttpRequest.DONE) return
+                if (xhr.status === 200) {
+                    try {
+                        const d = JSON.parse(xhr.responseText || "{}")
+                        finishNat(!!(d && d.ok), !(d && d.ok))
+                        return
+                    } catch (e) {}
+                }
+                finishNat(false, true)
+            }
+            xhr.send(JSON.stringify({ outPath: outPath, maxDim: 2560 }))
+            return
+        }
         if (liveHostPort > 0 && liveHostToken !== "") {
             let settled = false
             const guard = subjectXhrTimerComp.createObject(wallpapers, { interval: 1400 })
@@ -4189,6 +4247,33 @@ Item {
         if (job.oldPath === "" || !FileStore.exists(job.oldPath)) {
             pendingLiveApplyJob = null
             execWeApplyProc(job.item, job.screen, 0)
+            return
+        }
+        // ZERO-HOLD-UP Parallel skwd Live Switch:
+        // When we already have a 1080p HD real frame (`_ext.jpg`) cached for the target WE wallpaper,
+        // fire wallpaper64.exe IMMEDIATELY (before TransitionOverlay warmup swaps / subject prep!) AND
+        // start the skwd GPU shader transition in parallel (old -> hdStill). WE loads completely hidden!
+        if (job.hdStill && job.hdStill !== "" && FileStore.exists(job.hdStill)) {
+            pendingLiveApplyJob = null
+            pendingTransitionJob = {
+                id: jobId,
+                commitToken: jobId,
+                mode: job.mode || "crossfade",
+                newPath: job.hdStill,
+                oldPath: job.oldPath,
+                oldIsStatic: !!job.oldIsStatic,
+                oldColorGrid: job.oldColorGrid || null,
+                title: job.title || "Wallpaper Engine",
+                tags: job.tags || "",
+                metaKind: job.metaKind || "LIVE",
+                commitFn: null,
+                waitForCommit: true,
+                commitAlreadyDone: false,
+                isAnimated: true,
+                liveReveal: false
+            }
+            wallpapers.execWeApplyProcImpl(job.item, job.screen, jobId, false, false)
+            continueTransitionAfterOld(jobId)
             return
         }
         job.stage = "holding"
@@ -4256,10 +4341,10 @@ Item {
             : ""
         const overlayOutPath = overlayOutUrl !== "" ? urlToWindowsPath(overlayOutUrl.split("?")[0].split("#")[0]) : ""
 
-        const pickerVis = desktopPicker !== null && desktopPicker.visible
+        const pickerVis = nativePickerVisible || (desktopPicker !== null && desktopPicker.visible)
         const galVis = opened !== null && opened.visible
         if (pickerVis)
-            desktopPicker.dismissImmediate()
+            dismissDesktopPicker(true)
         if (galVis)
             opened.dismissImmediate()
 
@@ -4293,6 +4378,8 @@ Item {
             transitionOverlay.stopNow()
 
         const kindLabel = item.weType || item.type || ""
+        const targetDirForStill = cleanDirPath(item.openDir || item.dir || folderDirOf(projPath))
+        const targetHdStill = targetDirForStill !== "" ? weHdPreviewForDir(targetDirForStill) : ""
         const liveJob = {
             id: jobId,
             item: item,
@@ -4305,6 +4392,7 @@ Item {
             oldPath: directOldPath,
             oldIsStatic: hasValidStaticOld,
             fromLiveWe: fromLiveWe,
+            hdStill: (targetHdStill !== "" && FileStore.exists(targetHdStill)) ? targetHdStill : "",
             oldColorGrid: null,
             stage: "capturing"
         }
@@ -4410,7 +4498,7 @@ Item {
             if (galleryVisible)
                 opened.dismiss()
             if (desktopPickerVisible)
-                desktopPicker.dismiss()
+                dismissDesktopPicker(false)
         }
     }
 
@@ -4500,7 +4588,7 @@ Item {
                     if (galleryVisible)
                         opened.dismiss()
                     if (desktopPickerVisible)
-                        desktopPicker.dismiss()
+                        dismissDesktopPicker(false)
                 }
                 const startedWeClose = closeWeWallpaper(screen, false, true, filePath, commitToken)
                 if (startedWeClose)
@@ -4514,7 +4602,7 @@ Item {
                     if (galleryVisible)
                         opened.dismiss()
                     if (desktopPickerVisible)
-                        desktopPicker.dismiss()
+                        dismissDesktopPicker(false)
                 }
                 runAsyncStaticSet(filePath, isTemp, false, needWeCleanup, commitToken, fromOverlay ? -1 : 0, 0)
                 return true
@@ -4549,7 +4637,7 @@ Item {
                 if (galleryVisible)
                     opened.dismiss()
                 if (desktopPickerVisible)
-                    desktopPicker.dismiss()
+                    dismissDesktopPicker(false)
             }
         }
         if (commitToken > 0 && !startedWeClose)
@@ -4586,7 +4674,7 @@ Item {
                     showToast(qsTr("Applied to %1 unlocked display(s) · locked preserved").arg(unlocked.length))
                     if (closePreviewOnApply) {
                         if (galleryVisible) opened.dismiss()
-                        if (desktopPickerVisible) desktopPicker.dismiss()
+                        if (desktopPickerVisible) dismissDesktopPicker(false)
                     }
                 }
                 return anyOk
@@ -4775,6 +4863,40 @@ Item {
         return res
     }
 
+    function weClipPreviewForDir(projectDir: string): string {
+        const norm = cleanDirPath(projectDir || "")
+        if (norm === "")
+            return ""
+        const key = String(Qt.md5(norm.toLowerCase())).slice(0, 16)
+        const ck = "clip:" + key
+        if (wePathProbeCache.hasOwnProperty(ck))
+            return wePathProbeCache[ck]
+        const clip = dataStore.file("we_hd_previews\\" + key + "_clip.mp4")
+        const res = FileStore.exists(clip) ? clip : ""
+        wePathProbeCache[ck] = res
+        return res
+    }
+
+    function weVideoPathOf(item: var): string {
+        if (!item)
+            return ""
+        void weAnimCacheRev
+        const direct = cleanDirPath(item.videoPath || item.clipPreviewPath || "")
+        if (direct !== "") {
+            const dk = "ex:" + direct.toLowerCase()
+            if (!wePathProbeCache.hasOwnProperty(dk))
+                wePathProbeCache[dk] = FileStore.exists(direct)
+            if (wePathProbeCache[dk])
+                return direct
+        }
+        if (item.builtin)
+            return ""
+        const dir = cleanDirPath(item.openDir || item.dir || folderDirOf(item.path || item.projectPath || ""))
+        if (dir === "")
+            return ""
+        return weClipPreviewForDir(dir)
+    }
+
     function weAnimPathOf(item: var): string {
         if (!item || item.kind !== "we")
             return ""
@@ -4869,6 +4991,7 @@ Item {
         const dirs = []
         const allValidDirs = []
         const list = weItems || []
+        const pickerExe = resolveNativePickerExePath()
         for (let i = 0; i < list.length; i++) {
             const w = list[i]
             if (!w || w.builtin || !w.dir)
@@ -4876,7 +4999,9 @@ Item {
             allValidDirs.push(w.dir)
             const missingStill = weHdPreviewForDir(w.dir) === ""
             const missingAnim = weAnimPreviewForDir(w.dir) === "" && !weAnimNoneForDir(w.dir)
-            if (w.needsHdPreview || missingStill || missingAnim)
+            const isVid = String(w.type || "").toLowerCase() === "video"
+            const missingClip = useNativeDesktopPicker && pickerExe !== "" && !isVid && weClipPreviewForDir(w.dir) === "" && !weAnimNoneForDir(w.dir)
+            if (w.needsHdPreview || missingStill || missingAnim || missingClip)
                 dirs.push(w.dir)
         }
         if (dirs.length === 0) {
@@ -4896,6 +5021,10 @@ Item {
         if (weSteamBridgePath !== "") {
             cmd.push("--bridge")
             cmd.push(weSteamBridgePath)
+        }
+        if (pickerExe !== "") {
+            cmd.push("--picker-exe")
+            cmd.push(pickerExe)
         }
         if (allValidDirs.length > 0) {
             cmd.push("--prune-we")
@@ -4962,7 +5091,139 @@ Item {
         galleryThumbProc.run()
     }
 
-    function execWeApplyProcImpl(item: var, screen: int, commitToken: int, forcePsFallback: bool) {
+    function _handleWeApplyFailed(tok: int, prevActive: bool, prevProjectPath: string, prevPreviewPath: string) {
+        wallpapers.weActive = prevActive
+        wallpapers.weActiveProjectPath = prevProjectPath
+        wallpapers.weActivePreviewPath = prevPreviewPath
+        wallpapers.stateRev++
+        if (wallpapers.pendingLiveApplyJob && wallpapers.pendingLiveApplyJob.id === tok) {
+            wallpapers.pendingLiveApplyJob = null
+            transitionOverlay.stopNow()
+        } else {
+            transitionOverlay.notifyCommitDone(tok)
+        }
+        if (wallpapers.pendingWeClose) {
+            const c = wallpapers.pendingWeClose
+            wallpapers.pendingWeClose = null
+            wallpapers.closeWeWallpaper(c.screen, c.syncAfter, c.autostartOffAfter, c.staticAfterClose, c.commitToken)
+        } else if (wallpapers.pendingWeApply) {
+            const next = wallpapers.pendingWeApply
+            wallpapers.pendingWeApply = null
+            if (next.direct)
+                wallpapers.execWeApplyProc(next.item, next.screen, next.commitToken || 0)
+            else
+                wallpapers.applyWeWallpaper(next.item, next.screen)
+        } else {
+            wallpapers.weClosePreviewAfterApply = false
+        }
+    }
+
+    function _handleWeApplyFinished(d: var, tok: int, usedOverlay: bool, tItem: var, tScreen: int, wasFb: bool, prevActive: bool, prevProjectPath: string, prevPreviewPath: string) {
+        if (d && d.desktopLayout && typeof d.desktopLayout === "object")
+            wallpapers.desktopWallpaperLayout = d.desktopLayout
+        if (d && d.fallback && !wasFb && tItem && !wallpapers.pendingWeClose && !wallpapers.pendingWeApply) {
+            transitionOverlay.refreshLiveHoldTimeout()
+            wallpapers.execWeApplyProcImpl(tItem, tScreen, tok, true, true)
+            return
+        }
+        const liveJob = (wallpapers.pendingLiveApplyJob && wallpapers.pendingLiveApplyJob.id === tok)
+            ? wallpapers.pendingLiveApplyJob
+            : null
+        if (liveJob) {
+            wallpapers.pendingLiveApplyJob = null
+        } else {
+            if (tok > 0 && wallpapers.pendingTransitionJob && wallpapers.pendingTransitionJob.id === tok)
+                wallpapers.pendingTransitionJob.commitAlreadyDone = true
+            transitionOverlay.notifyCommitDone(tok)
+        }
+
+        if (d && d.superseded) {
+            // Preempted by a newer live or static switch; skip rollback/Matugen/overrides and drain queue.
+        } else if (d && d.ok && !wallpapers.pendingWeClose) {
+            wallpapers.weRunning = true
+            wallpapers.weActive = true
+            wallpapers.weConfigHasSelected = true
+            if (typeof d.autostart === "boolean")
+                wallpapers.weGlobalSettings = Object.assign({}, wallpapers.weGlobalSettings, { autostart: d.autostart })
+            const bestFrame = (d.liveSnapPath && FileStore.exists(d.liveSnapPath))
+                ? d.liveSnapPath
+                : (d.previewPath || "")
+            if (d.activeProjectPath)
+                wallpapers.weActiveProjectPath = d.activeProjectPath
+            if (bestFrame !== "")
+                wallpapers.weActivePreviewPath = bestFrame
+            wallpapers.stateRev++
+            if (d.liveSnapPath && FileStore.exists(d.liveSnapPath) && d.activeProjectPath)
+                wallpapers._updateWeItemStillPath(wallpapers.folderDirOf(d.activeProjectPath), d.liveSnapPath)
+            if (wallpapers.weConfigPath !== "")
+                wallpapers.lastSeenWeFile = wallpapers.extractWeSelectedFile(FileStore.read(wallpapers.weConfigPath))
+            if (d.activeProjectPath) {
+                wallpapers.weSeenActivePath = d.activeProjectPath
+                wallpapers.weBootSettled = true
+                wallpapers.weBootScanRetries = 0
+            }
+            if (liveJob && !wallpapers.pendingWeApply)
+                wallpapers.launchLiveRevealForJob(liveJob, bestFrame)
+            else if (liveJob)
+                transitionOverlay.stopNow()
+            if (bestFrame !== "") {
+                const weOvKey = (tItem ? wallpapers.matugenOverrideKeyForItem(tItem) : "")
+                    || (d.activeProjectPath ? wallpapers.normalizePath(d.activeProjectPath) : "")
+                if (transitionOverlay.active || liveJob !== null) {
+                    wallpapers.pendingMatugenImagePath = bestFrame
+                    wallpapers.pendingMatugenOverrideKey = weOvKey
+                } else {
+                    wallpapers.runMatugenForImage(bestFrame, weOvKey)
+                }
+            } else {
+                wallpapers.refreshThemePalette()
+            }
+            if (d.activeProjectPath) {
+                const ov = wallpapers.wePropsOverrides[wallpapers.normalizePath(d.activeProjectPath)]
+                if (ov && Object.keys(ov).length > 0) {
+                    weReapplyOverridesTimer.pendingOverrides = ov
+                    weReapplyOverridesTimer.pendingProjectPath = d.activeProjectPath
+                    weReapplyOverridesTimer.restart()
+                }
+            }
+        } else if ((!d || !d.ok) && !wallpapers.pendingWeClose) {
+            wallpapers.weActive = prevActive
+            wallpapers.weActiveProjectPath = prevProjectPath
+            wallpapers.weActivePreviewPath = prevPreviewPath
+            wallpapers.stateRev++
+            if (liveJob)
+                transitionOverlay.stopNow()
+        } else if (liveJob) {
+            transitionOverlay.stopNow()
+        }
+        if (wallpapers.pendingWeClose) {
+            const c = wallpapers.pendingWeClose
+            wallpapers.pendingWeClose = null
+            wallpapers.closeWeWallpaper(c.screen, c.syncAfter, c.autostartOffAfter, c.staticAfterClose, c.commitToken)
+        } else if (wallpapers.pendingWeApply) {
+            const next = wallpapers.pendingWeApply
+            wallpapers.pendingWeApply = null
+            if (next.direct)
+                wallpapers.execWeApplyProc(next.item, next.screen, next.commitToken || 0)
+            else
+                wallpapers.applyWeWallpaper(next.item, next.screen)
+        } else if (d && d.ok && wallpapers.weClosePreviewAfterApply && !usedOverlay) {
+            wallpapers.weClosePreviewAfterApply = false
+            wallpapers.opened?.dismiss()
+            wallpapers.dismissDesktopPicker(false)
+        } else {
+            wallpapers.weClosePreviewAfterApply = false
+        }
+        if (wallpapers.rescanAfterWeApply) {
+            wallpapers.rescanAfterWeApply = false
+            weRescanDelayTimer.restart()
+        } else if (wallpapers.pendingWeHdExtract && !transitionOverlay.active) {
+            wallpapers.pendingWeHdExtract = false
+            wallpapers.triggerWeHdBatchExtract()
+        }
+    }
+
+    function execWeApplyProcImpl(item: var, screen: int, commitToken: int, forcePsFallback: bool, skipNativeDaemon = false) {
         const projPath = item ? (item.path || item.projectPath || "") : ""
         if (!item || projPath === "") {
             if (commitToken > 0)
@@ -4970,9 +5231,10 @@ Item {
             return
         }
         const resolvedPreview = resolveWePreviewPath(projPath, item.previewPath || "")
-        const useBridge = !forcePsFallback && weSteamBridgePath !== "" && FileStore.exists(weSteamBridgePath)
-        const script = useBridge ? "" : widgetFile("wallpaper-engine.ps1")
-        if (!useBridge && script === "") {
+        const useNativeFast = !forcePsFallback && !skipNativeDaemon && nativePickerReady && nativePickerPort > 0 && nativePickerToken !== ""
+        const useBridge = !useNativeFast && !forcePsFallback && weSteamBridgePath !== "" && FileStore.exists(weSteamBridgePath)
+        const script = (!useNativeFast && !useBridge) ? widgetFile("wallpaper-engine.ps1") : ""
+        if (!useNativeFast && !useBridge && script === "") {
             if (commitToken > 0)
                 transitionOverlay.notifyCommitDone(commitToken)
             return
@@ -4983,8 +5245,8 @@ Item {
         staticSetProc.queuedPath = ""
         staticSetProc.queuedToken = 0
         staticSetProc.queuedGen = 0
-        // Guard against concurrent weCloseProc / weApplyProc / weAutostartProc!
-        if (weApplyProc.running || weCloseProc.running || weAutostartProc.running) {
+        // Guard against concurrent weCloseProc / weApplyProc / nativeWeApply / weAutostartProc!
+        if (weApplyBusy || weCloseProc.running || weAutostartProc.running) {
             if (weCloseProc.running) {
                 weCloseProc.autostartOffAfter = false
                 weCloseProc.staticAfterClose = ""
@@ -4997,6 +5259,73 @@ Item {
             pendingWeApply = { item: item, screen: screen, commitToken: commitToken || 0, direct: true }
             return
         }
+
+        const prevActSnap = weActive
+        const prevProjSnap = weActiveProjectPath
+        const prevPrevSnap = weActivePreviewPath
+
+        // 0ms-cold-start native resident C++ /apply-we fast path (bypasses .NET CLR & PowerShell spawn!)
+        if (useNativeFast) {
+            nativeWeApplyBusy = true
+            weRunning = true
+            weActive = true
+            weActiveProjectPath = projPath
+            weActivePreviewPath = resolvedPreview
+            if (screen < 0) {
+                lastAppliedImagePath = ""
+                settledStaticImagePath = ""
+            }
+            stateRev++
+            if (screen < 0)
+                cleanWallhavenCacheNow()
+
+            const xhr = new XMLHttpRequest()
+            xhr.open("POST", "http://127.0.0.1:" + nativePickerPort + "/apply-we")
+            xhr.setRequestHeader("Content-Type", "application/json")
+            xhr.setRequestHeader("X-Matter-Token", nativePickerToken)
+            const tok = commitToken || 0
+            const hadOv = tok > 0
+            xhr.onreadystatechange = function() {
+                if (xhr.readyState !== XMLHttpRequest.DONE) return
+                wallpapers.nativeWeApplyBusy = false
+                if (xhr.status === 200) {
+                    let parsed = null
+                    try { parsed = JSON.parse(xhr.responseText || "{}") } catch (e) {}
+                    if (parsed && parsed.fallback && !wallpapers.pendingWeClose && !wallpapers.pendingWeApply) {
+                        wallpapers.weActive = prevActSnap
+                        wallpapers.weActiveProjectPath = prevProjSnap
+                        wallpapers.weActivePreviewPath = prevPrevSnap
+                        wallpapers.execWeApplyProcImpl(item, screen, tok, false, true)
+                        return
+                    }
+                    wallpapers._handleWeApplyFinished(parsed, tok, hadOv, item, screen, false, prevActSnap, prevProjSnap, prevPrevSnap)
+                    return
+                }
+                // Transport error -> fall back cleanly to we-steam-bridge.exe
+                wallpapers.weActive = prevActSnap
+                wallpapers.weActiveProjectPath = prevProjSnap
+                wallpapers.weActivePreviewPath = prevPrevSnap
+                wallpapers.execWeApplyProcImpl(item, screen, tok, false, true)
+            }
+            const targetDirForRef = cleanDirPath(item.openDir || item.dir || folderDirOf(projPath))
+            const targetHdRef = targetDirForRef !== "" ? weHdPreviewForDir(targetDirForRef) : ""
+            xhr.send(JSON.stringify({
+                projectPath: projPath,
+                weExe: weExePath || "",
+                weDir: weDir || "",
+                monitor: screen,
+                screenCount: Math.max(1, library.screenCount()),
+                muted: !!weMuted,
+                paused: !!wePaused,
+                previewPath: resolvedPreview || "",
+                targetPreviewPath: (targetHdRef !== "" && FileStore.exists(targetHdRef)) ? targetHdRef : (resolvedPreview || ""),
+                genFile: staticSetGenPath || "",
+                gen: gen,
+                skipSettle: tok <= 0
+            }))
+            return
+        }
+
         const oldFrameHint = (commitToken > 0 && pendingLiveApplyJob && pendingLiveApplyJob.id === commitToken
             && pendingLiveApplyJob.oldPath && FileStore.exists(pendingLiveApplyJob.oldPath))
             ? String(pendingLiveApplyJob.oldPath)
@@ -5044,9 +5373,9 @@ Item {
         }
 
         if (!forcePsFallback) {
-            weApplyProc.prevActive = weActive
-            weApplyProc.prevProjectPath = weActiveProjectPath
-            weApplyProc.prevPreviewPath = weActivePreviewPath
+            weApplyProc.prevActive = prevActSnap
+            weApplyProc.prevProjectPath = prevProjSnap
+            weApplyProc.prevPreviewPath = prevPrevSnap
         }
         weApplyProc.targetItem = item
         weApplyProc.targetScreen = screen
@@ -5069,7 +5398,7 @@ Item {
     }
 
     function execWeApplyProc(item: var, screen: int, commitToken: int) {
-        execWeApplyProcImpl(item, screen, commitToken, false)
+        execWeApplyProcImpl(item, screen, commitToken, false, false)
     }
 
     function isDependencyMissing(item: var): bool {
@@ -5120,7 +5449,7 @@ Item {
             saveLastIntent("we", projPath)
             pendingWeClose = null
         }
-        if (weApplyProc.running) {
+        if (weApplyBusy) {
             bumpStaticSetGen()
             pendingWeApply = { item: item, screen: screen, commitToken: 0, direct: false }
             return
@@ -5149,7 +5478,7 @@ Item {
     function closeWeWallpaper(screen: int, syncAfter: bool, autostartOffAfter: bool, staticAfterClose: string, commitToken: int): bool {
         if (screen < 0)
             clearPendingWePropsPatch()
-        if (weApplyProc.running) {
+        if (weApplyBusy) {
             // Preempt any in-flight apply-we settle wait and queue close right after it exits
             bumpStaticSetGen()
             pendingWeApply = null
@@ -6771,6 +7100,7 @@ Item {
 
     Component.onDestruction: {
         mediaCtrl.stopRelayNow()
+        shutdownNativePickerDaemon()
         opened?.destroy()
         desktopPicker?.destroy()
         edgeTrigger?.destroy()
@@ -6817,8 +7147,8 @@ Item {
     }
 
     function ensureWindowForMode(surfaceMode: string, settingsSection: string) {
-        if (desktopPickerVisible && desktopPicker)
-            desktopPicker.dismiss()
+        if (desktopPickerVisible)
+            dismissDesktopPicker(false)
         const nowMs = Date.now()
         if (library.images.length === 0 || lastTab === "gallery" || lastTab === "favorites" || nowMs - lastLocalMtimeMs > 15000)
             library.refresh()
@@ -6888,7 +7218,743 @@ Item {
         onTriggered: wallpapers.prewarmDesktopPicker()
     }
 
+    // ── Native D3D11 + DirectComposition + D3D11VA Desktop Picker Daemon & IPC Bridge ──
+
+    function resolveNativePickerExePath(): string {
+        if (nativePickerExePath !== "" && FileStore.exists(nativePickerExePath))
+            return nativePickerExePath
+        const cand = dataStore.file("matter-picker.exe")
+        if (cand !== "" && FileStore.exists(cand)) {
+            nativePickerExePath = cand
+            return cand
+        }
+        return ""
+    }
+
+    function ensureNativePickerDaemon(forceBuild: bool) {
+        if (!useNativeDesktopPicker)
+            return
+        if (nativePickerReady && nativePickerPort > 0 && nativePickerToken !== "") {
+            startNativePickerEventPoll()
+            return
+        }
+        if (nativePickerStarting || nativePickerBuilding)
+            return
+        const exe = resolveNativePickerExePath()
+        if (exe !== "" && !forceBuild) {
+            startNativePickerDaemon(exe)
+            return
+        }
+        if (nativePickerBuildTried && !forceBuild)
+            return
+        const buildScript = widgetFile("native-picker/build.ps1")
+        if (buildScript === "")
+            return
+        nativePickerBuildTried = true
+        nativePickerBuilding = true
+        const cmd = ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", buildScript]
+        if (forceBuild) cmd.push("-Force")
+        nativePickerBuildProc.command = cmd
+        nativePickerBuildProc.run()
+    }
+
+    function startNativePickerDaemon(exePath: string) {
+        if (!exePath || !FileStore.exists(exePath) || nativePickerStarting || nativePickerStartProc.running)
+            return
+        nativePickerStarting = true
+        const portFile = dataStore.file("matter-picker.port.json")
+        const cacheDir = dataStore.file("native_net_cache")
+        nativePickerStartProc.command = [exePath, "--start-daemon", "--port-file", portFile, "--cache-dir", cacheDir]
+        nativePickerStartProc.run()
+    }
+
+    function shutdownNativePickerDaemon() {
+        if (nativePickerPort > 0 && nativePickerToken !== "") {
+            try {
+                const xhr = new XMLHttpRequest()
+                xhr.open("POST", "http://127.0.0.1:" + nativePickerPort + "/shutdown")
+                xhr.setRequestHeader("X-Matter-Token", nativePickerToken)
+                xhr.send("{}")
+            } catch (e) {}
+        }
+        nativePickerReady = false
+        nativePickerVisible = false
+        nativePickerPort = 0
+        nativePickerToken = ""
+        nativePickerPolling = false
+    }
+
+    function _postNativePicker(endpoint: string, payloadObj: var, onOk: var, onErr: var) {
+        if (nativePickerPort <= 0 || nativePickerToken === "") {
+            if (typeof onErr === "function") onErr()
+            return
+        }
+        const xhr = new XMLHttpRequest()
+        xhr.open("POST", "http://127.0.0.1:" + nativePickerPort + endpoint)
+        xhr.setRequestHeader("Content-Type", "application/json")
+        xhr.setRequestHeader("X-Matter-Token", nativePickerToken)
+        xhr.onreadystatechange = function() {
+            if (xhr.readyState !== XMLHttpRequest.DONE)
+                return
+            if (xhr.status === 200) {
+                if (typeof onOk === "function") onOk()
+                return
+            }
+            if (xhr.status === 0 || xhr.status === 403) {
+                nativePickerReady = false
+                nativePickerVisible = false
+                nativePickerPort = 0
+                nativePickerToken = ""
+                nativePickerPolling = false
+            }
+            if (typeof onErr === "function") onErr()
+        }
+        xhr.send(JSON.stringify(payloadObj || {}))
+    }
+
+    function currentDesktopWallpaperNorm(): string {
+        if (weActive && weActiveProjectPath !== "")
+            return normalizePath(weActiveProjectPath)
+        if (lastAppliedImagePath !== "")
+            return normalizePath(lastAppliedImagePath)
+        const scrName = wallpapers.Screen ? wallpapers.Screen.name : ""
+        const idx = scrName !== "" ? library.currentIndex(scrName) : -1
+        return idx >= 0 && idx < library.images.length ? normalizePath(library.images[idx].path) : ""
+    }
+
+    function buildDesktopItemsList(): var {
+        const hidden = hiddenMap || {}
+        const picked = Array.isArray(desktopSources) ? desktopSources : []
+        const srcs = picked.length > 0 ? picked : desktopSourceOptions
+        const wantGallery = srcs.indexOf("gallery") >= 0
+        const wantWe = srcs.indexOf("we") >= 0
+        const wantFavs = srcs.indexOf("favorites") >= 0
+        const wantWh = srcs.indexOf("wallhaven") >= 0
+        const wantWeTrend = srcs.indexOf("we_workshop") >= 0
+
+        const buildLocal = () => {
+            const arr = []
+            const imgs = library.images || []
+            for (let i = 0; i < imgs.length; i++) {
+                const img = imgs[i]
+                const norm = normalizePath(img.path)
+                if (hidden[norm] || hidden[canonicalFavKeyFromId(norm)])
+                    continue
+                arr.push({
+                    kind: "static",
+                    id: norm,
+                    path: img.path,
+                    previewPath: img.path,
+                    fastThumbPath: galleryFastThumbForPath(img.path),
+                    hdPreviewPath: galleryHdThumbForPath(img.path),
+                    previewIsGif: false,
+                    norm: norm,
+                    title: stemOf(img),
+                    openDir: folderDirOf(img.path)
+                })
+            }
+            return arr
+        }
+
+        const buildWe = () => {
+            const arr = []
+            const raw = weItems || []
+            for (let i = 0; i < raw.length; i++) {
+                const w = raw[i]
+                const wPath = w ? (w.projectPath || w.path || "") : ""
+                if (!w || wPath === "" || w.builtin) continue
+                const norm = normalizePath(wPath)
+                if (hidden[norm] || hidden[canonicalFavKeyFromId(norm)])
+                    continue
+                const prev = String(w.previewPath || "")
+                const animP = String(w.animPreviewPath || weAnimPreviewForDir(w.dir || ""))
+                const vidP = weVideoPathOf(w)
+                arr.push({
+                    kind: "we",
+                    id: norm,
+                    norm: norm,
+                    path: wPath,
+                    previewPath: prev,
+                    animPreviewPath: animP,
+                    videoPath: vidP,
+                    previewRev: Number(w.previewRev || 0),
+                    previewIsGif: animP !== "",
+                    title: w.title || "Wallpaper Engine",
+                    weType: (w.type || "scene").toLowerCase(),
+                    workshopId: w.workshopId || "",
+                    dependency: w.dependency || "",
+                    missingDependency: !!w.missingDependency,
+                    openDir: w.dir || ""
+                })
+            }
+            return arr
+        }
+
+        const filterHidden = list => {
+            const out = []
+            for (let i = 0; i < list.length; i++) {
+                const it = list[i]
+                if (!it) continue
+                if (hidden[it.norm] || hidden[canonicalFavKeyForItem(it)])
+                    continue
+                out.push(it)
+            }
+            return out
+        }
+
+        const localArr = (wantGallery || wantFavs) ? buildLocal() : []
+        const weArr = (wantWe || wantFavs) ? buildWe() : []
+        const whHot = wantWh ? filterHidden(desktopWhHotItems || []) : []
+        const weTrend = wantWeTrend ? filterHidden(desktopWeTrendItems || []) : []
+
+        const favs = []
+        if (wantFavs) {
+            const seenF = {}
+            const pushFav = (it, key) => {
+                if (!it) return
+                const k = String(key || canonicalFavKeyForItem(it) || it.id || it.norm || "").toLowerCase()
+                if (k !== "" && seenF[k]) return
+                if (k !== "") seenF[k] = true
+                favs.push(it)
+            }
+            for (let i = 0; i < weArr.length; i++) {
+                if (isFavoriteItem(weArr[i]))
+                    pushFav(weArr[i], canonicalFavKeyForItem(weArr[i]) || weArr[i].norm)
+            }
+            const snaps = favoriteWhMap || {}
+            for (const k in snaps) {
+                const s = snaps[k]
+                if (!s || !s.id || !isFavoriteItem(s))
+                    continue
+                const canon = canonicalFavKeyForItem(s)
+                if (s.kind === "we_workshop") {
+                    const wsId = String(s.wsId || "")
+                    if (wsId === "") continue
+                    const norm = "wews:" + wsId.toLowerCase()
+                    if (hidden[norm] || hidden[canon]) continue
+                    pushFav({
+                        kind: "we_workshop",
+                        id: "wews:" + wsId,
+                        wsId: wsId,
+                        norm: norm,
+                        title: s.title || ("Workshop #" + wsId),
+                        description: s.description || "",
+                        thumbUrl: s.thumbUrl || s.fullUrl || "",
+                        fullUrl: s.fullUrl || s.thumbUrl || "",
+                        url: s.url || ("https://steamcommunity.com/sharedfiles/filedetails/?id=" + wsId),
+                        weType: (s.weType || "scene").toLowerCase(),
+                        resolution: s.resolution || "",
+                        tags: Array.isArray(s.tags) ? s.tags : [],
+                        previewIsGif: false
+                    }, canon || norm)
+                } else if (s.kind === "wallhaven") {
+                    const norm = String(s.norm || ("wh:" + String(s.whId || "").toLowerCase()))
+                    if (hidden[norm] || hidden[canon]) continue
+                    pushFav(s, canon || norm)
+                }
+            }
+            for (let i = 0; i < localArr.length; i++) {
+                if (isFavoriteItem(localArr[i]))
+                    pushFav(localArr[i], canonicalFavKeyForItem(localArr[i]) || localArr[i].norm)
+            }
+        }
+
+        const out = []
+        const seen = {}
+        const push = list => {
+            for (let i = 0; i < list.length; i++) {
+                const it = list[i]
+                if (!it) continue
+                const k = String(canonicalFavKeyForItem(it) || it.id || "").toLowerCase()
+                if (k !== "" && seen[k]) continue
+                if (k !== "") seen[k] = true
+                out.push(it)
+            }
+        }
+        if (wantGallery) push(localArr)
+        if (wantWe) push(weArr)
+        push(favs)
+        if (wantWh) push(whHot)
+        if (wantWeTrend) push(weTrend)
+        return out
+    }
+
+    function buildNativePickerSnapshot(includeSelectedSync: bool): var {
+        const screen = wallpapers.Screen
+        const dRect = screen ? computeDesktopScreenRect(screen) : Qt.rect(0, 32, 1920, 1048)
+        const dpr = screen ? Math.max(1.0, Number(screen.devicePixelRatio || 1.0)) : 1.0
+        const curNorm = currentDesktopWallpaperNorm()
+        const rawItems = buildDesktopItemsList()
+        nativePickerLastItems = rawItems
+
+        const wireItems = []
+        let selIdx = 0
+        for (let i = 0; i < rawItems.length; i++) {
+            const it = rawItems[i]
+            let isCur = curNorm !== "" && it.norm === curNorm
+            let fastP = ""
+            let hdP = ""
+            let vidP = ""
+            let badge = ""
+            let isLive = false
+
+            if (it.kind === "static") {
+                fastP = it.fastThumbPath || it.path || ""
+                hdP = it.hdPreviewPath || it.path || ""
+            } else if (it.kind === "we") {
+                const hd = weHdPreviewForDir(it.openDir || "")
+                fastP = hd || it.previewPath || ""
+                hdP = hd || it.previewPath || ""
+                vidP = it.videoPath || weVideoPathOf(it) || ""
+                badge = formatWeType(it.weType || "scene").toUpperCase()
+                isLive = true
+            } else if (it.kind === "wallhaven") {
+                const sp = whSavedPath(it)
+                const cp = whCachedPath(it)
+                if (!isCur && curNorm !== "" && sp !== "" && normalizePath(sp) === curNorm)
+                    isCur = true
+                const localP = (sp !== "" && FileStore.exists(sp)) ? sp : ((cp !== "" && FileStore.exists(cp)) ? cp : "")
+                fastP = localP || it.thumbUrl || it.fullUrl || ""
+                hdP = localP || it.fullUrl || it.thumbUrl || ""
+                badge = "WALLHAVEN"
+            } else if (it.kind === "we_workshop") {
+                const inst = findInstalledWeByWorkshopId(it.wsId)
+                if (inst) {
+                    const ip = inst.projectPath || inst.path || ""
+                    if (!isCur && curNorm !== "" && ip !== "" && normalizePath(ip) === curNorm)
+                        isCur = true
+                    const hd = weHdPreviewForDir(inst.dir || "")
+                    fastP = hd || inst.previewPath || weSteamThumbUrl(it.thumbUrl || it.fullUrl || "")
+                    hdP = hd || inst.previewPath || weSteamThumbUrl(it.fullUrl || it.thumbUrl || "")
+                    vidP = weVideoPathOf(inst) || ""
+                    badge = "INSTALLED"
+                } else {
+                    fastP = weSteamThumbUrl(it.thumbUrl || it.fullUrl || "")
+                    hdP = weSteamThumbUrl(it.fullUrl || it.thumbUrl || "")
+                    badge = "WORKSHOP"
+                }
+                isLive = true
+            }
+
+            if (isCur && selIdx === 0)
+                selIdx = i
+
+            wireItems.push({
+                kind: String(it.kind || "static"),
+                id: String(it.id || ""),
+                norm: String(it.norm || ""),
+                title: String(it.title || ""),
+                badge: badge,
+                weType: String(it.weType || ""),
+                fastThumbPath: String(fastP),
+                hdPreviewPath: String(hdP),
+                videoPath: String(vidP),
+                openDir: String(it.openDir || ""),
+                wsId: String(it.wsId || it.workshopId || ""),
+                whId: String(it.whId || ""),
+                isLive: isLive,
+                isCurrent: isCur,
+                isFavorite: isFavoriteItem(it)
+            })
+        }
+
+        const lockedArr = []
+        const nMons = Math.max(1, library.screenCount())
+        for (let m = 0; m < nMons; m++) {
+            if (isMonitorLocked(m)) lockedArr.push(m)
+        }
+
+        const presetsArr = []
+        const allP = allLayoutPresets()
+        for (let i = 0; i < allP.length; i++) {
+            const p = allP[i]
+            if (!p) continue
+            presetsArr.push({
+                id: String(p.id || ""),
+                name: String(p.name || ""),
+                builtin: !!p.builtin,
+                viewMode: String(p.viewMode || "slices"),
+                slicePreset: String(p.slicePreset || "M"),
+                sliceSkew: Number(p.sliceSkew || 28),
+                sliceRoundCorners: typeof p.sliceRoundCorners === "boolean" ? p.sliceRoundCorners : true,
+                hexRadius: Number(p.hexRadius || 108),
+                hexArc: typeof p.hexArc === "boolean" ? p.hexArc : true
+            })
+        }
+
+        const snap = {
+            screenRect: {
+                x: Math.round(dRect.x),
+                y: Math.round(dRect.y),
+                width: Math.round(dRect.width),
+                height: Math.round(dRect.height)
+            },
+            dpr: dpr,
+            currentWallpaperNorm: curNorm,
+            viewMode: viewMode,
+            sliceSkew: sliceSkew,
+            sliceRoundCorners: sliceRoundCorners,
+            slicePreset: slicePreset,
+            hexRadius: hexRadius,
+            hexArc: hexArc,
+            accentColor: String(settings.accentColor),
+            textOnAccentColor: String(settings.textOnAccentColor),
+            fontFamily: String(settings.popupSmallFont.family || "Google Sans Flex"),
+            screenCount: nMons,
+            pickerTargetMonitor: pickerTargetMonitor,
+            lockedMonitors: lockedArr,
+            desktopSources: (desktopSources || []).slice(),
+            layoutPresets: presetsArr,
+            toast: String(whStatusToast || ""),
+            loading: !!(weScanning || desktopWhHotLoading || desktopWeTrendLoading),
+            items: wireItems
+        }
+        if (includeSelectedSync)
+            snap.selectedIndex = selIdx
+        return snap
+    }
+
+    function applyDesktopItemObj(item: var) {
+        if (!item) return
+        const targetScr = pickerTargetMonitor
+        if (targetScr >= 0 && isMonitorLocked(targetScr)) {
+            showToast(qsTr("Display %1 is locked — unlock it first").arg(targetScr + 1))
+            return
+        }
+        if (item.kind === "static") {
+            applyLocalStaticFile(item.path, targetScr, item.title || "", "")
+        } else if (item.kind === "we") {
+            applyWeWallpaper(item, targetScr)
+        } else if (item.kind === "wallhaven") {
+            const savedP = whSavedPath(item)
+            const cachedP = whCachedPath(item)
+            const localReady = (savedP !== "" && FileStore.exists(savedP)) || (cachedP !== "" && FileStore.exists(cachedP))
+            downloadWallhaven(item, "set", targetScr)
+            if (!localReady)
+                showToast(qsTr("Downloading & applying wallpaper…"))
+        } else if (item.kind === "we_workshop") {
+            const inst = findInstalledWeByWorkshopId(item.wsId)
+            if (inst) {
+                applyWeWallpaper(inst, targetScr)
+            } else {
+                const st = weWorkshopState(item.wsId)
+                if (!st.downloading && !st.downloadPending && st.busyAction === "") {
+                    subscribeWeWorkshop(item.wsId, true)
+                } else {
+                    weWsAutoApplyId = String(item.wsId || "").trim()
+                    addWeWsPollingId(item.wsId)
+                    showToast(qsTr("Downloading — will apply automatically when ready…"))
+                }
+            }
+        }
+    }
+
+    function handleNativePickerEvent(ev: var) {
+        if (!ev || typeof ev !== "object") return
+        const t = String(ev.type || "")
+        if (t === "dismiss") {
+            nativePickerVisible = false
+            drainPendingWeHdExtract()
+            return
+        }
+        if (t === "select") {
+            const idx = Number(ev.index)
+            if (idx >= 0 && idx < nativePickerLastItems.length) {
+                prewarmItemAndNeighbors(nativePickerLastItems, idx, viewMode === "radial" || viewMode === "orbit", 1)
+            }
+            return
+        }
+        if (t === "activate") {
+            const idx = Number(ev.index)
+            if (idx >= 0 && idx < nativePickerLastItems.length) {
+                applyDesktopItemObj(nativePickerLastItems[idx])
+            }
+            return
+        }
+        if (t === "toggleFavorite") {
+            const idx = Number(ev.index)
+            if (idx >= 0 && idx < nativePickerLastItems.length) {
+                toggleFavoriteItem(nativePickerLastItems[idx])
+                scheduleNativePickerUpdate()
+            }
+            return
+        }
+        if (t === "setMonitor") {
+            setPickerTargetMonitor(Number(ev.monitor))
+            scheduleNativePickerUpdate()
+            return
+        }
+        if (t === "toggleMonitorLock") {
+            toggleMonitorLock(Number(ev.monitor))
+            scheduleNativePickerUpdate()
+            return
+        }
+        if (t === "applyPreset") {
+            const pid = String(ev.id || "")
+            const allP = allLayoutPresets()
+            for (let i = 0; i < allP.length; i++) {
+                if (allP[i] && allP[i].id === pid) {
+                    applyLayoutPreset(allP[i])
+                    break
+                }
+            }
+            scheduleNativePickerUpdate()
+            return
+        }
+        if (t === "deletePreset") {
+            deleteLayoutPreset(String(ev.id || ""))
+            scheduleNativePickerUpdate()
+            return
+        }
+        if (t === "savePreset") {
+            saveLayoutPreset(String(ev.name || ""))
+            scheduleNativePickerUpdate()
+            return
+        }
+        if (t === "setViewMode") {
+            const vm = String(ev.viewMode || "")
+            if (validViewModes.indexOf(vm) >= 0) {
+                viewMode = vm
+                saveFolders()
+            }
+            return
+        }
+        if (t === "setSlicePreset") {
+            const sp = String(ev.slicePreset || "")
+            if (sp === "XS" || sp === "S" || sp === "M" || sp === "L" || sp === "XL") {
+                slicePreset = sp
+                saveFolders()
+            }
+            return
+        }
+        if (t === "setSliceSkew") {
+            sliceSkew = Math.max(8, Math.min(60, Math.round(Number(ev.sliceSkew || 28))))
+            saveFolders()
+            return
+        }
+        if (t === "setHexRadius") {
+            hexRadius = Math.max(74, Math.min(155, Math.round(Number(ev.hexRadius || 108))))
+            saveFolders()
+            return
+        }
+        if (t === "toggleHexArc") {
+            hexArc = !hexArc
+            saveFolders()
+            return
+        }
+        if (t === "toggleRoundCorners") {
+            sliceRoundCorners = !sliceRoundCorners
+            saveFolders()
+            return
+        }
+        if (t === "toggleSource") {
+            const src = String(ev.source || "")
+            if (src === "all") selectAllDesktopSources()
+            else toggleDesktopSource(src)
+            ensureDesktopFeeds()
+            scheduleNativePickerUpdate()
+            return
+        }
+        if (t === "openManager") {
+            nativePickerVisible = false
+            openManagerWindow()
+            return
+        }
+        if (t === "openFolder") {
+            const fp = String(ev.path || "")
+            if (fp !== "") openInExplorer(fp)
+            return
+        }
+    }
+
+    function startNativePickerEventPoll() {
+        if (nativePickerPolling || !nativePickerReady || nativePickerPort <= 0 || nativePickerToken === "")
+            return
+        nativePickerPolling = true
+        const port = nativePickerPort
+        const tok = nativePickerToken
+        const since = Math.floor(nativePickerEventSeq)
+        const xhr = new XMLHttpRequest()
+        xhr.open("GET", "http://127.0.0.1:" + port + "/events?since=" + since + "&timeout=15000")
+        xhr.setRequestHeader("X-Matter-Token", tok)
+        xhr.onreadystatechange = function() {
+            if (xhr.readyState !== XMLHttpRequest.DONE)
+                return
+            nativePickerPolling = false
+            if (!nativePickerReady || nativePickerPort !== port)
+                return
+            if (xhr.status === 200) {
+                nativePickerPollErrs = 0
+                try {
+                    const d = JSON.parse(xhr.responseText || "{}")
+                    if (d && d.ok) {
+                        if (typeof d.seq === "number" && d.seq > nativePickerEventSeq)
+                            nativePickerEventSeq = d.seq
+                        if (typeof d.visible === "boolean") {
+                            if (d.visible) {
+                                nativePickerVisible = true
+                            } else if (!nativePickerShowPending && (Date.now() - nativePickerLastShowMs) > 650) {
+                                nativePickerVisible = false
+                            }
+                        }
+                        const evs = Array.isArray(d.events) ? d.events : []
+                        for (let i = 0; i < evs.length; i++)
+                            handleNativePickerEvent(evs[i])
+                    }
+                } catch (e) {}
+                Qt.callLater(startNativePickerEventPoll)
+                return
+            }
+            nativePickerPollErrs++
+            if (nativePickerPollErrs >= 3) {
+                nativePickerReady = false
+                nativePickerVisible = false
+                nativePickerPort = 0
+                nativePickerToken = ""
+                return
+            }
+            nativePickerPollRetryTimer.restart()
+        }
+        xhr.send()
+    }
+
+    Timer {
+        id: nativePickerPollRetryTimer
+        interval: 600
+        repeat: false
+        onTriggered: wallpapers.startNativePickerEventPoll()
+    }
+
+    Timer {
+        id: nativePickerUpdateTimer
+        interval: 45
+        repeat: false
+        onTriggered: {
+            if (!wallpapers.nativePickerVisible || !wallpapers.nativePickerReady)
+                return
+            try {
+                wallpapers._postNativePicker("/update", wallpapers.buildNativePickerSnapshot(false), null, null)
+            } catch (e) {
+                console.warn("nativePickerUpdateTimer snapshot failed:", e)
+            }
+        }
+    }
+
+    function scheduleNativePickerUpdate() {
+        if (nativePickerVisible && nativePickerReady)
+            nativePickerUpdateTimer.restart()
+    }
+
+    onStateRevChanged: if (nativePickerVisible) scheduleNativePickerUpdate()
+    onDesktopWhHotItemsChanged: if (nativePickerVisible) scheduleNativePickerUpdate()
+    onDesktopWeTrendItemsChanged: if (nativePickerVisible) scheduleNativePickerUpdate()
+    onWhStatusToastChanged: if (nativePickerVisible) scheduleNativePickerUpdate()
+    onGalleryThumbCacheRevChanged: if (nativePickerVisible) scheduleNativePickerUpdate()
+
+    function showNativeDesktopPicker() {
+        if (!nativePickerReady || nativePickerPort <= 0 || nativePickerToken === "")
+            return false
+        let snap = null
+        try {
+            snap = buildNativePickerSnapshot(true)
+        } catch (e) {
+            console.warn("buildNativePickerSnapshot failed; falling back to QML picker:", e)
+            nativePickerShowPending = false
+            nativePickerVisible = false
+            openQmlDesktopPickerFallback()
+            return false
+        }
+        if (desktopPicker && desktopPicker.visible)
+            desktopPicker.dismissImmediate()
+        nativePickerVisible = true
+        nativePickerShowPending = true
+        nativePickerLastShowMs = Date.now()
+        startNativePickerEventPoll()
+        _postNativePicker("/show", snap, () => {
+            nativePickerShowPending = false
+        }, () => {
+            nativePickerShowPending = false
+            nativePickerVisible = false
+            openQmlDesktopPickerFallback()
+        })
+        return true
+    }
+
+    function dismissDesktopPicker(immediate: bool) {
+        if (nativePickerVisible && nativePickerReady) {
+            nativePickerVisible = false
+            _postNativePicker("/hide", { immediate: !!immediate }, null, null)
+        }
+        if (desktopPicker && desktopPicker.visible) {
+            if (immediate) desktopPicker.dismissImmediate()
+            else desktopPicker.dismiss()
+        }
+    }
+
+    function openQmlDesktopPickerFallback() {
+        const screen = wallpapers.Screen
+        const dRect = computeDesktopScreenRect(screen)
+        if (desktopPicker) {
+            desktopPicker.screenName = screen.name
+            desktopPicker.screenArea = dRect
+            desktopPicker.present()
+        } else {
+            desktopPicker = desktopPickerComp.createObject(null, {
+                wallpapers: wallpapers,
+                library: library,
+                screenName: screen.name,
+                screenArea: dRect,
+                autoPresent: true
+            }) as DesktopPickerWindow
+        }
+    }
+
+    Process {
+        id: nativePickerBuildProc
+        format: "json"
+        timeout: 150000
+        onFailed: {
+            wallpapers.nativePickerBuilding = false
+            console.warn("native-picker/build.ps1 failed", nativePickerBuildProc.error)
+        }
+        onFinished: {
+            wallpapers.nativePickerBuilding = false
+            const d = nativePickerBuildProc.data
+            if (d && d.ok && d.exePath) {
+                wallpapers.nativePickerExePath = String(d.exePath)
+                if (wallpapers.useNativeDesktopPicker)
+                    wallpapers.startNativePickerDaemon(wallpapers.nativePickerExePath)
+            }
+        }
+    }
+
+    Process {
+        id: nativePickerStartProc
+        format: "json"
+        timeout: 10000
+        onFailed: {
+            wallpapers.nativePickerStarting = false
+            console.warn("matter-picker --start-daemon failed", nativePickerStartProc.error)
+        }
+        onFinished: {
+            wallpapers.nativePickerStarting = false
+            const d = nativePickerStartProc.data
+            if (d && d.ok && d.port > 0 && d.token) {
+                wallpapers.nativePickerPort = Number(d.port)
+                wallpapers.nativePickerToken = String(d.token)
+                wallpapers.nativePickerHwVideo = !!d.hwVideo
+                wallpapers.nativePickerReady = true
+                wallpapers.nativePickerPollErrs = 0
+                wallpapers.startNativePickerEventPoll()
+            }
+        }
+    }
+
     function prewarmDesktopPicker() {
+        if (useNativeDesktopPicker) {
+            ensureNativePickerDaemon(false)
+            return
+        }
         if (desktopPicker)
             return
         const screen = wallpapers.Screen
@@ -6909,21 +7975,15 @@ Item {
     function openDesktopPicker() {
         if (galleryVisible && opened)
             opened.dismiss()
-        const screen = wallpapers.Screen
-        const dRect = computeDesktopScreenRect(screen)
-        if (desktopPicker) {
-            desktopPicker.screenName = screen.name
-            desktopPicker.screenArea = dRect
-            desktopPicker.present()
-        } else {
-            desktopPicker = desktopPickerComp.createObject(null, {
-                wallpapers: wallpapers,
-                library: library,
-                screenName: screen.name,
-                screenArea: dRect,
-                autoPresent: true
-            }) as DesktopPickerWindow
+        if (useNativeDesktopPicker) {
+            if (nativePickerReady && nativePickerPort > 0 && nativePickerToken !== "") {
+                showNativeDesktopPicker()
+                desktopOpenRefreshTimer.restart()
+                return
+            }
+            ensureNativePickerDaemon(false)
         }
+        openQmlDesktopPickerFallback()
         desktopOpenRefreshTimer.restart()
     }
 
@@ -6952,7 +8012,7 @@ Item {
 
     function toggleDesktopPicker() {
         if (desktopPickerVisible) {
-            desktopPicker.dismiss()
+            dismissDesktopPicker(false)
             return
         }
         openDesktopPicker()
@@ -7815,19 +8875,23 @@ Item {
                     if (!it) { next.push(it); continue }
                     const k = wallpapers.normalizePath(it.dir || wallpapers.folderDirOf(it.projectPath || ""))
                     const hit = map[k]
-                    if (hit && hit.ok && (hit.path || hit.animPath)) {
+                    if (hit && hit.ok && (hit.path || hit.animPath || hit.videoPath)) {
                         const rev = hit.cached ? Number(it.previewRev || 0) : Math.max(nowRev, Number(it.previewRev || 0) + 1)
                         const newPath = String(hit.path || it.previewPath || "")
                         const newAnim = String(hit.animPath || it.animPreviewPath || "")
-                        if (newAnim !== "" && newAnim !== String(it.animPreviewPath || ""))
+                        const newVid = String(hit.videoPath || it.videoPath || "")
+                        if ((newAnim !== "" && newAnim !== String(it.animPreviewPath || "")) || (newVid !== "" && newVid !== String(it.videoPath || "")))
                             animUpdated = true
                         const copy = Object.assign({}, it, {
                             previewPath: newPath,
                             animPreviewPath: newAnim,
+                            videoPath: newVid,
+                            clipPreviewPath: (String(it.type || "").toLowerCase() !== "video" && newVid !== "") ? newVid : String(it.clipPreviewPath || ""),
                             previewIsGif: newAnim !== "",
-                            previewQuality: newAnim !== "" ? "anim" : "still",
+                            previewQuality: newAnim !== "" ? "anim" : (newVid !== "" ? "clip" : "still"),
                             previewRev: rev,
-                            needsHdPreview: false
+                            needsHdPreview: false,
+                            needsClipPreview: false
                         })
                         next.push(copy)
                         changed = true
@@ -7845,6 +8909,8 @@ Item {
                 }
                 if (animUpdated || (d.count && d.count > 0))
                     wallpapers.weAnimCacheRev++
+                if (changed || animUpdated)
+                    wallpapers.scheduleNativePickerUpdate()
             } else if (d && d.ok && d.pruned && d.pruned > 0) {
                 wallpapers.invalidateWePathProbeCache()
             }
@@ -7885,34 +8951,14 @@ Item {
         timeout: 25000
         onFailed: {
             const tok = commitToken
+            const pAct = prevActive
+            const pProj = prevProjectPath
+            const pPrev = prevPreviewPath
             commitToken = 0
             hadOverlay = false
             targetItem = null
             console.warn("we apply failed", weApplyProc.error)
-            wallpapers.weActive = prevActive
-            wallpapers.weActiveProjectPath = prevProjectPath
-            wallpapers.weActivePreviewPath = prevPreviewPath
-            wallpapers.stateRev++
-            if (wallpapers.pendingLiveApplyJob && wallpapers.pendingLiveApplyJob.id === tok) {
-                wallpapers.pendingLiveApplyJob = null
-                transitionOverlay.stopNow()
-            } else {
-                transitionOverlay.notifyCommitDone(tok)
-            }
-            if (wallpapers.pendingWeClose) {
-                const c = wallpapers.pendingWeClose
-                wallpapers.pendingWeClose = null
-                wallpapers.closeWeWallpaper(c.screen, c.syncAfter, c.autostartOffAfter, c.staticAfterClose, c.commitToken)
-            } else if (wallpapers.pendingWeApply) {
-                const next = wallpapers.pendingWeApply
-                wallpapers.pendingWeApply = null
-                if (next.direct)
-                    wallpapers.execWeApplyProc(next.item, next.screen, next.commitToken || 0)
-                else
-                    wallpapers.applyWeWallpaper(next.item, next.screen)
-            } else {
-                wallpapers.weClosePreviewAfterApply = false
-            }
+            wallpapers._handleWeApplyFailed(tok, pAct, pProj, pPrev)
         }
         onFinished: {
             const tok = commitToken
@@ -7920,109 +8966,13 @@ Item {
             const tItem = targetItem
             const tScreen = targetScreen
             const wasFb = usedFallback
+            const pAct = prevActive
+            const pProj = prevProjectPath
+            const pPrev = prevPreviewPath
             commitToken = 0
             hadOverlay = false
             targetItem = null
-            const d = weApplyProc.data
-            if (d && d.desktopLayout && typeof d.desktopLayout === "object")
-                wallpapers.desktopWallpaperLayout = d.desktopLayout
-            if (d && d.fallback && !wasFb && tItem && !wallpapers.pendingWeClose && !wallpapers.pendingWeApply) {
-                transitionOverlay.refreshLiveHoldTimeout()
-                wallpapers.execWeApplyProcImpl(tItem, tScreen, tok, true)
-                return
-            }
-            const liveJob = (wallpapers.pendingLiveApplyJob && wallpapers.pendingLiveApplyJob.id === tok)
-                ? wallpapers.pendingLiveApplyJob
-                : null
-            if (liveJob)
-                wallpapers.pendingLiveApplyJob = null
-            else
-                transitionOverlay.notifyCommitDone(tok)
-
-            if (d && d.superseded) {
-                // Preempted by a newer live or static switch; skip rollback/Matugen/overrides and drain queue.
-            } else if (d && d.ok && !wallpapers.pendingWeClose) {
-                wallpapers.weRunning = true
-                wallpapers.weActive = true
-                wallpapers.weConfigHasSelected = true
-                if (typeof d.autostart === "boolean")
-                    wallpapers.weGlobalSettings = Object.assign({}, wallpapers.weGlobalSettings, { autostart: d.autostart })
-                const bestFrame = (d.liveSnapPath && FileStore.exists(d.liveSnapPath))
-                    ? d.liveSnapPath
-                    : (d.previewPath || "")
-                if (d.activeProjectPath)
-                    wallpapers.weActiveProjectPath = d.activeProjectPath
-                if (bestFrame !== "")
-                    wallpapers.weActivePreviewPath = bestFrame
-                wallpapers.stateRev++
-                if (d.liveSnapPath && FileStore.exists(d.liveSnapPath) && d.activeProjectPath)
-                    wallpapers._updateWeItemStillPath(wallpapers.folderDirOf(d.activeProjectPath), d.liveSnapPath)
-                if (wallpapers.weConfigPath !== "")
-                    wallpapers.lastSeenWeFile = wallpapers.extractWeSelectedFile(FileStore.read(wallpapers.weConfigPath))
-                if (d.activeProjectPath) {
-                    wallpapers.weSeenActivePath = d.activeProjectPath
-                    wallpapers.weBootSettled = true
-                    wallpapers.weBootScanRetries = 0
-                }
-                if (liveJob && !wallpapers.pendingWeApply)
-                    wallpapers.launchLiveRevealForJob(liveJob, bestFrame)
-                else if (liveJob)
-                    transitionOverlay.stopNow()
-                if (bestFrame !== "") {
-                    const weOvKey = (tItem ? wallpapers.matugenOverrideKeyForItem(tItem) : "")
-                        || (d.activeProjectPath ? wallpapers.normalizePath(d.activeProjectPath) : "")
-                    if (transitionOverlay.active || liveJob !== null) {
-                        wallpapers.pendingMatugenImagePath = bestFrame
-                        wallpapers.pendingMatugenOverrideKey = weOvKey
-                    } else {
-                        wallpapers.runMatugenForImage(bestFrame, weOvKey)
-                    }
-                } else {
-                    wallpapers.refreshThemePalette()
-                }
-                if (d.activeProjectPath) {
-                    const ov = wallpapers.wePropsOverrides[wallpapers.normalizePath(d.activeProjectPath)]
-                    if (ov && Object.keys(ov).length > 0) {
-                        weReapplyOverridesTimer.pendingOverrides = ov
-                        weReapplyOverridesTimer.pendingProjectPath = d.activeProjectPath
-                        weReapplyOverridesTimer.restart()
-                    }
-                }
-            } else if ((!d || !d.ok) && !wallpapers.pendingWeClose) {
-                wallpapers.weActive = prevActive
-                wallpapers.weActiveProjectPath = prevProjectPath
-                wallpapers.weActivePreviewPath = prevPreviewPath
-                wallpapers.stateRev++
-                if (liveJob)
-                    transitionOverlay.stopNow()
-            } else if (liveJob) {
-                transitionOverlay.stopNow()
-            }
-            if (wallpapers.pendingWeClose) {
-                const c = wallpapers.pendingWeClose
-                wallpapers.pendingWeClose = null
-                wallpapers.closeWeWallpaper(c.screen, c.syncAfter, c.autostartOffAfter, c.staticAfterClose, c.commitToken)
-            } else if (wallpapers.pendingWeApply) {
-                const next = wallpapers.pendingWeApply
-                wallpapers.pendingWeApply = null
-                if (next.direct)
-                    wallpapers.execWeApplyProc(next.item, next.screen, next.commitToken || 0)
-                else
-                    wallpapers.applyWeWallpaper(next.item, next.screen)
-            } else if (d && d.ok && wallpapers.weClosePreviewAfterApply && !usedOverlay) {
-                wallpapers.weClosePreviewAfterApply = false
-                wallpapers.opened?.dismiss()
-                wallpapers.desktopPicker?.dismiss()
-            } else {
-                wallpapers.weClosePreviewAfterApply = false
-            }
-            if (wallpapers.rescanAfterWeApply) {
-                wallpapers.rescanAfterWeApply = false
-                weRescanDelayTimer.restart()
-            } else if (wallpapers.pendingWeHdExtract && !transitionOverlay.active) {
-                wallpapers.pendingWeHdExtract = false
-                wallpapers.triggerWeHdBatchExtract()
-            }
+            wallpapers._handleWeApplyFinished(weApplyProc.data, tok, usedOverlay, tItem, tScreen, wasFb, pAct, pProj, pPrev)
         }
     }
 
@@ -9516,9 +10466,10 @@ Item {
         property bool restoringScroll: false
         property real pendingRestoreScrollY: -1
         property int activeItemsRev: 0
-        // Browser-style Back / Forward navigation history (Mouse Back/Forward, Alt+Left/Right)
-        property var navHistory: []
-        property int navIndex: -1
+        // Strict per-platform Back / Forward navigation history (Mouse Back/Forward, Alt+Left/Right)
+        // Each top-level tab owns an isolated stack so Back/Forward NEVER crosses into another tab.
+        property var navStacks: ({})
+        property var lightboxForwardByTab: ({})
         property bool navRestoring: false
         readonly property string navLocKey: {
             if (activeTab === "styles")
@@ -9562,11 +10513,26 @@ Item {
                 return "booru|" + mediaCtrl.dbSubTab
                     + "|" + (mediaCtrl.dbActivePool ? mediaCtrl.dbActivePool.id : "")
                     + "|" + mediaCtrl.dbActiveArtist
+                    + "|" + mediaCtrl.dbSort
+                    + "|" + mediaCtrl.dbMediaFilter
+                    + "|" + mediaCtrl.dbPopKind
+                    + "|" + mediaCtrl.dbPopScale
+                    + "|" + mediaCtrl.dbPopDate
+                    + "|" + mediaCtrl.dbActiveFavGroupId
                     + "|" + mediaCtrl.dbQuery.trim()
             if (activeTab === "pawchive")
                 return "pawchive|" + mediaCtrl.pwSubTab
                     + "|" + (mediaCtrl.pwProfile ? mediaCtrl.pwProfile.key : "")
+                    + "|" + (mediaCtrl.pwProfile ? mediaCtrl.pwProfileSubTab : "")
+                    + "|" + (mediaCtrl.pwProfile ? mediaCtrl.pwProfileTag : "")
+                    + "|" + (mediaCtrl.pwProfile ? mediaCtrl.pwProfileQuery.trim() : "")
                     + "|" + mediaCtrl.pwActiveTag
+                    + "|" + mediaCtrl.pwServiceFilter
+                    + "|" + mediaCtrl.pwPopPeriod
+                    + "|" + mediaCtrl.pwPopDate
+                    + "|" + mediaCtrl.pwCreatorSort
+                    + "|" + mediaCtrl.pwCreatorOrder
+                    + "|" + mediaCtrl.pwFavSubTab
                     + "|" + mediaCtrl.pwQuery.trim()
             if (activeTab === "favorites")
                 return "favorites|" + favSourceFilter + "|" + favSearch.trim()
@@ -9578,9 +10544,25 @@ Item {
             workshopId: "", previewIsGif: false
         })
 
+        function navStackFor(tabName: string): var {
+            const t = String(tabName || activeTab || "")
+            if (!navStacks || typeof navStacks !== "object")
+                navStacks = ({})
+            if (!navStacks[t])
+                navStacks[t] = { list: [], idx: -1 }
+            return navStacks[t]
+        }
+
+        function currentNavEntry(): var {
+            const st = navStackFor(activeTab)
+            if (st && st.idx >= 0 && st.idx < st.list.length)
+                return st.list[st.idx]
+            return null
+        }
+
         onSelectedIdChanged: {
-            if (!navRestoring && selectedId !== "" && navIndex >= 0 && navIndex < navHistory.length) {
-                const cur = navHistory[navIndex]
+            if (!navRestoring && selectedId !== "") {
+                const cur = currentNavEntry()
                 if (cur && cur.locKey === navLocKey)
                     cur.selectedId = selectedId
             }
@@ -10829,6 +11811,7 @@ Item {
         onActiveTabChanged: {
             if (navRestoring)
                 return
+            navCommitTimer.stop()
             saveTabState(lastTabKey)
             wallpapers.lastTab = activeTab
             if (activeTab !== "styles")
@@ -10880,6 +11863,11 @@ Item {
                 mediaCtrl.activateTab("pawchive")
             } else if (activeTab === "favorites") {
                 searchInput.text = favSearch
+            }
+            const tabStack = navStackFor(activeTab)
+            if (tabStack.list.length === 0) {
+                tabStack.list = [captureNavState()]
+                tabStack.idx = 0
             }
         }
 
@@ -11083,6 +12071,8 @@ Item {
         function openBooruPost(post: var) {
             if (!post)
                 return
+            if (lightboxForwardByTab && lightboxForwardByTab["booru"])
+                delete lightboxForwardByTab["booru"]
             const list = booruView.visiblePosts
             mediaLbSource = "danbooru"
             mediaLbIndex = list.findIndex(x => x && String(x.id) === String(post.id))
@@ -11095,6 +12085,8 @@ Item {
         function openPawchivePost(post: var) {
             if (!post)
                 return
+            if (lightboxForwardByTab && lightboxForwardByTab["pawchive"])
+                delete lightboxForwardByTab["pawchive"]
             const list = pawchiveView.activePostList
             mediaLbSource = "pawchive"
             mediaLbIndex = list.findIndex(x => x && x.key === post.key)
@@ -11317,11 +12309,30 @@ Item {
                 weHiddenSearch: weHiddenSearch,
                 dbSubTab: mediaCtrl.dbSubTab,
                 dbQuery: mediaCtrl.dbQuery,
+                dbActivePool: mediaCtrl.dbActivePool ? ({ id: mediaCtrl.dbActivePool.id, name: mediaCtrl.dbActivePool.name || "", postCount: mediaCtrl.dbActivePool.postCount || 0 }) : null,
+                dbActiveArtist: mediaCtrl.dbActiveArtist,
+                dbSort: mediaCtrl.dbSort,
+                dbMediaFilter: mediaCtrl.dbMediaFilter,
+                dbPopKind: mediaCtrl.dbPopKind,
+                dbPopScale: mediaCtrl.dbPopScale,
+                dbPopDate: mediaCtrl.dbPopDate,
+                dbActiveFavGroupId: mediaCtrl.dbActiveFavGroupId,
                 pwSubTab: mediaCtrl.pwSubTab,
                 pwQuery: mediaCtrl.pwQuery,
                 pwActiveTag: mediaCtrl.pwActiveTag,
+                pwServiceFilter: mediaCtrl.pwServiceFilter,
+                pwPopPeriod: mediaCtrl.pwPopPeriod,
+                pwPopDate: mediaCtrl.pwPopDate,
+                pwCreatorSort: mediaCtrl.pwCreatorSort,
+                pwCreatorOrder: mediaCtrl.pwCreatorOrder,
+                pwFavSubTab: mediaCtrl.pwFavSubTab,
                 pwProfileKey: mediaCtrl.pwProfile ? mediaCtrl.pwProfile.key : "",
-                pwProfileName: mediaCtrl.pwProfile ? (mediaCtrl.pwProfile.name || mediaCtrl.pwProfile.id || "") : ""
+                pwProfileService: mediaCtrl.pwProfile ? (mediaCtrl.pwProfile.service || "") : "",
+                pwProfileId: mediaCtrl.pwProfile ? (mediaCtrl.pwProfile.id || "") : "",
+                pwProfileName: mediaCtrl.pwProfile ? (mediaCtrl.pwProfile.name || mediaCtrl.pwProfile.id || "") : "",
+                pwProfileSubTab: mediaCtrl.pwProfileSubTab,
+                pwProfileQuery: mediaCtrl.pwProfileQuery,
+                pwProfileTag: mediaCtrl.pwProfileTag
             }
         }
 
@@ -11330,33 +12341,34 @@ Item {
             if (navRestoring)
                 return
             const snap = captureNavState()
-            if (navIndex >= 0 && navIndex < navHistory.length && navHistory[navIndex].locKey === snap.locKey) {
-                const cur = navHistory[navIndex]
+            const st = navStackFor(snap.tab)
+            if (st.idx >= 0 && st.idx < st.list.length && st.list[st.idx].locKey === snap.locKey) {
+                const cur = st.list[st.idx]
                 if (snap.wsCache) cur.wsCache = snap.wsCache
                 if (snap.whCache) cur.whCache = snap.whCache
                 if (snap.weWsAuthorName !== "") cur.weWsAuthorName = snap.weWsAuthorName
                 return
             }
-            const next = navHistory.slice(0, navIndex + 1)
+            if (lightboxForwardByTab && lightboxForwardByTab[snap.tab])
+                delete lightboxForwardByTab[snap.tab]
+            const next = st.list.slice(0, st.idx + 1)
             next.push(snap)
-            const maxEntries = 40
+            const maxEntries = 30
             if (next.length > maxEntries)
                 next.splice(0, next.length - maxEntries)
-            const keepCacheFrom = Math.max(0, next.length - 12)
+            const keepCacheFrom = Math.max(0, next.length - 10)
             for (let i = 0; i < keepCacheFrom; i++) {
                 if (next[i]) {
                     next[i].wsCache = null
                     next[i].whCache = null
                 }
             }
-            navHistory = next
-            navIndex = next.length - 1
+            st.list = next
+            st.idx = next.length - 1
         }
 
         function stampCurrentNavCache(kind: string, sig: string) {
-            if (navIndex < 0 || navIndex >= navHistory.length)
-                return
-            const cur = navHistory[navIndex]
+            const cur = currentNavEntry()
             if (!cur || cur.locKey !== navLocKey)
                 return
             if (kind === "ws" && cur.tab === "we" && cur.weSubTab === "workshop" && sig === wallpapers.weWsQuerySig()) {
@@ -11382,7 +12394,7 @@ Item {
         }
 
         function applyNavSnapshot(snap: var) {
-            if (!snap)
+            if (!snap || snap.tab !== activeTab)
                 return
             navRestoring = true
             navCommitTimer.stop()
@@ -11527,23 +12539,83 @@ Item {
                 gallerySearch = snap.gallerySearch || ""
                 wallpapers.sortMode = snap.sortMode || "default"
             } else if (snap.tab === "booru") {
+                const prevDbSig = mediaCtrl.dbSubTab + "|" + (mediaCtrl.dbActivePool ? mediaCtrl.dbActivePool.id : "")
+                    + "|" + mediaCtrl.dbActiveArtist + "|" + mediaCtrl.dbSort + "|" + mediaCtrl.dbMediaFilter
+                    + "|" + mediaCtrl.dbPopKind + "|" + mediaCtrl.dbPopScale + "|" + mediaCtrl.dbPopDate
+                    + "|" + mediaCtrl.dbActiveFavGroupId + "|" + mediaCtrl.dbQuery.trim()
+                booruView.preSubViewSnapshot = null
                 mediaCtrl.dbSubTab = snap.dbSubTab || "posts"
                 mediaCtrl.dbQuery = snap.dbQuery || ""
+                mediaCtrl.dbActivePool = snap.dbActivePool ? ({ id: snap.dbActivePool.id, name: snap.dbActivePool.name || "", postCount: snap.dbActivePool.postCount || 0 }) : null
+                mediaCtrl.dbActiveArtist = snap.dbActiveArtist || ""
+                mediaCtrl.dbSort = snap.dbSort || "rank"
+                mediaCtrl.dbMediaFilter = snap.dbMediaFilter || "all"
+                mediaCtrl.dbPopKind = snap.dbPopKind || "popular"
+                mediaCtrl.dbPopScale = snap.dbPopScale || "day"
+                mediaCtrl.dbPopDate = snap.dbPopDate || ""
+                mediaCtrl.dbActiveFavGroupId = snap.dbActiveFavGroupId || ""
+                const nextDbSig = mediaCtrl.dbSubTab + "|" + (mediaCtrl.dbActivePool ? mediaCtrl.dbActivePool.id : "")
+                    + "|" + mediaCtrl.dbActiveArtist + "|" + mediaCtrl.dbSort + "|" + mediaCtrl.dbMediaFilter
+                    + "|" + mediaCtrl.dbPopKind + "|" + mediaCtrl.dbPopScale + "|" + mediaCtrl.dbPopDate
+                    + "|" + mediaCtrl.dbActiveFavGroupId + "|" + mediaCtrl.dbQuery.trim()
+                if (nextDbSig !== prevDbSig) {
+                    if (mediaCtrl.dbSubTab === "popular") mediaCtrl.dbFetchPopular(1, false)
+                    else if (mediaCtrl.dbSubTab === "pools") mediaCtrl.dbFetchPools(mediaCtrl.dbQuery, 1, false)
+                    else if (mediaCtrl.dbSubTab === "artists") mediaCtrl.dbFetchArtists(mediaCtrl.dbQuery, 1, false)
+                    else if (mediaCtrl.dbSubTab === "posts" || (mediaCtrl.dbSubTab === "favorites" && mediaCtrl.dbLoggedIn))
+                        mediaCtrl.dbFetchPosts(1, false)
+                }
             } else if (snap.tab === "pawchive") {
+                const prevPwKey = mediaCtrl.pwProfile ? mediaCtrl.pwProfile.key : ""
+                const prevPwProfileFilter = mediaCtrl.pwProfileQuery.trim() + "|" + mediaCtrl.pwProfileTag
+                const prevPwFeedSig = mediaCtrl.pwSubTab + "|" + mediaCtrl.pwActiveTag + "|" + mediaCtrl.pwServiceFilter
+                    + "|" + mediaCtrl.pwPopPeriod + "|" + mediaCtrl.pwPopDate
+                    + "|" + mediaCtrl.pwCreatorSort + "|" + mediaCtrl.pwCreatorOrder
+                    + "|" + mediaCtrl.pwQuery.trim()
                 mediaCtrl.pwSubTab = snap.pwSubTab || "popular"
                 mediaCtrl.pwQuery = snap.pwQuery || ""
                 mediaCtrl.pwActiveTag = snap.pwActiveTag || ""
-                if ((!snap.pwProfileKey || snap.pwProfileKey === "") && mediaCtrl.pwProfile !== null)
-                    mediaCtrl.pwCloseCreator()
+                mediaCtrl.pwServiceFilter = snap.pwServiceFilter || ""
+                mediaCtrl.pwPopPeriod = snap.pwPopPeriod || "recent"
+                mediaCtrl.pwPopDate = snap.pwPopDate || ""
+                mediaCtrl.pwCreatorSort = snap.pwCreatorSort || "favorited"
+                mediaCtrl.pwCreatorOrder = snap.pwCreatorOrder || "desc"
+                mediaCtrl.pwFavSubTab = snap.pwFavSubTab || "creators"
+                const targetProfKey = snap.pwProfileKey || ""
+                if (targetProfKey === "") {
+                    if (mediaCtrl.pwProfile !== null)
+                        mediaCtrl.pwCloseCreator()
+                    const nextPwFeedSig = mediaCtrl.pwSubTab + "|" + mediaCtrl.pwActiveTag + "|" + mediaCtrl.pwServiceFilter
+                        + "|" + mediaCtrl.pwPopPeriod + "|" + mediaCtrl.pwPopDate
+                        + "|" + mediaCtrl.pwCreatorSort + "|" + mediaCtrl.pwCreatorOrder
+                        + "|" + mediaCtrl.pwQuery.trim()
+                    if (nextPwFeedSig !== prevPwFeedSig || (mediaCtrl.pwSubTab === "posts" && mediaCtrl.pwLoadedFeedTab !== "posts") || (mediaCtrl.pwSubTab === "popular" && mediaCtrl.pwLoadedFeedTab !== "popular")) {
+                        if (mediaCtrl.pwSubTab === "popular") mediaCtrl.pwFetchPopular(0, false)
+                        else if (mediaCtrl.pwSubTab === "posts") mediaCtrl.pwFetchPosts(0, false)
+                        else if (mediaCtrl.pwSubTab === "creators") mediaCtrl.pwFetchCreators(1, false, false)
+                        else if (mediaCtrl.pwSubTab === "tags") mediaCtrl.pwFetchTags(mediaCtrl.pwQuery)
+                    }
+                } else {
+                    if (prevPwKey !== targetProfKey && snap.pwProfileService && snap.pwProfileId) {
+                        mediaCtrl.pwOpenCreator(snap.pwProfileService, snap.pwProfileId, snap.pwProfileName || snap.pwProfileId)
+                        mediaCtrl.pwProfileSubTab = snap.pwProfileSubTab || "posts"
+                        mediaCtrl.pwProfileQuery = snap.pwProfileQuery || ""
+                        mediaCtrl.pwProfileTag = snap.pwProfileTag || ""
+                        if (mediaCtrl.pwProfileQuery !== "" || mediaCtrl.pwProfileTag !== "")
+                            mediaCtrl.pwFetchCreatorPosts(0, false)
+                    } else {
+                        mediaCtrl.pwProfileSubTab = snap.pwProfileSubTab || "posts"
+                        mediaCtrl.pwProfileQuery = snap.pwProfileQuery || ""
+                        mediaCtrl.pwProfileTag = snap.pwProfileTag || ""
+                        const nextPwProfileFilter = mediaCtrl.pwProfileQuery.trim() + "|" + mediaCtrl.pwProfileTag
+                        if (nextPwProfileFilter !== prevPwProfileFilter)
+                            mediaCtrl.pwFetchCreatorPosts(0, false)
+                    }
+                }
             } else if (snap.tab === "favorites") {
                 favSourceFilter = snap.favSourceFilter || "all"
                 favSearch = snap.favSearch || ""
             }
-
-            activeTab = snap.tab
-            wallpapers.lastTab = snap.tab
-            if (snap.tab !== "styles")
-                prevBrowseTab = snap.tab
 
             if (snap.tab === "wallhaven")
                 searchInput.text = whHiddenView ? whHiddenSearch : wallpapers.whQuery
@@ -11591,6 +12663,18 @@ Item {
 
         function navigateBack() {
             if (mediaLightbox.open) {
+                const curTab = activeTab
+                const postSnap = mediaLightbox.source === "pawchive" ? mediaCtrl.pwDetailPost : mediaCtrl.dbDetailPost
+                if (postSnap) {
+                    if (!lightboxForwardByTab || typeof lightboxForwardByTab !== "object")
+                        lightboxForwardByTab = ({})
+                    lightboxForwardByTab[curTab] = {
+                        source: mediaLightbox.source,
+                        post: mediaCtrl.clonePlain(postSnap),
+                        mediaIndex: mediaLightbox.mediaIndex,
+                        listIndex: mediaLbIndex
+                    }
+                }
                 mediaLightbox.open = false
                 return
             }
@@ -11600,21 +12684,51 @@ Item {
             }
             if (navCommitTimer.running)
                 commitNavSnapshot()
-            if (navIndex <= 0 || navHistory.length === 0)
+            const st = navStackFor(activeTab)
+            if (!st || st.idx <= 0 || st.list.length === 0)
                 return
-            navIndex = navIndex - 1
-            applyNavSnapshot(navHistory[navIndex])
+            st.idx = st.idx - 1
+            applyNavSnapshot(st.list[st.idx])
         }
 
         function navigateForward() {
-            if (fullScreenPreview || mediaLightbox.open)
+            if (fullScreenPreview)
                 return
             if (navCommitTimer.running)
                 commitNavSnapshot()
-            if (navIndex < 0 || navIndex >= navHistory.length - 1)
+            const curTab = activeTab
+            const st = navStackFor(curTab)
+            if (!mediaLightbox.open && lightboxForwardByTab && lightboxForwardByTab[curTab]) {
+                const lb = lightboxForwardByTab[curTab]
+                delete lightboxForwardByTab[curTab]
+                if (lb && lb.post) {
+                    if (lb.source === "pawchive" && curTab === "pawchive") {
+                        mediaLbSource = "pawchive"
+                        mediaLbIndex = typeof lb.listIndex === "number" ? lb.listIndex : -1
+                        mediaCtrl.pwOpenPost(lb.post.service, lb.post.user, lb.post.id, lb.post)
+                        mediaLightbox.source = "pawchive"
+                        mediaLightbox.mediaIndex = Math.max(0, Number(lb.mediaIndex) || 0)
+                        mediaLightbox.open = true
+                        keyScope.forceActiveFocus()
+                        return
+                    }
+                    if (lb.source === "danbooru" && curTab === "booru") {
+                        mediaLbSource = "danbooru"
+                        mediaLbIndex = typeof lb.listIndex === "number" ? lb.listIndex : -1
+                        mediaCtrl.dbOpenPost(lb.post)
+                        mediaLightbox.source = "danbooru"
+                        mediaLightbox.open = true
+                        keyScope.forceActiveFocus()
+                        return
+                    }
+                }
+            }
+            if (!st || st.idx < 0 || st.idx >= st.list.length - 1)
                 return
-            navIndex = navIndex + 1
-            applyNavSnapshot(navHistory[navIndex])
+            if (mediaLightbox.open)
+                mediaLightbox.open = false
+            st.idx = st.idx + 1
+            applyNavSnapshot(st.list[st.idx])
         }
 
         function dismiss() {
@@ -11906,8 +13020,9 @@ Item {
             if (selectedWeAuthor !== null && selectedWeAuthor.authorCount < 0
                 && (selectedWeAuthor.authorSteamId !== "" || selectedWeAuthor.wsId !== ""))
                 weAuthorTimer.restart()
-            navHistory = [captureNavState()]
-            navIndex = 0
+            navStacks = ({})
+            lightboxForwardByTab = ({})
+            navStacks[activeTab] = { list: [captureNavState()], idx: 0 }
             keyScope.forceActiveFocus()
             outsideClickTimer.start()
         }
@@ -12159,6 +13274,16 @@ Item {
                 Keys.onPressed: event => {
                     if (cropModal.open)
                         return
+                    if (event.key === Qt.Key_Back || ((event.modifiers & Qt.AltModifier) && event.key === Qt.Key_Left)) {
+                        if (!event.isAutoRepeat) window.navigateBack()
+                        event.accepted = true
+                        return
+                    }
+                    if (event.key === Qt.Key_Forward || ((event.modifiers & Qt.AltModifier) && event.key === Qt.Key_Right)) {
+                        if (!event.isAutoRepeat) window.navigateForward()
+                        event.accepted = true
+                        return
+                    }
                     if (mediaLightbox.open) {
                         if (event.key === Qt.Key_Space && mediaLightbox.isPlayableMedia) { if (!event.isAutoRepeat) mediaLightbox.toggleVideoPlay(); event.accepted = true }
                         else if (event.key === Qt.Key_M && mediaLightbox.isPlayableMedia) { if (!event.isAutoRepeat) mediaLightbox.toggleVideoMute(); event.accepted = true }
@@ -12169,16 +13294,6 @@ Item {
                         else if (event.key === Qt.Key_Plus || event.key === Qt.Key_Equal) { mediaLightbox.setZoom(mediaLightbox.zoomLevel + 0.25); event.accepted = true }
                         else if (event.key === Qt.Key_Minus) { mediaLightbox.setZoom(mediaLightbox.zoomLevel - 0.25); event.accepted = true }
                         else if (event.key === Qt.Key_0) { if (!event.isAutoRepeat) mediaLightbox.setZoom(1.0); event.accepted = true }
-                        return
-                    }
-                    if (event.key === Qt.Key_Back || ((event.modifiers & Qt.AltModifier) && event.key === Qt.Key_Left)) {
-                        if (!event.isAutoRepeat) window.navigateBack()
-                        event.accepted = true
-                        return
-                    }
-                    if (event.key === Qt.Key_Forward || ((event.modifiers & Qt.AltModifier) && event.key === Qt.Key_Right)) {
-                        if (!event.isAutoRepeat) window.navigateForward()
-                        event.accepted = true
                         return
                     }
                     if (window.activeTab === "styles")
@@ -12311,7 +13426,7 @@ Item {
 
                                 Text {
                                     visible: window.activeTab !== "styles"
-                                    text: qsTr("Wallpapers")
+                                    text: qsTr("Media Hub")
                                     color: wallpapers.settings.textColor
                                     font: wallpapers.settings.popupTitleFont
                                 }
@@ -18100,11 +19215,9 @@ Item {
                                             if (!window.closing && window.shown && !window.navRestoring && window.activeTab !== "styles" && count > 0) {
                                                 const sy = Math.max(0, contentY)
                                                 wallpapers.tabScrollY[window.lastTabKey] = sy
-                                                if (window.navIndex >= 0 && window.navIndex < window.navHistory.length) {
-                                                    const cur = window.navHistory[window.navIndex]
-                                                    if (cur && cur.locKey === window.navLocKey)
-                                                        cur.scrollY = sy
-                                                }
+                                                const curNav = window.currentNavEntry()
+                                                if (curNav && curNav.locKey === window.navLocKey)
+                                                    curNav.scrollY = sy
                                                 if (contentY > 2)
                                                     window.userSelected = true
                                             }
@@ -19921,12 +21034,43 @@ Item {
                                                     ColumnLayout {
                                                         Layout.fillWidth: true; spacing: 2
                                                         Text { text: qsTr("Desktop Preview Style (skwd-wall)"); color: wallpapers.settings.textColor; font: wallpapers.settings.popupTitleFont }
-                                                        Text { text: qsTr("Right-edge hover or Ctrl+Alt+W opens this floating desktop previewer. Ctrl+Alt+M or Control Center opens the full Wallpapers Manager."); color: wallpapers.settings.secondaryTextColor; font: wallpapers.settings.popupMicroFont; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                                                        Text { text: qsTr("Right-edge hover or Ctrl+Alt+W opens this floating desktop previewer. Ctrl+Alt+M or Control Center opens the full Media Hub."); color: wallpapers.settings.secondaryTextColor; font: wallpapers.settings.popupMicroFont; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                                                     }
                                                     ActionPill {
                                                         primary: true
                                                         label: qsTr("Preview on Desktop")
                                                         onTapped: wallpapers.openDesktopPicker()
+                                                    }
+                                                }
+
+                                                RowLayout {
+                                                    Layout.fillWidth: true; spacing: 10
+                                                    ColumnLayout {
+                                                        Layout.fillWidth: true; spacing: 1
+                                                        Text { text: qsTr("Native GPU Picker Engine (D3D11 + D3D11VA)"); color: wallpapers.settings.textColor; font: wallpapers.settings.popupSmallFont }
+                                                        Text {
+                                                            text: wallpapers.useNativeDesktopPicker
+                                                                ? (wallpapers.nativePickerReady
+                                                                    ? (wallpapers.nativePickerHwVideo ? qsTr("Active · DirectComposition + zero-copy D3D11VA 1080p live video") : qsTr("Active · DirectComposition + Media Foundation video"))
+                                                                    : (wallpapers.nativePickerBuilding ? qsTr("Compiling native D3D11 picker… (using QML fallback meanwhile)") : qsTr("Starting native daemon… (automatic QML fallback if unavailable)")))
+                                                                : qsTr("Disabled · using Qt/QML DesktopPickerWindow")
+                                                            color: wallpapers.settings.tertiaryTextColor
+                                                            font: wallpapers.settings.popupMicroFont
+                                                            wrapMode: Text.WordWrap
+                                                            Layout.fillWidth: true
+                                                        }
+                                                    }
+                                                    AccentSwitch {
+                                                        checked: wallpapers.useNativeDesktopPicker
+                                                        onToggled: v => {
+                                                            wallpapers.useNativeDesktopPicker = v
+                                                            wallpapers.saveFolders()
+                                                            if (v) {
+                                                                wallpapers.ensureNativePickerDaemon(false)
+                                                            } else {
+                                                                wallpapers.shutdownNativePickerDaemon()
+                                                            }
+                                                        }
                                                     }
                                                 }
 
@@ -19943,6 +21087,7 @@ Item {
                                                             { id: "hand", title: qsTr("Card Hand"), desc: qsTr("skwd-wall fanned 3D playing-card arch") },
                                                             { id: "sandy", title: qsTr("Sandy Stage"), desc: qsTr("skwd-wall hero showcase above skewed strip") },
                                                             { id: "collection", title: qsTr("Collection Stack"), desc: qsTr("skwd-wall tilted 3D vertical card deck") },
+                                                            { id: "orbit", title: qsTr("3D Orbital Ring"), desc: qsTr("Infinite 3D cylindrical ring with pointer tilt") },
                                                             { id: "hex", title: qsTr("Hex Grid"), desc: qsTr("Floating honeycomb tiles with optional arc") },
                                                             { id: "wall", title: qsTr("Floating Wall"), desc: qsTr("Borderless 16:9 card grid on desktop") },
                                                             { id: "carousel", title: qsTr("Carousel Dock"), desc: qsTr("Straight rounded pill-sliver accordion") },
@@ -19987,6 +21132,7 @@ Item {
                                                     visible: wallpapers.viewMode === "slices" || wallpapers.viewMode === "carousel"
                                                         || wallpapers.viewMode === "depth" || wallpapers.viewMode === "hand"
                                                         || wallpapers.viewMode === "sandy" || wallpapers.viewMode === "collection"
+                                                        || wallpapers.viewMode === "orbit"
                                                     Layout.fillWidth: true; spacing: 10
 
                                                     Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: wallpapers.settings.dividerColor }
@@ -20027,7 +21173,7 @@ Item {
                                                     RowLayout {
                                                         visible: wallpapers.viewMode === "carousel" || wallpapers.viewMode === "depth"
                                                             || wallpapers.viewMode === "hand" || wallpapers.viewMode === "sandy"
-                                                            || wallpapers.viewMode === "collection"
+                                                            || wallpapers.viewMode === "collection" || wallpapers.viewMode === "orbit"
                                                         Layout.fillWidth: true; spacing: 10
                                                         Text { Layout.fillWidth: true; text: qsTr("Rounded card corners"); color: wallpapers.settings.textColor; font: wallpapers.settings.popupSmallFont }
                                                         AccentSwitch { checked: wallpapers.sliceRoundCorners; onToggled: v => { wallpapers.sliceRoundCorners = v; wallpapers.saveFolders() } }

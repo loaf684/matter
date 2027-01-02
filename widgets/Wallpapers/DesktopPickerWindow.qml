@@ -809,19 +809,18 @@ Window {
             }
         }
 
-        // ── ON-PICKER LIVE LAYOUT DRAWER & SAVED PRESETS (toggled via Layout pill or L key) ──
+        // ── ON-PICKER PREVIEW LAYOUT DRAWER (toggled via Layout pill or L key) ──
         Rectangle {
             id: liveLayoutDrawer
             visible: dWin.layoutDrawerOpen
             anchors.right: parent.right
-            anchors.top: parent.top
-            anchors.bottom: parent.bottom
             anchors.rightMargin: 18
-            anchors.topMargin: 24
+            anchors.bottom: parent.bottom
             anchors.bottomMargin: 76
-            width: Math.min(368, Math.max(300, parent.width * 0.28))
+            width: Math.min(356, Math.max(304, parent.width * 0.25))
+            height: Math.min(parent.height - 104, Math.max(220, drawerCol.implicitHeight + 76))
             radius: 16
-            color: Qt.alpha("#090C14", 0.92)
+            color: Qt.alpha("#090C14", 0.94)
             border.width: 1
             border.color: Qt.alpha("#FFFFFF", 0.18)
             z: 25
@@ -845,7 +844,7 @@ Window {
                     }
                     Text {
                         Layout.fillWidth: true
-                        text: qsTr("Live Layout & Displays")
+                        text: qsTr("Preview Layout")
                         color: "#FFFFFF"
                         font: dWin.wallpapers.settings.popupTitleFont
                     }
@@ -871,20 +870,213 @@ Window {
                     ColumnLayout {
                         id: drawerCol
                         width: drawerFlick.width
-                        spacing: 12
+                        spacing: 10
 
-                        // 1. Target Monitor & Lock Strip
+                        // 1. View Style (single canonical list of all 12 styles — zero duplicates)
                         ColumnLayout {
                             Layout.fillWidth: true
                             spacing: 6
-                            Text { text: qsTr("TARGET DISPLAY & LOCK"); color: Qt.alpha("#FFFFFF", 0.55); font.pixelSize: 10; font.weight: 700; font.letterSpacing: 0.8 }
+                            Text { text: qsTr("VIEW STYLE"); color: Qt.alpha("#FFFFFF", 0.55); font.pixelSize: 10; font.weight: 700; font.letterSpacing: 0.8 }
                             Flow {
+                                Layout.fillWidth: true
+                                spacing: 5
+                                Repeater {
+                                    model: [
+                                        { id: "slices", label: qsTr("Slices") },
+                                        { id: "depth", label: qsTr("Depth") },
+                                        { id: "hand", label: qsTr("Card Hand") },
+                                        { id: "sandy", label: qsTr("Sandy") },
+                                        { id: "collection", label: qsTr("Collection") },
+                                        { id: "orbit", label: qsTr("Orbit") },
+                                        { id: "hex", label: qsTr("Hex") },
+                                        { id: "wall", label: qsTr("Wall") },
+                                        { id: "carousel", label: qsTr("Carousel") },
+                                        { id: "radial", label: qsTr("Radial") },
+                                        { id: "mosaic", label: qsTr("Mosaic") },
+                                        { id: "coverflow", label: qsTr("Coverflow") }
+                                    ]
+                                    delegate: Rectangle {
+                                        id: vmChip
+                                        required property var modelData
+                                        readonly property bool on: dWin.wallpapers.viewMode === modelData.id
+                                        height: 26; width: vmTxt.implicitWidth + 14; radius: 7
+                                        color: on ? dWin.wallpapers.settings.accentColor : Qt.alpha("#FFFFFF", 0.08)
+                                        border.width: on ? 0 : 1; border.color: Qt.alpha("#FFFFFF", 0.14)
+                                        Text { id: vmTxt; anchors.centerIn: parent; text: vmChip.modelData.label; color: vmChip.on ? dWin.wallpapers.settings.textOnAccentColor : "#FFFFFF"; font: dWin.wallpapers.settings.popupMicroFont }
+                                        MouseArea {
+                                            anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                                            onClicked: { dWin.wallpapers.viewMode = vmChip.modelData.id; dWin.wallpapers.saveFolders() }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 2. Contextual Style Options
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            visible: dWin.wallpapers.viewMode === "slices" || dWin.wallpapers.viewMode === "carousel"
+                                || dWin.wallpapers.viewMode === "hex" || dWin.wallpapers.viewMode === "depth"
+                                || dWin.wallpapers.viewMode === "hand" || dWin.wallpapers.viewMode === "sandy"
+                                || dWin.wallpapers.viewMode === "collection" || dWin.wallpapers.viewMode === "orbit"
+
+                            Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Qt.alpha("#FFFFFF", 0.09) }
+                            Text { text: qsTr("STYLE OPTIONS"); color: Qt.alpha("#FFFFFF", 0.55); font.pixelSize: 10; font.weight: 700; font.letterSpacing: 0.8 }
+
+                            RowLayout {
+                                visible: dWin.wallpapers.viewMode === "slices" || dWin.wallpapers.viewMode === "carousel"
+                                Layout.fillWidth: true; spacing: 6
+                                Text { Layout.fillWidth: true; text: qsTr("Size"); color: Qt.alpha("#FFFFFF", 0.82); font: dWin.wallpapers.settings.popupMicroFont }
+                                Row {
+                                    spacing: 4
+                                    Repeater {
+                                        model: ["XS", "S", "M", "L", "XL"]
+                                        delegate: Rectangle {
+                                            id: dsp; required property string modelData
+                                            readonly property bool on: dWin.wallpapers.slicePreset === modelData
+                                            height: 24; width: 34; radius: 6
+                                            color: on ? dWin.wallpapers.settings.accentColor : Qt.alpha("#FFFFFF", 0.08)
+                                            Text { anchors.centerIn: parent; text: dsp.modelData; color: dsp.on ? dWin.wallpapers.settings.textOnAccentColor : "#FFFFFF"; font: dWin.wallpapers.settings.popupMicroFont }
+                                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: { dWin.wallpapers.slicePreset = dsp.modelData; dWin.wallpapers.saveFolders() } }
+                                        }
+                                    }
+                                }
+                            }
+
+                            RowLayout {
+                                visible: dWin.wallpapers.viewMode === "slices"
+                                Layout.fillWidth: true; spacing: 8
+                                Text { text: qsTr("Skew"); color: Qt.alpha("#FFFFFF", 0.82); font: dWin.wallpapers.settings.popupMicroFont }
+                                Slider {
+                                    Layout.fillWidth: true; implicitHeight: 22; from: 8; to: 56; stepSize: 4
+                                    value: dWin.wallpapers.sliceSkew
+                                    onMoved: { dWin.wallpapers.sliceSkew = Math.round(value); dWin.wallpapers.saveFolders() }
+                                }
+                                Text { Layout.preferredWidth: 34; horizontalAlignment: Text.AlignRight; text: `${dWin.wallpapers.sliceSkew}px`; color: "#FFFFFF"; font: dWin.wallpapers.settings.popupMicroFont }
+                            }
+
+                            RowLayout {
+                                visible: dWin.wallpapers.viewMode === "hex"
+                                Layout.fillWidth: true; spacing: 8
+                                Text { text: qsTr("Radius"); color: Qt.alpha("#FFFFFF", 0.82); font: dWin.wallpapers.settings.popupMicroFont }
+                                Slider {
+                                    Layout.fillWidth: true; implicitHeight: 22; from: 76; to: 150; stepSize: 4
+                                    value: dWin.wallpapers.hexRadius
+                                    onMoved: { dWin.wallpapers.hexRadius = Math.round(value); dWin.wallpapers.saveFolders() }
+                                }
+                                Text { Layout.preferredWidth: 38; horizontalAlignment: Text.AlignRight; text: `${dWin.wallpapers.hexRadius}px`; color: "#FFFFFF"; font: dWin.wallpapers.settings.popupMicroFont }
+                            }
+
+                            RowLayout {
+                                visible: dWin.wallpapers.viewMode === "hex"
+                                Layout.fillWidth: true; spacing: 8
+                                Text { Layout.fillWidth: true; text: qsTr("Curved Arc"); color: Qt.alpha("#FFFFFF", 0.82); font: dWin.wallpapers.settings.popupMicroFont }
+                                Rectangle {
+                                    height: 24; width: 46; radius: 12
+                                    color: dWin.wallpapers.hexArc ? dWin.wallpapers.settings.accentColor : Qt.alpha("#FFFFFF", 0.14)
+                                    Text { anchors.centerIn: parent; text: dWin.wallpapers.hexArc ? qsTr("On") : qsTr("Off"); color: dWin.wallpapers.hexArc ? dWin.wallpapers.settings.textOnAccentColor : "#FFFFFF"; font: dWin.wallpapers.settings.popupMicroFont }
+                                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: { dWin.wallpapers.hexArc = !dWin.wallpapers.hexArc; dWin.wallpapers.saveFolders() } }
+                                }
+                            }
+
+                            RowLayout {
+                                visible: dWin.wallpapers.viewMode === "carousel" || dWin.wallpapers.viewMode === "depth"
+                                    || dWin.wallpapers.viewMode === "hand" || dWin.wallpapers.viewMode === "sandy"
+                                    || dWin.wallpapers.viewMode === "collection" || dWin.wallpapers.viewMode === "orbit"
+                                Layout.fillWidth: true; spacing: 8
+                                Text { Layout.fillWidth: true; text: qsTr("Rounded Corners"); color: Qt.alpha("#FFFFFF", 0.82); font: dWin.wallpapers.settings.popupMicroFont }
+                                Rectangle {
+                                    height: 24; width: 46; radius: 12
+                                    color: dWin.wallpapers.sliceRoundCorners ? dWin.wallpapers.settings.accentColor : Qt.alpha("#FFFFFF", 0.14)
+                                    Text { anchors.centerIn: parent; text: dWin.wallpapers.sliceRoundCorners ? qsTr("On") : qsTr("Off"); color: dWin.wallpapers.sliceRoundCorners ? dWin.wallpapers.settings.textOnAccentColor : "#FFFFFF"; font: dWin.wallpapers.settings.popupMicroFont }
+                                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: { dWin.wallpapers.sliceRoundCorners = !dWin.wallpapers.sliceRoundCorners; dWin.wallpapers.saveFolders() } }
+                                }
+                            }
+                        }
+
+                        // 3. Sources Quick Toggles
+                        Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Qt.alpha("#FFFFFF", 0.09) }
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            Text { text: qsTr("SOURCES"); color: Qt.alpha("#FFFFFF", 0.55); font.pixelSize: 10; font.weight: 700; font.letterSpacing: 0.8 }
+                            Flow {
+                                Layout.fillWidth: true
+                                spacing: 5
+                                Repeater {
+                                    model: [
+                                        { id: "we", label: qsTr("Installed WE") },
+                                        { id: "favorites", label: qsTr("Favorites") },
+                                        { id: "gallery", label: qsTr("Gallery") },
+                                        { id: "wallhaven", label: qsTr("Wallhaven") },
+                                        { id: "we_workshop", label: qsTr("Workshop") }
+                                    ]
+                                    delegate: Rectangle {
+                                        id: dSrcC
+                                        required property var modelData
+                                        readonly property bool on: dWin.wallpapers.desktopSources.indexOf(modelData.id) >= 0
+                                        height: 25; width: dSrcCTxt.implicitWidth + 14; radius: 7
+                                        color: on ? Qt.alpha(dWin.wallpapers.settings.accentColor, 0.30) : Qt.alpha("#FFFFFF", 0.08)
+                                        border.width: 1; border.color: on ? dWin.wallpapers.settings.accentColor : Qt.alpha("#FFFFFF", 0.14)
+                                        Text { id: dSrcCTxt; anchors.centerIn: parent; text: dSrcC.modelData.label; color: "#FFFFFF"; font: dWin.wallpapers.settings.popupMicroFont }
+                                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: dWin.wallpapers.toggleDesktopSource(dSrcC.modelData.id) }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 4. Target Display & Lock (tidy single-display vs multi-display rows)
+                        Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Qt.alpha("#FFFFFF", 0.09) }
+                        ColumnLayout {
+                            id: dispSec
+                            Layout.fillWidth: true
+                            spacing: 6
+                            readonly property int monCount: Math.max(1, dWin.library.screenCount())
+                            Text { text: dispSec.monCount <= 1 ? qsTr("DISPLAY") : qsTr("TARGET DISPLAY"); color: Qt.alpha("#FFFFFF", 0.55); font.pixelSize: 10; font.weight: 700; font.letterSpacing: 0.8 }
+
+                            RowLayout {
+                                id: singleDispRow
+                                visible: dispSec.monCount <= 1
+                                Layout.fillWidth: true
+                                spacing: 8
+                                readonly property bool locked0: {
+                                    void dWin.wallpapers.lockedMonitors
+                                    return dWin.wallpapers.isMonitorLocked(0)
+                                }
+                                Text { Layout.fillWidth: true; text: qsTr("Display 1"); color: Qt.alpha("#FFFFFF", 0.84); font: dWin.wallpapers.settings.popupMicroFont }
+                                Rectangle {
+                                    height: 25; width: 76; radius: 7
+                                    color: singleDispRow.locked0 ? Qt.alpha("#F59E0B", 0.26) : Qt.alpha("#FFFFFF", 0.08)
+                                    border.width: 1; border.color: singleDispRow.locked0 ? Qt.alpha("#F59E0B", 0.68) : Qt.alpha("#FFFFFF", 0.14)
+                                    Row {
+                                        anchors.centerIn: parent; spacing: 4
+                                        Text {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: dWin.wallpapers.theme.icons.lock
+                                            color: singleDispRow.locked0 ? "#FBBF24" : Qt.alpha("#FFFFFF", 0.68)
+                                            font.family: dWin.wallpapers.theme.iconFontFamily
+                                            font.pixelSize: 11 + dWin.wallpapers.theme.iconSizeAdjust
+                                        }
+                                        Text {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: singleDispRow.locked0 ? qsTr("Locked") : qsTr("Lock")
+                                            color: singleDispRow.locked0 ? "#FDE68A" : Qt.alpha("#FFFFFF", 0.80)
+                                            font: dWin.wallpapers.settings.popupMicroFont
+                                        }
+                                    }
+                                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: dWin.wallpapers.toggleMonitorLock(0) }
+                                }
+                            }
+
+                            ColumnLayout {
+                                visible: dispSec.monCount > 1
                                 Layout.fillWidth: true
                                 spacing: 5
 
                                 Rectangle {
                                     readonly property bool on: dWin.wallpapers.pickerTargetMonitor < 0
-                                    height: 26; width: allMonTxt.implicitWidth + 14; radius: 7
+                                    height: 25; width: allMonTxt.implicitWidth + 14; radius: 7
                                     color: on ? dWin.wallpapers.settings.accentColor : Qt.alpha("#FFFFFF", 0.08)
                                     border.width: on ? 0 : 1; border.color: Qt.alpha("#FFFFFF", 0.14)
                                     Text { id: allMonTxt; anchors.centerIn: parent; text: qsTr("All Unlocked"); color: parent.on ? dWin.wallpapers.settings.textOnAccentColor : "#FFFFFF"; font: dWin.wallpapers.settings.popupMicroFont }
@@ -892,76 +1084,97 @@ Window {
                                 }
 
                                 Repeater {
-                                    model: Math.max(1, dWin.library.screenCount())
-                                    delegate: Row {
-                                        id: monChipWrap
+                                    model: dispSec.monCount
+                                    delegate: RowLayout {
+                                        id: monRowWrap
                                         required property int index
                                         readonly property bool on: dWin.wallpapers.pickerTargetMonitor === index
                                         readonly property bool locked: {
                                             void dWin.wallpapers.lockedMonitors
                                             return dWin.wallpapers.isMonitorLocked(index)
                                         }
-                                        spacing: 2
+                                        Layout.fillWidth: true
+                                        spacing: 6
 
                                         Rectangle {
-                                            height: 26; width: mNameTxt.implicitWidth + 12; radius: 7
-                                            color: monChipWrap.on ? dWin.wallpapers.settings.accentColor : Qt.alpha("#FFFFFF", 0.08)
-                                            border.width: monChipWrap.on ? 0 : 1; border.color: Qt.alpha("#FFFFFF", 0.14)
-                                            Text { id: mNameTxt; anchors.centerIn: parent; text: qsTr("Display %1").arg(monChipWrap.index + 1); color: monChipWrap.on ? dWin.wallpapers.settings.textOnAccentColor : "#FFFFFF"; font: dWin.wallpapers.settings.popupMicroFont }
-                                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: dWin.wallpapers.setPickerTargetMonitor(monChipWrap.index) }
+                                            Layout.fillWidth: true; Layout.preferredHeight: 25; radius: 7
+                                            color: monRowWrap.on ? dWin.wallpapers.settings.accentColor : Qt.alpha("#FFFFFF", 0.08)
+                                            border.width: monRowWrap.on ? 0 : 1; border.color: Qt.alpha("#FFFFFF", 0.14)
+                                            Text { anchors.centerIn: parent; text: qsTr("Display %1").arg(monRowWrap.index + 1); color: monRowWrap.on ? dWin.wallpapers.settings.textOnAccentColor : "#FFFFFF"; font: dWin.wallpapers.settings.popupMicroFont }
+                                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: dWin.wallpapers.setPickerTargetMonitor(monRowWrap.index) }
                                         }
 
                                         Rectangle {
-                                            width: 26; height: 26; radius: 7
-                                            color: monChipWrap.locked ? Qt.alpha("#F59E0B", 0.28) : Qt.alpha("#FFFFFF", 0.06)
-                                            border.width: 1; border.color: monChipWrap.locked ? Qt.alpha("#F59E0B", 0.70) : Qt.alpha("#FFFFFF", 0.14)
-                                            Text {
-                                                anchors.centerIn: parent
-                                                text: dWin.wallpapers.theme.icons.lock
-                                                color: monChipWrap.locked ? "#FBBF24" : Qt.alpha("#FFFFFF", 0.50)
-                                                font.family: dWin.wallpapers.theme.iconFontFamily
-                                                font.pixelSize: 11 + dWin.wallpapers.theme.iconSizeAdjust
+                                            Layout.preferredWidth: 76; Layout.preferredHeight: 25; radius: 7
+                                            color: monRowWrap.locked ? Qt.alpha("#F59E0B", 0.26) : Qt.alpha("#FFFFFF", 0.08)
+                                            border.width: 1; border.color: monRowWrap.locked ? Qt.alpha("#F59E0B", 0.68) : Qt.alpha("#FFFFFF", 0.14)
+                                            Row {
+                                                anchors.centerIn: parent; spacing: 4
+                                                Text {
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    text: dWin.wallpapers.theme.icons.lock
+                                                    color: monRowWrap.locked ? "#FBBF24" : Qt.alpha("#FFFFFF", 0.68)
+                                                    font.family: dWin.wallpapers.theme.iconFontFamily
+                                                    font.pixelSize: 11 + dWin.wallpapers.theme.iconSizeAdjust
+                                                }
+                                                Text {
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    text: monRowWrap.locked ? qsTr("Locked") : qsTr("Lock")
+                                                    color: monRowWrap.locked ? "#FDE68A" : Qt.alpha("#FFFFFF", 0.80)
+                                                    font: dWin.wallpapers.settings.popupMicroFont
+                                                }
                                             }
-                                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: dWin.wallpapers.toggleMonitorLock(monChipWrap.index) }
+                                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: dWin.wallpapers.toggleMonitorLock(monRowWrap.index) }
                                         }
                                     }
                                 }
                             }
                         }
 
-                        // 2. Saved & Built-in Layout Presets
+                        // 5. Saved Custom Presets (user-saved only — zero built-in duplicates)
+                        Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Qt.alpha("#FFFFFF", 0.09) }
                         ColumnLayout {
+                            id: savedPresetsSec
                             Layout.fillWidth: true
                             spacing: 6
-                            Text { text: qsTr("LAYOUT PRESETS"); color: Qt.alpha("#FFFFFF", 0.55); font.pixelSize: 10; font.weight: 700; font.letterSpacing: 0.8 }
+                            readonly property var userPresetList: {
+                                void dWin.wallpapers.layoutPresetsRev
+                                return (dWin.wallpapers.allLayoutPresets() || []).filter(p => p && !p.builtin)
+                            }
+                            Text { text: qsTr("SAVED PRESETS"); color: Qt.alpha("#FFFFFF", 0.55); font.pixelSize: 10; font.weight: 700; font.letterSpacing: 0.8 }
                             Flow {
+                                visible: savedPresetsSec.userPresetList.length > 0
                                 Layout.fillWidth: true
                                 spacing: 5
                                 Repeater {
-                                    model: {
-                                        void dWin.wallpapers.layoutPresetsRev
-                                        return dWin.wallpapers.allLayoutPresets()
-                                    }
+                                    model: savedPresetsSec.userPresetList
                                     delegate: Rectangle {
                                         id: lpChip
                                         required property var modelData
-                                        height: 26
+                                        readonly property bool matches: modelData.viewMode === dWin.wallpapers.viewMode
+                                            && modelData.slicePreset === dWin.wallpapers.slicePreset
+                                            && modelData.sliceSkew === dWin.wallpapers.sliceSkew
+                                            && modelData.sliceRoundCorners === dWin.wallpapers.sliceRoundCorners
+                                            && modelData.hexRadius === dWin.wallpapers.hexRadius
+                                            && modelData.hexArc === dWin.wallpapers.hexArc
+                                        height: 25
                                         width: lpRow.implicitWidth + 14
                                         radius: 7
-                                        color: lpH.containsMouse ? Qt.alpha(dWin.wallpapers.settings.accentColor, 0.26) : Qt.alpha("#FFFFFF", 0.08)
-                                        border.width: 1
-                                        border.color: lpChip.modelData.builtin ? Qt.alpha("#FFFFFF", 0.14) : Qt.alpha(dWin.wallpapers.settings.accentColor, 0.45)
+                                        color: matches
+                                            ? dWin.wallpapers.settings.accentColor
+                                            : (lpH.containsMouse ? Qt.alpha(dWin.wallpapers.settings.accentColor, 0.26) : Qt.alpha("#FFFFFF", 0.08))
+                                        border.width: matches ? 0 : 1
+                                        border.color: Qt.alpha(dWin.wallpapers.settings.accentColor, 0.45)
 
                                         Row {
                                             id: lpRow
                                             anchors.centerIn: parent
                                             spacing: 5
-                                            Text { anchors.verticalCenter: parent.verticalCenter; text: lpChip.modelData.name; color: "#FFFFFF"; font: dWin.wallpapers.settings.popupMicroFont }
+                                            Text { anchors.verticalCenter: parent.verticalCenter; text: lpChip.modelData.name; color: lpChip.matches ? dWin.wallpapers.settings.textOnAccentColor : "#FFFFFF"; font: dWin.wallpapers.settings.popupMicroFont }
                                             Text {
-                                                visible: !lpChip.modelData.builtin
                                                 anchors.verticalCenter: parent.verticalCenter
                                                 text: "×"
-                                                color: Qt.alpha("#FF8A8A", 0.9)
+                                                color: lpChip.matches ? dWin.wallpapers.settings.textOnAccentColor : Qt.alpha("#FF8A8A", 0.9)
                                                 font.pixelSize: 12; font.weight: 700
                                                 MouseArea {
                                                     anchors.fill: parent; anchors.margins: -3; cursorShape: Qt.PointingHandCursor
@@ -1001,16 +1214,16 @@ Window {
                                         Text {
                                             anchors.verticalCenter: parent.verticalCenter
                                             visible: parent.text === ""
-                                            text: qsTr("Save current layout as…")
+                                            text: qsTr("Save current settings…")
                                             color: Qt.alpha("#FFFFFF", 0.42)
                                             font: dWin.wallpapers.settings.popupMicroFont
                                         }
                                     }
                                 }
                                 Rectangle {
-                                    Layout.preferredHeight: 28; Layout.preferredWidth: svPstTxt.implicitWidth + 16; radius: 7
+                                    Layout.preferredHeight: 28; Layout.preferredWidth: 54; radius: 7
                                     color: dWin.wallpapers.settings.accentColor
-                                    Text { id: svPstTxt; anchors.centerIn: parent; text: qsTr("Save"); color: dWin.wallpapers.settings.textOnAccentColor; font: dWin.wallpapers.settings.popupMicroFont }
+                                    Text { anchors.centerIn: parent; text: qsTr("Save"); color: dWin.wallpapers.settings.textOnAccentColor; font: dWin.wallpapers.settings.popupMicroFont }
                                     MouseArea {
                                         anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                                         onClicked: {
@@ -1019,156 +1232,6 @@ Window {
                                             presetNameIn.text = ""
                                             dKeyScope.forceActiveFocus()
                                         }
-                                    }
-                                }
-                            }
-                        }
-
-                        // 3. View Mode Style Picker (all 11 live styles)
-                        ColumnLayout {
-                            Layout.fillWidth: true
-                            spacing: 6
-                            Text { text: qsTr("VIEW STYLE"); color: Qt.alpha("#FFFFFF", 0.55); font.pixelSize: 10; font.weight: 700; font.letterSpacing: 0.8 }
-                            Flow {
-                                Layout.fillWidth: true
-                                spacing: 5
-                                Repeater {
-                                    model: [
-                                        { id: "slices", label: qsTr("Slices") },
-                                        { id: "depth", label: qsTr("Depth") },
-                                        { id: "hand", label: qsTr("Hand") },
-                                        { id: "sandy", label: qsTr("Sandy") },
-                                        { id: "collection", label: qsTr("Stack") },
-                                        { id: "hex", label: qsTr("Hex") },
-                                        { id: "wall", label: qsTr("Wall") },
-                                        { id: "carousel", label: qsTr("Dock") },
-                                        { id: "radial", label: qsTr("Radial") },
-                                        { id: "mosaic", label: qsTr("Mosaic") },
-                                        { id: "coverflow", label: qsTr("Coverflow") }
-                                    ]
-                                    delegate: Rectangle {
-                                        id: vmChip
-                                        required property var modelData
-                                        readonly property bool on: dWin.wallpapers.viewMode === modelData.id
-                                        height: 26; width: vmTxt.implicitWidth + 14; radius: 7
-                                        color: on ? dWin.wallpapers.settings.accentColor : Qt.alpha("#FFFFFF", 0.08)
-                                        border.width: on ? 0 : 1; border.color: Qt.alpha("#FFFFFF", 0.14)
-                                        Text { id: vmTxt; anchors.centerIn: parent; text: vmChip.modelData.label; color: vmChip.on ? dWin.wallpapers.settings.textOnAccentColor : "#FFFFFF"; font: dWin.wallpapers.settings.popupMicroFont }
-                                        MouseArea {
-                                            anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                            onClicked: { dWin.wallpapers.viewMode = vmChip.modelData.id; dWin.wallpapers.saveFolders() }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // 4. Contextual Live Geometry Controls
-                        ColumnLayout {
-                            Layout.fillWidth: true
-                            spacing: 8
-                            visible: dWin.wallpapers.viewMode === "slices" || dWin.wallpapers.viewMode === "carousel"
-                                || dWin.wallpapers.viewMode === "hex" || dWin.wallpapers.viewMode === "depth"
-                                || dWin.wallpapers.viewMode === "hand" || dWin.wallpapers.viewMode === "sandy"
-                                || dWin.wallpapers.viewMode === "collection"
-                            Text { text: qsTr("LIVE GEOMETRY"); color: Qt.alpha("#FFFFFF", 0.55); font.pixelSize: 10; font.weight: 700; font.letterSpacing: 0.8 }
-
-                            RowLayout {
-                                visible: dWin.wallpapers.viewMode === "slices" || dWin.wallpapers.viewMode === "carousel"
-                                Layout.fillWidth: true; spacing: 6
-                                Text { Layout.fillWidth: true; text: qsTr("Size"); color: Qt.alpha("#FFFFFF", 0.80); font: dWin.wallpapers.settings.popupMicroFont }
-                                Row {
-                                    spacing: 4
-                                    Repeater {
-                                        model: ["XS", "S", "M", "L", "XL"]
-                                        delegate: Rectangle {
-                                            id: dsp; required property string modelData
-                                            readonly property bool on: dWin.wallpapers.slicePreset === modelData
-                                            height: 24; width: 34; radius: 6
-                                            color: on ? dWin.wallpapers.settings.accentColor : Qt.alpha("#FFFFFF", 0.08)
-                                            Text { anchors.centerIn: parent; text: dsp.modelData; color: dsp.on ? dWin.wallpapers.settings.textOnAccentColor : "#FFFFFF"; font: dWin.wallpapers.settings.popupMicroFont }
-                                            MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: { dWin.wallpapers.slicePreset = dsp.modelData; dWin.wallpapers.saveFolders() } }
-                                        }
-                                    }
-                                }
-                            }
-
-                            RowLayout {
-                                visible: dWin.wallpapers.viewMode === "slices"
-                                Layout.fillWidth: true; spacing: 8
-                                Text { text: qsTr("Skew"); color: Qt.alpha("#FFFFFF", 0.80); font: dWin.wallpapers.settings.popupMicroFont }
-                                Slider {
-                                    Layout.fillWidth: true; implicitHeight: 22; from: 8; to: 56; stepSize: 4
-                                    value: dWin.wallpapers.sliceSkew
-                                    onMoved: { dWin.wallpapers.sliceSkew = Math.round(value); dWin.wallpapers.saveFolders() }
-                                }
-                                Text { Layout.preferredWidth: 34; horizontalAlignment: Text.AlignRight; text: `${dWin.wallpapers.sliceSkew}px`; color: "#FFFFFF"; font: dWin.wallpapers.settings.popupMicroFont }
-                            }
-
-                            RowLayout {
-                                visible: dWin.wallpapers.viewMode === "hex"
-                                Layout.fillWidth: true; spacing: 8
-                                Text { text: qsTr("Radius"); color: Qt.alpha("#FFFFFF", 0.80); font: dWin.wallpapers.settings.popupMicroFont }
-                                Slider {
-                                    Layout.fillWidth: true; implicitHeight: 22; from: 76; to: 150; stepSize: 4
-                                    value: dWin.wallpapers.hexRadius
-                                    onMoved: { dWin.wallpapers.hexRadius = Math.round(value); dWin.wallpapers.saveFolders() }
-                                }
-                                Text { Layout.preferredWidth: 38; horizontalAlignment: Text.AlignRight; text: `${dWin.wallpapers.hexRadius}px`; color: "#FFFFFF"; font: dWin.wallpapers.settings.popupMicroFont }
-                            }
-
-                            RowLayout {
-                                visible: dWin.wallpapers.viewMode === "hex"
-                                Layout.fillWidth: true; spacing: 8
-                                Text { Layout.fillWidth: true; text: qsTr("Arc Honeycomb"); color: Qt.alpha("#FFFFFF", 0.80); font: dWin.wallpapers.settings.popupMicroFont }
-                                Rectangle {
-                                    height: 24; width: 46; radius: 12
-                                    color: dWin.wallpapers.hexArc ? dWin.wallpapers.settings.accentColor : Qt.alpha("#FFFFFF", 0.14)
-                                    Text { anchors.centerIn: parent; text: dWin.wallpapers.hexArc ? qsTr("On") : qsTr("Off"); color: dWin.wallpapers.hexArc ? dWin.wallpapers.settings.textOnAccentColor : "#FFFFFF"; font: dWin.wallpapers.settings.popupMicroFont }
-                                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: { dWin.wallpapers.hexArc = !dWin.wallpapers.hexArc; dWin.wallpapers.saveFolders() } }
-                                }
-                            }
-
-                            RowLayout {
-                                visible: dWin.wallpapers.viewMode === "carousel" || dWin.wallpapers.viewMode === "depth"
-                                    || dWin.wallpapers.viewMode === "hand" || dWin.wallpapers.viewMode === "sandy"
-                                    || dWin.wallpapers.viewMode === "collection"
-                                Layout.fillWidth: true; spacing: 8
-                                Text { Layout.fillWidth: true; text: qsTr("Rounded Corners"); color: Qt.alpha("#FFFFFF", 0.80); font: dWin.wallpapers.settings.popupMicroFont }
-                                Rectangle {
-                                    height: 24; width: 46; radius: 12
-                                    color: dWin.wallpapers.sliceRoundCorners ? dWin.wallpapers.settings.accentColor : Qt.alpha("#FFFFFF", 0.14)
-                                    Text { anchors.centerIn: parent; text: dWin.wallpapers.sliceRoundCorners ? qsTr("On") : qsTr("Off"); color: dWin.wallpapers.sliceRoundCorners ? dWin.wallpapers.settings.textOnAccentColor : "#FFFFFF"; font: dWin.wallpapers.settings.popupMicroFont }
-                                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: { dWin.wallpapers.sliceRoundCorners = !dWin.wallpapers.sliceRoundCorners; dWin.wallpapers.saveFolders() } }
-                                }
-                            }
-                        }
-
-                        // 5. Sources Quick Toggles
-                        ColumnLayout {
-                            Layout.fillWidth: true
-                            spacing: 6
-                            Text { text: qsTr("PICKER SOURCES"); color: Qt.alpha("#FFFFFF", 0.55); font.pixelSize: 10; font.weight: 700; font.letterSpacing: 0.8 }
-                            Flow {
-                                Layout.fillWidth: true
-                                spacing: 5
-                                Repeater {
-                                    model: [
-                                        { id: "we", label: qsTr("WE") },
-                                        { id: "favorites", label: qsTr("Favorites") },
-                                        { id: "gallery", label: qsTr("Gallery") },
-                                        { id: "wallhaven", label: qsTr("Wallhaven") },
-                                        { id: "we_workshop", label: qsTr("Workshop") }
-                                    ]
-                                    delegate: Rectangle {
-                                        id: dSrcC
-                                        required property var modelData
-                                        readonly property bool on: dWin.wallpapers.desktopSources.indexOf(modelData.id) >= 0
-                                        height: 24; width: dSrcCTxt.implicitWidth + 12; radius: 6
-                                        color: on ? Qt.alpha(dWin.wallpapers.settings.accentColor, 0.30) : Qt.alpha("#FFFFFF", 0.08)
-                                        border.width: 1; border.color: on ? dWin.wallpapers.settings.accentColor : Qt.alpha("#FFFFFF", 0.14)
-                                        Text { id: dSrcCTxt; anchors.centerIn: parent; text: dSrcC.modelData.label; color: "#FFFFFF"; font: dWin.wallpapers.settings.popupMicroFont }
-                                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: dWin.wallpapers.toggleDesktopSource(dSrcC.modelData.id) }
                                     }
                                 }
                             }

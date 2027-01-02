@@ -903,12 +903,28 @@ Item {
         pwPendingProfilePosts = null
         pwProfileLoading = false
         pwProfilePosts = []
+        pwProfileOffset = 0
+        pwProfileHasMore = false
         pwProfileTags = []
         pwProfileLinks = []
         pwProfileAnnouncements = []
         pwProfileFancards = []
         pwProfileQuery = ""
         pwProfileTag = ""
+    }
+
+    function cancelDetailFetch() {
+        pwDetailDebounceTimer.stop()
+        dbDetailDebounceTimer.stop()
+        pwDetailReqId++
+        dbDetailReqId++
+        pwDetailPending = null
+        pwDetailTargetKey = ""
+        pwDetailLoading = false
+        dbDetailPendingId = ""
+        dbDetailPendingReqId = 0
+        dbDetailTargetId = ""
+        dbDetailLoading = false
     }
 
     function pwFetchCreatorPosts(offset: int, append: bool) {
@@ -1035,7 +1051,7 @@ Item {
         if (dbSubTab === "favorites" && dbLoggedIn) {
             if (dbActiveFavGroupId !== "")
                 parts.push("favgroup:" + dbActiveFavGroupId)
-            else
+            else if (dbUsername !== "")
                 parts.push("ordfav:" + dbUsername)
         } else if (dbActivePool !== null && dbActivePool.id) {
             parts.push("pool:" + dbActivePool.id)

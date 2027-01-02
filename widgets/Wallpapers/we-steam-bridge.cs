@@ -2640,7 +2640,7 @@ namespace WeSteamBridge
                                     else
                                     {
                                         cropH = iw / dstAsp;
-                                        cropY = (ih - cropH) / 3.0;
+                                        cropY = (ih - cropH) * 0.5;
                                     }
                                 }
                                 else if (fitMode == "fit")
@@ -2758,7 +2758,7 @@ namespace WeSteamBridge
 
             bool isWeb = metaType == "web" || metaType == "application";
             bool checkStaticSep = staticBaselineRgb != null && !ReferenceEquals(staticBaselineRgb, baselineRgb);
-            bool staticDiffersFromOld = checkStaticSep && baselineRgb != null && ComputeRgbMad(baselineRgb, staticBaselineRgb) >= 12.0;
+            bool staticDiffersFromOld = checkStaticSep && baselineRgb != null && ComputeRgbMad(baselineRgb, staticBaselineRgb) >= 10.0;
             long firstRichAtMs = -1;
             long stableNonBlankStartMs = -1;
             long blankFrozenStartMs = -1;
@@ -2774,10 +2774,11 @@ namespace WeSteamBridge
                 }
                 long elapsed = sw.ElapsedMilliseconds;
                 IntPtr cur = GetActiveWpeHwnd();
-                if (cur != IntPtr.Zero) wpeHwnd = cur;
+                wpeHwnd = cur;
                 if (wpeHwnd == IntPtr.Zero || !IsWindow(wpeHwnd))
                 {
-                    if (SleepInterruptible(45, genFile, expectedGen)) { superseded = true; return false; }
+                    firstRichAtMs = -1;
+                    if (SleepInterruptible(25, genFile, expectedGen)) { superseded = true; return false; }
                     continue;
                 }
                 if (IsWpeFadeWindowVisible())
@@ -2785,17 +2786,83 @@ namespace WeSteamBridge
                     firstRichAtMs = -1;
                     stableNonBlankStartMs = -1;
                     blankFrozenStartMs = -1;
-                    if (SleepInterruptible(45, genFile, expectedGen)) { superseded = true; return false; }
+                    if (SleepInterruptible(25, genFile, expectedGen)) { superseded = true; return false; }
                     continue;
                 }
 
-                int cw, ch;
-                double meanL, stdL, edgeL;
-                byte[] curRgb;
-                bool capOk = CaptureDesktopWpeToJpeg(wpeHwnd, null, 0, out cw, out ch, out meanL, out stdL, out edgeL, false, out curRgb, true);
+                int cw = 0, ch = 0;
+                double meanL = 0.0, stdL = 0.0, edgeL = 0.0;
+                byte[] curRgb = null;
+                bool capOk = false;
+
+                if (isWeb)
+                {
+                    var clsSb = new StringBuilder(64);
+                    GetClassNameW(wpeHwnd, clsSb, clsSb.Capacity);
+                    string wCls = clsSb.ToString();
+                    if (requireDiffFromBaseline && wCls.StartsWith("WPEDesktopDX11", StringComparison.OrdinalIgnoreCase) && elapsed < 2200)
+                    {
+                        firstRichAtMs = -1;
+                        if (SleepInterruptible(22, genFile, expectedGen)) { superseded = true; return false; }
+                        continue;
+                    }
+                    IntPtr d3dChild = IntPtr.Zero;
+                    EnumChildWindows(wpeHwnd, (chHw, lp) =>
+                    {
+                        if (!IsWindowVisible(chHw)) return true;
+                        var cc = new StringBuilder(64);
+                        GetClassNameW(chHw, cc, cc.Capacity);
+                        if (cc.ToString() == "Intermediate D3D Window")
+                        {
+                            d3dChild = chHw;
+                            return false;
+                        }
+                        return true;
+                    }, IntPtr.Zero);
+
+                    if (d3dChild != IntPtr.Zero)
+                    {
+                        int dw, dh;
+                        double dMean, dStd, dEdge;
+                        byte[] dRgb;
+                        bool dOk = CaptureHwndToJpeg(d3dChild, null, 0, out dw, out dh, out dMean, out dStd, out dEdge, false, null, out dRgb, true);
+                        bool dBlank = !dOk || dRgb == null || dStd < 4.5 || (dMean < 5.0 && dStd < 7.0);
+                        if (dBlank)
+                        {
+                            firstRichAtMs = -1;
+                            if (SleepInterruptible(22, genFile, expectedGen)) { superseded = true; return false; }
+                            continue;
+                        }
+                        // Verify WorkerW composited the same live CEF frame (no black/partial flash!)
+                        capOk = CaptureDesktopWpeToJpeg(wpeHwnd, null, 0, out cw, out ch, out meanL, out stdL, out edgeL, false, out curRgb, true);
+                        bool parBlank = !capOk || curRgb == null || stdL < 4.5 || (meanL < 5.0 && stdL < 7.0);
+                        if (parBlank || ComputeRgbMad(curRgb, dRgb) >= 26.0)
+                        {
+                            firstRichAtMs = -1;
+                            if (SleepInterruptible(20, genFile, expectedGen)) { superseded = true; return false; }
+                            continue;
+                        }
+                    }
+                    else if (elapsed < 2600)
+                    {
+                        // Do not fall back to WorkerW before CEF creates Intermediate D3D Window (WorkerW shows static wallpaper!)
+                        firstRichAtMs = -1;
+                        if (SleepInterruptible(22, genFile, expectedGen)) { superseded = true; return false; }
+                        continue;
+                    }
+                    else
+                    {
+                        capOk = CaptureDesktopWpeToJpeg(wpeHwnd, null, 0, out cw, out ch, out meanL, out stdL, out edgeL, false, out curRgb, true);
+                    }
+                }
+                else
+                {
+                    capOk = CaptureDesktopWpeToJpeg(wpeHwnd, null, 0, out cw, out ch, out meanL, out stdL, out edgeL, false, out curRgb, true);
+                }
+
                 if (!capOk || curRgb == null)
                 {
-                    if (SleepInterruptible(50, genFile, expectedGen)) { superseded = true; return false; }
+                    if (SleepInterruptible(25, genFile, expectedGen)) { superseded = true; return false; }
                     continue;
                 }
 
@@ -2813,7 +2880,7 @@ namespace WeSteamBridge
                 bool matchesOldBase = requireDiffFromBaseline && (madBase >= 0.0 && madBase < 7.5);
                 bool matchesStaticPlaceholder = checkStaticSep
                     && (requireDiffFromBaseline || staticDiffersFromOld)
-                    && (madStatic >= 0.0 && madStatic < 7.5);
+                    && (madStatic >= 0.0 && madStatic < 11.0);
                 bool matchesBaseline = matchesOldBase || matchesStaticPlaceholder;
                 bool isBlank = stdL < 4.5 || (meanL < 5.0 && stdL < 7.0);
                 bool isRich = !isBlank && stdL >= 14.0 && edgeL >= 2.5;
@@ -2862,7 +2929,7 @@ namespace WeSteamBridge
                 }
 
                 prevRgb = curRgb;
-                if (SleepInterruptible(55, genFile, expectedGen)) { superseded = true; return false; }
+                if (SleepInterruptible(22, genFile, expectedGen)) { superseded = true; return false; }
             }
 
             // Timed out waiting for rich live frame: accept non-blank if we at least left baseline
@@ -3045,13 +3112,11 @@ namespace WeSteamBridge
                 || metaFile.EndsWith(".mp4") || metaFile.EndsWith(".webm") || metaFile.EndsWith(".mkv")
                 || metaFile.EndsWith(".mov") || metaFile.EndsWith(".avi") || metaFile.EndsWith(".wmv");
 
-            // Capture exact pre-apply desktop fingerprints (BOTH the actual Windows static desktop wallpaper
-            // AND the previous live wallpaper frame) BEFORE openWallpaper so WaitForLiveWpeFrameReady and
-            // snap capture never accept WorkerW's static desktop wallpaper or the old live wallpaper!
-            byte[] staticBaselineRgb = SampleWindowsStaticBaselineFingerprint();
-            byte[] oldFrameRgb = !string.IsNullOrEmpty(oldFrameHint) ? SampleImageBaselineFingerprint(oldFrameHint) : null;
+            // Capture ONLY the live window baseline (skipped if oldFrameHint already given -> saves ~80ms before openWallpaper!)
+            // Static desktop baseline is deferred until AFTER openWallpaper is already loading in parallel!
+            byte[] oldFrameRgb = null;
             byte[] baselineRgb = null;
-            if (wasActive && beforeHwnd != IntPtr.Zero)
+            if (string.IsNullOrEmpty(oldFrameHint) && wasActive && beforeHwnd != IntPtr.Zero)
             {
                 int bw, bh;
                 double bm, bs, be;
@@ -3059,8 +3124,6 @@ namespace WeSteamBridge
                 if (CaptureDesktopWpeToJpeg(beforeHwnd, null, 0, out bw, out bh, out bm, out bs, out be, false, out bGrid, true) && bGrid != null)
                     baselineRgb = bGrid;
             }
-            if (baselineRgb == null)
-                baselineRgb = oldFrameRgb ?? staticBaselineRgb;
 
             var launchedProcs = new List<Process>();
             Action<string> sendControlSerialized = (string ctlArgs) =>
@@ -3108,7 +3171,6 @@ namespace WeSteamBridge
                         var p = StartWeExeAsync(weExe, "-control openWallpaper -file " + quotedTarget);
                         if (p != null) launchedProcs.Add(p);
                     }
-                    Thread.Sleep(60);
                 }
                 finally
                 {
@@ -3129,13 +3191,21 @@ namespace WeSteamBridge
             long hwndSwappedAtMs = -1;
             long lastCfgPollMs = 0;
             IntPtr settledHwnd = IntPtr.Zero;
-            int minNoFadeMs = weFadeMs > 0 ? (weFadeMs + 140) : 100;
+            int minNoFadeMs = weFadeMs > 0 ? (weFadeMs + 100) : 35;
             int maxWaitMs = Math.Max(weFadeMs + 4200, 5600);
 
             var sw = Stopwatch.StartNew();
+            byte[] staticBaselineRgb = null;
             try
             {
                 sendOpen();
+
+                // Compute static & old-frame baselines IN PARALLEL while Wallpaper Engine is already loading!
+                staticBaselineRgb = SampleWindowsStaticBaselineFingerprint();
+                if (baselineRgb == null && !string.IsNullOrEmpty(oldFrameHint))
+                    oldFrameRgb = SampleImageBaselineFingerprint(oldFrameHint);
+                if (baselineRgb == null)
+                    baselineRgb = oldFrameRgb ?? staticBaselineRgb;
 
                 while (sw.ElapsedMilliseconds < maxWaitMs)
                 {
@@ -3154,7 +3224,7 @@ namespace WeSteamBridge
                             {
                                 var fi = new FileInfo(cfgPath);
                                 bool metaChanged = fi.LastWriteTimeUtc.Ticks != lastCfgTicks || fi.Length != lastCfgLen;
-                                bool periodicDue = (elapsed - lastCfgPollMs) >= 250;
+                                bool periodicDue = (elapsed - lastCfgPollMs) >= 140;
                                 if (metaChanged || periodicDue)
                                 {
                                     lastCfgTicks = fi.LastWriteTimeUtc.Ticks;
@@ -3237,12 +3307,12 @@ namespace WeSteamBridge
                             break;
                         if (sawFade && fadeGoneAtMs >= 0 && (elapsed - fadeGoneAtMs) >= 40)
                             break;
-                        bool swapReady = (hwndSwappedAtMs < 0) || ((elapsed - hwndSwappedAtMs) >= 120);
+                        bool swapReady = (hwndSwappedAtMs < 0) || ((elapsed - hwndSwappedAtMs) >= 40);
                         if (!sawFade && elapsed >= minNoFadeMs && swapReady)
                             break;
                     }
 
-                    Thread.Sleep(20);
+                    Thread.Sleep(12);
                 }
 
                 // Wait until WPELiveWallpaper has ACTUALLY rendered its first real non-placeholder frame
